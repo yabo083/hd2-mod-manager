@@ -60,7 +60,7 @@ function ModListRow({
   onSelect: () => void;
   onContextMenu: (e: React.MouseEvent) => void;
   onToggleEnabled: (enabled: boolean) => void;
-  onToggleChecked: (checked: boolean) => void;
+  onToggleChecked: (checked: boolean, shiftKey: boolean) => void;
   onDragEndPersist: () => void;
 }) {
   const dragControls = useDragControls();
@@ -100,14 +100,29 @@ function ModListRow({
         <GripVertical className="h-3.5 w-3.5" />
       </div>
 
-      <div onClick={(e) => e.stopPropagation()} className="flex shrink-0 items-center">
+      {/* Generous 44x44px hit-zone label for multi-select checkbox (supports Shift+Click range select) */}
+      <label
+        aria-label={`选择 ${mod.name}`}
+        onClickCapture={(e) => {
+          if (e.shiftKey) {
+            e.preventDefault();
+            e.stopPropagation();
+            onToggleChecked(!isChecked, true);
+          }
+        }}
+        onClick={(e) => e.stopPropagation()}
+        className="-my-2 -mx-1.5 flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition-colors hover:bg-[var(--surface-subtle)] cursor-pointer"
+      >
         <Checkbox
           checked={isChecked}
-          onCheckedChange={(v) => onToggleChecked(v === true)}
+          onCheckedChange={(v) => onToggleChecked(v === true, false)}
         />
-      </div>
+      </label>
 
-      <div onClick={(e) => e.stopPropagation()} className="flex shrink-0 items-center">
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="-my-1.5 flex h-9 shrink-0 items-center px-0.5"
+      >
         <Switch checked={mod.enabled} onCheckedChange={onToggleEnabled} />
       </div>
 
@@ -257,6 +272,7 @@ export function LibraryPage({
 
   const [orderedMods, setOrderedMods] = useState<ModMeta[]>(mods);
   const dirtyOrderRef = useRef(false);
+  const lastCheckedIdRef = useRef<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const { openMenu } = useContextMenu();
   /**
@@ -321,10 +337,19 @@ export function LibraryPage({
   }, [status.conflicts, activeModId]);
 
   const visibleIds = useMemo(() => filteredMods.map((m) => m.id), [filteredMods]);
-  const allVisibleSelected =
-    visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id));
+  const selectedVisibleCount = useMemo(
+    () => visibleIds.filter((id) => selectedIds.has(id)).length,
+    [visibleIds, selectedIds]
+  );
+  const selectAllState: boolean | "indeterminate" =
+    visibleIds.length > 0 && selectedVisibleCount === visibleIds.length
+      ? true
+      : selectedVisibleCount > 0
+        ? "indeterminate"
+        : false;
 
   const toggleSelectAll = (checked: boolean) => {
+    lastCheckedIdRef.current = null;
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (checked) visibleIds.forEach((id) => next.add(id));
@@ -333,9 +358,23 @@ export function LibraryPage({
     });
   };
 
-  const toggleSelectOne = (id: string, checked: boolean) => {
+  const toggleSelectOne = (id: string, checked: boolean, shiftKey: boolean) => {
+    const anchor = lastCheckedIdRef.current;
+    lastCheckedIdRef.current = id;
     setSelectedIds((prev) => {
       const next = new Set(prev);
+      if (shiftKey && anchor) {
+        const startIdx = visibleIds.indexOf(anchor);
+        const endIdx = visibleIds.indexOf(id);
+        if (startIdx !== -1 && endIdx !== -1) {
+          const [lo, hi] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+          for (let i = lo; i <= hi; i++) {
+            if (checked) next.add(visibleIds[i]);
+            else next.delete(visibleIds[i]);
+          }
+          return next;
+        }
+      }
       if (checked) next.add(id);
       else next.delete(id);
       return next;
@@ -626,9 +665,9 @@ export function LibraryPage({
       subbar={
         <div className="flex w-full items-center justify-between gap-3 text-xs">
           <div className="flex min-w-0 flex-1 items-center gap-3">
-            <label className="inline-flex shrink-0 items-center gap-2 cursor-pointer text-[var(--text-secondary)]">
+            <label className="-ml-2 inline-flex h-9 shrink-0 items-center gap-2 rounded-lg px-2 cursor-pointer text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)]">
               <Checkbox
-                checked={allVisibleSelected}
+                checked={selectAllState}
                 onCheckedChange={(v) => toggleSelectAll(v === true)}
               />
               <span>全选</span>
@@ -808,7 +847,7 @@ export function LibraryPage({
                     onSelect={() => onSelectMod(mod.id)}
                     onContextMenu={(e) => openModContextMenu(e, mod)}
                     onToggleEnabled={(v) => onToggleMod(mod.id, v)}
-                    onToggleChecked={(v) => toggleSelectOne(mod.id, v)}
+                    onToggleChecked={(v, shift) => toggleSelectOne(mod.id, v, shift)}
                     onDragEndPersist={handleDragEndPersist}
                   />
                 ))}
@@ -825,7 +864,7 @@ export function LibraryPage({
                     onSelect={() => onSelectMod(mod.id)}
                     onContextMenu={(e) => openModContextMenu(e, mod)}
                     onToggleEnabled={(v) => onToggleMod(mod.id, v)}
-                    onToggleChecked={(v) => toggleSelectOne(mod.id, v)}
+                    onToggleChecked={(v, shift) => toggleSelectOne(mod.id, v, shift)}
                     onDragEndPersist={handleDragEndPersist}
                   />
                 ))}
@@ -862,25 +901,21 @@ export function LibraryPage({
           </AnimatePresence>
         </div>
 
-        <AnimatePresence>
-          {activeMod && (
-            <DetailInspector
-              key="detail-inspector"
-              mod={activeMod}
-              groups={activeGroups}
-              categories={categories}
-              conflicts={activeConflicts}
-              onClose={onCloseDetail}
-              onSaveMeta={onSaveModMeta}
-              onSaveOptions={onSaveModOptions}
-              onDelete={onDeleteMod}
-              onOpenDir={onOpenDir}
-              onOpenLink={onOpenLink}
-              onJumpToMod={handleJumpToMod}
-              onMoveEdge={handleMoveEdge}
-            />
-          )}
-        </AnimatePresence>
+        <DetailInspector
+          mod={activeMod}
+          groups={activeGroups}
+          categories={categories}
+          conflicts={activeConflicts}
+          onClose={onCloseDetail}
+          onToggleEnabled={onToggleMod}
+          onSaveMeta={onSaveModMeta}
+          onSaveOptions={onSaveModOptions}
+          onDelete={onDeleteMod}
+          onOpenDir={onOpenDir}
+          onOpenLink={onOpenLink}
+          onJumpToMod={handleJumpToMod}
+          onMoveEdge={handleMoveEdge}
+        />
       </div>
     </PageShell>
   );

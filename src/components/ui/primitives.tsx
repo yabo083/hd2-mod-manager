@@ -208,15 +208,20 @@ export const Checkbox = React.forwardRef<
   <CheckboxPrimitive.Root
     ref={ref}
     className={cn(
-      "peer h-4 w-4 shrink-0 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-card)] transition-colors cursor-pointer flex items-center justify-center",
+      "peer h-[18px] w-[18px] shrink-0 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-card)] transition-colors cursor-pointer flex items-center justify-center",
       "data-[state=checked]:bg-[var(--cta-bg)] data-[state=checked]:border-[var(--cta-bg)] data-[state=checked]:text-[var(--cta-fg)]",
-      "hover:border-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)]",
+      "data-[state=indeterminate]:bg-[var(--cta-bg)] data-[state=indeterminate]:border-[var(--cta-bg)] data-[state=indeterminate]:text-[var(--cta-fg)]",
+      "hover:border-[var(--accent)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]",
       className
     )}
     {...props}
   >
     <CheckboxPrimitive.Indicator className="flex items-center justify-center">
-      <Check className="h-3 w-3 stroke-[2.8]" />
+      {props.checked === "indeterminate" ? (
+        <span className="block h-[2px] w-2.5 rounded-full bg-current" />
+      ) : (
+        <Check className="h-3.5 w-3.5 stroke-[2.8]" />
+      )}
     </CheckboxPrimitive.Indicator>
   </CheckboxPrimitive.Root>
 ));
