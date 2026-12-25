@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -19,12 +21,25 @@ pub fn parse_nxm_uri(uri: &str) -> Option<NxmLink> {
     }
     let parsed = Url::parse(text).ok()?;
     let game_domain = parsed.host_str()?.trim().to_lowercase();
+    if game_domain.is_empty()
+        || !game_domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
     let parts: Vec<&str> = parsed.path().split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() < 4 || !parts[0].eq_ignore_ascii_case("mods") || !parts[2].eq_ignore_ascii_case("files") {
+    if parts.len() < 4
+        || !parts[0].eq_ignore_ascii_case("mods")
+        || !parts[2].eq_ignore_ascii_case("files")
+    {
         return None;
     }
     let mod_id = parts[1].parse::<i64>().ok()?;
     let file_id = parts[3].parse::<i64>().ok()?;
+    if mod_id <= 0 || file_id <= 0 {
+        return None;
+    }
 
     let mut key = None;
     let mut expires = None;
@@ -47,6 +62,64 @@ pub fn parse_nxm_uri(uri: &str) -> Option<NxmLink> {
         user_id,
         raw_uri: text.to_string(),
     })
+}
+
+/// Extract the executable path from a Windows shell command line such as
+/// `"C:\Program Files\HD2MM\hd2mm.exe" "%1"` or `C:\Tools\hd2mm.exe "%1"`.
+pub fn extract_registered_exe(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let exe = rest[..end].trim();
+        if exe.is_empty() {
+            None
+        } else {
+            Some(exe.to_string())
+        }
+    } else {
+        let exe = trimmed.split_whitespace().next()?;
+        if exe.is_empty() {
+            None
+        } else {
+            Some(exe.to_string())
+        }
+    }
+}
+
+fn normalize_exe_path_for_cmp(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = resolved.to_string_lossy().replace('/', "\\");
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    stripped.to_ascii_lowercase()
+}
+
+/// Exact normalized path comparison between a registry `nxm://` command and `current_exe`.
+pub fn command_matches_exe(cmd: &str, current_exe: &Path) -> bool {
+    let Some(reg_exe) = extract_registered_exe(cmd) else {
+        return false;
+    };
+    normalize_exe_path_for_cmp(Path::new(&reg_exe)) == normalize_exe_path_for_cmp(current_exe)
+}
+
+/// Decide whether an existing `nxm://` registry command should be silently auto-repaired:
+/// ONLY when the registered executable's exact filename is `hd2mm.exe` AND that old binary
+/// no longer exists on disk (never hijacks Vortex, MO2, `hd2mm-custom.exe`, or an existing copy).
+pub fn should_auto_repair_command(cmd: &str, current_exe: &Path) -> bool {
+    if command_matches_exe(cmd, current_exe) {
+        return false;
+    }
+    let Some(reg_exe) = extract_registered_exe(cmd) else {
+        return false;
+    };
+    let reg_path = Path::new(&reg_exe);
+    let is_hd2mm_binary = reg_path
+        .file_name()
+        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("hd2mm.exe"))
+        .unwrap_or(false);
+    is_hd2mm_binary && !reg_path.is_file()
 }
 
 #[cfg(windows)]
@@ -92,23 +165,22 @@ pub fn is_nxm_registered_to_self() -> bool {
     let Ok(val): Result<String, _> = key.get_value("") else {
         return false;
     };
-    let expected = exe.to_string_lossy().to_lowercase();
-    val.to_lowercase().contains(&expected)
+    command_matches_exe(&val, &exe)
 }
 
-/// If `nxm://` currently points to an older/deleted HD2MM binary, silently update it to current exe.
+/// If `nxm://` currently points to an older/deleted `hd2mm.exe`, silently update it to current exe.
 #[cfg(windows)]
 pub fn auto_repair_stale_hd2mm_nxm() {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
 
-    if is_nxm_registered_to_self() {
+    let Ok(exe) = std::env::current_exe() else {
         return;
-    }
+    };
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if let Ok(key) = hkcu.open_subkey(r"Software\Classes\nxm\shell\open\command") {
         if let Ok(val) = key.get_value::<String, _>("") {
-            if val.to_lowercase().contains("hd2mm") {
+            if should_auto_repair_command(&val, &exe) {
                 let _ = register_nxm_protocol();
             }
         }

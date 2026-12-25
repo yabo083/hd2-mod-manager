@@ -10,7 +10,72 @@ use crate::core::locks;
 use crate::core::paths::AppPaths;
 use crate::core::profiles;
 use crate::core::repository;
+use crate::core::safety;
 use crate::core::store;
+
+/// Maximum bytes allowed per JSON-RPC stdio line (1 MiB) to prevent memory exhaustion.
+pub const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+/// Read a single `\n`-terminated line from `reader` without allocating more than `max_bytes`.
+/// When a line exceeds `max_bytes`, the remainder up to the next `\n` (or EOF) is drained
+/// safely so subsequent requests on the stream remain framed.
+pub fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut exceeded = false;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            if exceeded {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(BoundedLine::Line(
+                String::from_utf8_lossy(&buf).into_owned(),
+            ));
+        }
+
+        if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if !exceeded {
+                if buf.len() + nl_pos > max_bytes {
+                    exceeded = true;
+                } else {
+                    buf.extend_from_slice(&chunk[..nl_pos]);
+                }
+            }
+            reader.consume(take);
+            if exceeded {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(BoundedLine::Line(
+                String::from_utf8_lossy(&buf).into_owned(),
+            ));
+        }
+
+        let len = chunk.len();
+        if !exceeded {
+            if buf.len() + len > max_bytes {
+                exceeded = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(len);
+    }
+}
 
 /// Budget for acquiring the cross-process HD2MM workspace write lock in `--cli` / `--mcp`.
 const AGENT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -102,8 +167,14 @@ fn dispatch_cli(paths: &AppPaths, args: &[String]) -> Result<Value, String> {
                 &json!({ "mod_ids": ids, "enabled": enabled }),
             )
         }
-        "deploy" => call_tool(paths, "hd2mm_deploy", &json!({})),
-        "purge" => call_tool(paths, "hd2mm_purge", &json!({})),
+        "deploy" => {
+            let dry_run = args.iter().any(|a| a == "--dry-run");
+            call_tool(paths, "hd2mm_deploy", &json!({ "dry_run": dry_run }))
+        }
+        "purge" => {
+            let dry_run = args.iter().any(|a| a == "--dry-run");
+            call_tool(paths, "hd2mm_purge", &json!({ "dry_run": dry_run }))
+        }
         "profile" => match args.get(1).map(String::as_str) {
             Some("list") => call_tool(paths, "hd2mm_list_profiles", &json!({})),
             Some("save") => {
@@ -140,10 +211,28 @@ fn dispatch_cli(paths: &AppPaths, args: &[String]) -> Result<Value, String> {
 pub fn run_mcp_server(paths: &AppPaths) {
     let stdin = io::stdin();
     let stdout = io::stdout();
+    let mut reader = io::BufReader::new(stdin.lock());
     let mut out = io::BufWriter::new(stdout.lock());
 
-    for line_res in stdin.lock().lines() {
-        let Ok(line) = line_res else { break };
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES) {
+            Ok(BoundedLine::Eof) | Err(_) => break,
+            Ok(BoundedLine::TooLong) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("Invalid Request: line exceeds {MAX_MCP_LINE_BYTES} byte limit")
+                    }
+                });
+                let _ = writeln!(out, "{err_resp}");
+                let _ = out.flush();
+                continue;
+            }
+            Ok(BoundedLine::Line(l)) => l,
+        };
+
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -177,17 +266,33 @@ pub fn handle_mcp_request(paths: &AppPaths, req: &Value) -> Option<Value> {
             "error": { "code": -32600, "message": "Invalid Request: root must be a JSON object" }
         }));
     }
+    let id = req.get("id").cloned();
+    if let Some(ref id_v) = id {
+        if !(id_v.is_string() || id_v.is_number() || id_v.is_null()) {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32600, "message": "Invalid Request: id must be string, number, or null" }
+            }));
+        }
+    }
     if req.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        let resp_id = id.unwrap_or(Value::Null);
         return Some(json!({
             "jsonrpc": "2.0",
-            "id": id,
+            "id": resp_id,
             "error": { "code": -32600, "message": "Invalid Request: jsonrpc must be '2.0'" }
         }));
     }
 
-    let id = req.get("id").cloned();
-    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(method) = req.get("method").and_then(|v| v.as_str()) else {
+        let resp_id = id.unwrap_or(Value::Null);
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": resp_id,
+            "error": { "code": -32600, "message": "Invalid Request: method must be a string" }
+        }));
+    };
 
     if id.is_none() || method.starts_with("notifications/") {
         return None;
@@ -357,13 +462,25 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "hd2mm_deploy",
-            "description": "Run incremental NTFS hardlink deployment (zero disk writes on same drive) to sync enabled mods into Helldivers 2/data.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            "description": "Run incremental NTFS hardlink deployment (zero disk writes on same drive) to sync enabled mods into Helldivers 2/data. Pass dry_run=true to preview planned files without modifying disk.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dry_run": { "type": "boolean", "description": "If true, compute and return the deploy plan without touching game files." }
+                },
+                "additionalProperties": false
+            }
         },
         {
             "name": "hd2mm_purge",
-            "description": "Remove all deployed *.patch_* files from Helldivers 2/data while keeping the local mod library intact.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            "description": "Remove all deployed *.patch_* files from Helldivers 2/data while keeping the local mod library intact. Pass dry_run=true to list files that would be removed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dry_run": { "type": "boolean", "description": "If true, list matching patch files without deleting anything." }
+                },
+                "additionalProperties": false
+            }
         },
         {
             "name": "hd2mm_list_profiles",
@@ -438,6 +555,7 @@ fn call_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Value, String
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "mod_ids 中包含非字符串或空项".to_string())?;
+                safety::validate_mod_id(s)?;
                 ids.push(s.to_string());
             }
             if ids.is_empty() {
@@ -489,6 +607,7 @@ fn call_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Value, String
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "ordered_ids 中包含非字符串或空项".to_string())?;
+                safety::validate_mod_id(s)?;
                 if !seen.insert(s.to_string()) {
                     return Err(format!("ordered_ids 包含重复项: {s}"));
                 }
@@ -514,9 +633,46 @@ fn call_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Value, String
             Ok(json!({ "ok": true, "applied_count": ordered.len() }))
         }
         "hd2mm_deploy" => {
+            let dry_run = args
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let install_dir = config::load_install_dir(paths)
                 .filter(|p| p.is_dir())
                 .ok_or_else(|| "未配置有效的 Helldivers 2 data 目录".to_string())?;
+            if dry_run {
+                let settings = config::load_settings(paths);
+                let plan = deploy::build_plan(paths, None);
+                let is_dirty = deploy::is_dirty(
+                    paths,
+                    Some(&install_dir),
+                    &settings.deploy_mode,
+                    &plan,
+                );
+                let planned: Vec<Value> = plan
+                    .files
+                    .iter()
+                    .map(|f| {
+                        json!({
+                            "target_name": f.target_name,
+                            "mod_id": f.mod_id,
+                            "archive_hash": f.archive_hash,
+                            "patch_number": f.patch_number,
+                            "size": f.size
+                        })
+                    })
+                    .collect();
+                return Ok(json!({
+                    "dry_run": true,
+                    "install_dir": install_dir.to_string_lossy(),
+                    "deploy_mode": settings.deploy_mode,
+                    "is_dirty": is_dirty,
+                    "total_files": plan.files.len(),
+                    "total_bytes": plan.total_bytes,
+                    "conflict_count": plan.conflicts.len(),
+                    "files": planned
+                }));
+            }
             // Settings are read under the lock so a concurrent settings change cannot make
             // the plan and the mode disagree.
             let res = with_agent_lock(paths, || {
@@ -526,20 +682,33 @@ fn call_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Value, String
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
         "hd2mm_purge" => {
+            let dry_run = args
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let install_dir = config::load_install_dir(paths)
-                .filter(|p| p.is_dir())
                 .ok_or_else(|| "未配置有效的 Helldivers 2 data 目录".to_string())?;
-            if install_dir
-                .file_name()
-                .map(|n| !n.to_string_lossy().eq_ignore_ascii_case("data"))
-                .unwrap_or(true)
-            {
-                return Err(format!(
-                    "安全拦截：目录名称不是 Helldivers 2 的 data 目录（{}）",
-                    install_dir.display()
-                ));
+            let safe_dir = safety::validate_game_data_dir(&install_dir)?;
+            if dry_run {
+                let mut files = Vec::new();
+                let rd = std::fs::read_dir(&safe_dir).map_err(|e| e.to_string())?;
+                for entry in rd.flatten() {
+                    if entry.path().is_file() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if safety::is_safe_patch_filename(&name) {
+                            files.push(name);
+                        }
+                    }
+                }
+                files.sort();
+                return Ok(json!({
+                    "dry_run": true,
+                    "install_dir": safe_dir.to_string_lossy(),
+                    "would_remove_count": files.len(),
+                    "files": files
+                }));
             }
-            let res = with_agent_lock(paths, || deploy::purge_all(paths, &install_dir))?;
+            let res = with_agent_lock(paths, || deploy::purge_all(paths, &safe_dir))?;
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
         "hd2mm_list_profiles" => {
