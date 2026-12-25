@@ -4,6 +4,8 @@ import {
   GripVertical,
   HardDrive,
   Layers,
+  LayoutGrid,
+  List,
   Lock,
   RefreshCw,
   Search,
@@ -175,9 +177,11 @@ function ModListRow({
 export function LibraryPage({
   mods,
   status,
+  viewMode,
   activeModId,
   activeGroups,
   busy,
+  onViewModeChange,
   onSelectMod,
   onCloseDetail,
   onToggleMod,
@@ -197,9 +201,11 @@ export function LibraryPage({
 }: {
   mods: ModMeta[];
   status: DeployStatusSummary;
+  viewMode: "list" | "grid";
   activeModId: string | null;
   activeGroups: OptionGroup[];
   busy: boolean;
+  onViewModeChange: (view: "list" | "grid") => void;
   onSelectMod: (modId: string) => void;
   onCloseDetail: () => void;
   onToggleMod: (modId: string, enabled: boolean) => void;
@@ -238,17 +244,6 @@ export function LibraryPage({
     setOrderedMods(mods);
     dirtyOrderRef.current = false;
   }, [mods]);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
 
   const categories = useMemo(() => {
     const s = new Set<string>();
@@ -387,6 +382,36 @@ export function LibraryPage({
             className="w-28"
           />
 
+          {/* Dual view toggle: List vs Gallery */}
+          <div className="inline-flex h-8 items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-0.5">
+            <button
+              type="button"
+              onClick={() => onViewModeChange("list")}
+              title="极简列表视图（支持 6 点拖拽排序）"
+              className={cn(
+                "flex h-7 w-7 items-center justify-center rounded-md transition-colors cursor-pointer",
+                viewMode === "list"
+                  ? "bg-[var(--surface-elevated)] text-[var(--text-primary)] shadow-xs"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              )}
+            >
+              <List className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onViewModeChange("grid")}
+              title="封面画廊视图"
+              className={cn(
+                "flex h-7 w-7 items-center justify-center rounded-md transition-colors cursor-pointer",
+                viewMode === "grid"
+                  ? "bg-[var(--surface-elevated)] text-[var(--text-primary)] shadow-xs"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              )}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
           <div className="flex-1" />
 
           <div className="relative">
@@ -509,8 +534,24 @@ export function LibraryPage({
         </div>
       }
     >
-      <div className="relative flex min-h-0 flex-1">
-        <div className="relative flex min-w-0 flex-1 flex-col">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        {/* Subtle Ambient Cover Glow when active mod has a preview */}
+        <AnimatePresence>
+          {activeMod?.preview_abs && (
+            <motion.img
+              key={activeMod.preview_abs}
+              src={toAssetUrl(activeMod.preview_abs) ?? ""}
+              alt=""
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.4 }}
+              className="pointer-events-none absolute -top-24 left-1/4 h-72 w-2/3 -translate-x-1/4 scale-125 object-cover opacity-[0.07] dark:opacity-[0.11] blur-3xl saturate-150"
+            />
+          )}
+        </AnimatePresence>
+
+        <div className="relative z-10 flex min-w-0 flex-1 flex-col">
           <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2.5 pb-16">
             {filteredMods.length === 0 ? (
               <EmptyState
@@ -518,6 +559,67 @@ export function LibraryPage({
                 title="没有匹配的 Mod"
                 description="可直接拖入 .zip / .7z / 文件夹导入，或前往「探索市场」一键发现与下载。"
               />
+            ) : viewMode === "grid" ? (
+              <div className="grid grid-cols-1 gap-3 px-2 py-1 sm:grid-cols-2 xl:grid-cols-3">
+                {filteredMods.map((mod) => {
+                  const thumb = toAssetUrl(mod.preview_abs);
+                  const isActive = mod.id === activeModId;
+                  return (
+                    <div
+                      key={mod.id}
+                      data-mod-row={mod.id}
+                      onClick={() => onSelectMod(mod.id)}
+                      className={cn(
+                        "group flex flex-col overflow-hidden rounded-xl border transition-all duration-150 cursor-pointer",
+                        isActive
+                          ? "border-[var(--accent)] bg-[var(--surface-selected)] shadow-md"
+                          : "border-[var(--border-hairline)] bg-[var(--surface-card)] hover:-translate-y-0.5 hover:border-[var(--border-strong)] hover:shadow-md"
+                      )}
+                    >
+                      <div className="relative aspect-[16/9] w-full overflow-hidden bg-[var(--surface-subtle)]">
+                        {thumb ? (
+                          <img
+                            src={thumb}
+                            alt=""
+                            loading="lazy"
+                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                          />
+                        ) : (
+                          <div className="flex h-full w-full items-center justify-center text-xs font-semibold text-[var(--text-muted)]">
+                            MOD
+                          </div>
+                        )}
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-2.5 top-2.5 rounded-full bg-black/45 p-1 backdrop-blur-md"
+                        >
+                          <Switch
+                            checked={mod.enabled}
+                            onCheckedChange={(v) => onToggleMod(mod.id, v)}
+                          />
+                        </div>
+                        {mod.conflict_count > 0 && (
+                          <div className="absolute left-2.5 top-2.5">
+                            <Badge tone="warn">叠加 ×{mod.conflict_count}</Badge>
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex flex-1 flex-col p-3">
+                        <div className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                          {mod.name}
+                        </div>
+                        <div className="mt-0.5 truncate text-[11.5px] text-[var(--text-muted)]">
+                          {mod.description.trim() || "暂无简介"}
+                        </div>
+                        <div className="mt-2 flex items-center justify-between text-[11px] text-[var(--text-muted)] tabular-nums">
+                          <span>{formatBytes(mod.total_bytes)}</span>
+                          <span>{mod.category.trim() || formatDateShort(mod.payload_mtime)}</span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             ) : isUnfiltered ? (
               <Reorder.Group
                 axis="y"

@@ -7,15 +7,18 @@
     --font-sans: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
     --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
 
+    --surface-alpha: 0.88;
+    --rail-alpha: calc(var(--surface-alpha) * 0.84);
+
     /* 2026 Warm Alabaster + Obsidian Ink + Super Earth Gold */
-    --surface-rail: rgba(244, 244, 242, 0.78);
-    --surface-canvas: rgba(251, 251, 250, 0.92);
-    --surface-card: rgba(255, 255, 255, 0.96);
+    --surface-rail: rgb(244 244 242 / var(--rail-alpha));
+    --surface-canvas: rgb(251 251 250 / var(--surface-alpha));
+    --surface-card: rgba(255, 255, 255, 0.92);
     --surface-card-hover: rgba(24, 24, 27, 0.038);
-    --surface-elevated: rgba(255, 255, 255, 0.99);
+    --surface-elevated: rgba(255, 255, 255, 0.98);
     --surface-subtle: rgba(24, 24, 27, 0.045);
     --surface-selected: rgba(24, 24, 27, 0.065);
-    --border-hairline: rgba(24, 24, 27, 0.07);
+    --border-hairline: rgba(24, 24, 27, 0.075);
     --border-strong: rgba(24, 24, 27, 0.13);
 
     --text-primary: #111215;
@@ -36,14 +39,14 @@
 
   .dark {
     /* 2026 Deep Carbon Obsidian + Warm Ivory + Super Earth Gold */
-    --surface-rail: rgba(13, 14, 17, 0.84);
-    --surface-canvas: rgba(18, 19, 23, 0.92);
-    --surface-card: rgba(25, 27, 32, 0.92);
-    --surface-card-hover: rgba(255, 255, 255, 0.042);
-    --surface-elevated: rgba(27, 29, 35, 0.99);
+    --surface-rail: rgb(13 14 17 / var(--rail-alpha));
+    --surface-canvas: rgb(18 19 23 / var(--surface-alpha));
+    --surface-card: rgba(26, 28, 34, 0.86);
+    --surface-card-hover: rgba(255, 255, 255, 0.045);
+    --surface-elevated: rgba(27, 29, 35, 0.98);
     --surface-subtle: rgba(255, 255, 255, 0.055);
     --surface-selected: rgba(245, 197, 24, 0.10);
-    --border-hairline: rgba(255, 255, 255, 0.07);
+    --border-hairline: rgba(255, 255, 255, 0.075);
     --border-strong: rgba(255, 255, 255, 0.13);
 
     --text-primary: #f4f4f5;
@@ -60,6 +63,14 @@
     --accent-bright: #facc15;
     --accent-soft: rgba(245, 197, 24, 0.12);
     --accent-border: rgba(245, 197, 24, 0.28);
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    :root,
+    .dark {
+      --surface-alpha: 1 !important;
+      --rail-alpha: 1 !important;
+    }
   }
 
   html,

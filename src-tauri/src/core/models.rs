@@ -69,6 +69,12 @@ pub struct AppSettings {
     pub theme: String,
     #[serde(default = "default_deploy_mode")]
     pub deploy_mode: String,
+    #[serde(default = "default_material")]
+    pub window_material: String,
+    #[serde(default = "default_opacity")]
+    pub surface_opacity: u8,
+    #[serde(default = "default_library_view")]
+    pub library_view: String,
     #[serde(default = "default_width")]
     pub window_width: u32,
     #[serde(default = "default_height")]
@@ -80,6 +86,15 @@ fn default_theme() -> String {
 }
 fn default_deploy_mode() -> String {
     "auto".to_string()
+}
+fn default_material() -> String {
+    "mica".to_string()
+}
+fn default_opacity() -> u8 {
+    88
+}
+fn default_library_view() -> String {
+    "list".to_string()
 }
 fn default_width() -> u32 {
     1340
@@ -93,6 +108,9 @@ impl Default for AppSettings {
         Self {
             theme: default_theme(),
             deploy_mode: default_deploy_mode(),
+            window_material: default_material(),
+            surface_opacity: default_opacity(),
+            library_view: default_library_view(),
             window_width: default_width(),
             window_height: default_height(),
         }
