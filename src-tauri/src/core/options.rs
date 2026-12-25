@@ -3,13 +3,43 @@ use std::path::PathBuf;
 
 use crate::core::models::OptionGroup;
 use crate::core::paths::AppPaths;
+use crate::core::safety;
 
-pub fn options_file(paths: &AppPaths, mod_id: &str) -> PathBuf {
-    paths.mods_dir().join(mod_id).join("options.yml")
+pub fn options_file(paths: &AppPaths, mod_id: &str) -> Result<PathBuf, String> {
+    let valid_id = safety::validate_mod_id(mod_id)?;
+    Ok(paths.mods_dir().join(valid_id).join("options.yml"))
+}
+
+fn validate_group_paths(groups: &[OptionGroup]) -> Result<(), String> {
+    for group in groups {
+        if let Some(ref img) = group.image {
+            if !img.trim().is_empty() {
+                safety::safe_rel_path(img)?;
+            }
+        }
+        for choice in &group.choices {
+            if let Some(ref img) = choice.image {
+                if !img.trim().is_empty() {
+                    safety::safe_rel_path(img)?;
+                }
+            }
+            if let Some(ref payload) = choice.payload {
+                if !payload.trim().is_empty() {
+                    safety::safe_rel_path(payload)?;
+                }
+            }
+            if !choice.children.is_empty() {
+                validate_group_paths(&choice.children)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn load_groups(paths: &AppPaths, mod_id: &str) -> Vec<OptionGroup> {
-    let path = options_file(paths, mod_id);
+    let Ok(path) = options_file(paths, mod_id) else {
+        return Vec::new();
+    };
     let Ok(raw) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -17,17 +47,25 @@ pub fn load_groups(paths: &AppPaths, mod_id: &str) -> Vec<OptionGroup> {
 }
 
 pub fn save_groups(paths: &AppPaths, mod_id: &str, groups: &[OptionGroup]) -> Result<(), String> {
-    let path = options_file(paths, mod_id);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let valid_id = safety::validate_mod_id(mod_id)?;
+    validate_group_paths(groups)?;
+    let mod_dir = safety::resolve_within(&paths.mods_dir(), valid_id)?;
+    if !mod_dir.is_dir() {
+        return Err(format!("Mod 目录不存在：{valid_id}"));
     }
+    let path = mod_dir.join("options.yml");
     let yaml = serde_yaml::to_string(groups).map_err(|e| e.to_string())?;
     std::fs::write(path, yaml).map_err(|e| e.to_string())
 }
 
 pub fn selected_payload_roots(paths: &AppPaths, mod_id: &str) -> Vec<PathBuf> {
-    let mod_dir = paths.mods_dir().join(mod_id);
-    let groups = load_groups(paths, mod_id);
+    let Ok(valid_id) = safety::validate_mod_id(mod_id) else {
+        return Vec::new();
+    };
+    let Ok(mod_dir) = safety::resolve_within(&paths.mods_dir(), valid_id) else {
+        return Vec::new();
+    };
+    let groups = load_groups(paths, valid_id);
     let mut roots = Vec::new();
     let mut seen = HashSet::new();
 
@@ -43,10 +81,7 @@ pub fn selected_payload_roots(paths: &AppPaths, mod_id: &str) -> Vec<PathBuf> {
                     continue;
                 }
                 if let Some(payload) = &choice.payload {
-                    let normalized = payload.replace('\\', std::path::MAIN_SEPARATOR_STR);
-                    let candidate = mod_dir.join(normalized);
-                    if candidate.exists() {
-                        let canonical = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                    if let Ok(canonical) = safety::resolve_within(mod_dir, payload) {
                         if seen.insert(canonical.clone()) {
                             roots.push(canonical);
                         }
@@ -62,11 +97,12 @@ pub fn selected_payload_roots(paths: &AppPaths, mod_id: &str) -> Vec<PathBuf> {
     collect(&mod_dir, &groups, &mut roots, &mut seen);
 
     if groups.is_empty() {
-        let fallback = mod_dir.join("payloads").join("default");
-        if fallback.is_dir() {
-            roots.push(std::fs::canonicalize(&fallback).unwrap_or(fallback));
+        if let Ok(fallback) = safety::resolve_within(&mod_dir, "payloads/default") {
+            if fallback.is_dir() {
+                roots.push(fallback);
+            }
         } else if mod_dir.is_dir() {
-            roots.push(std::fs::canonicalize(&mod_dir).unwrap_or(mod_dir));
+            roots.push(mod_dir);
         }
     }
 

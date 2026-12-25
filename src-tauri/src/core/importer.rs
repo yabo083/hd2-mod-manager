@@ -1,10 +1,9 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use regex::Regex;
 use sha1::{Digest, Sha1};
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -13,13 +12,103 @@ use crate::core::models::{ImportResult, ModMeta, OptionChoice, OptionGroup};
 use crate::core::options;
 use crate::core::paths::AppPaths;
 use crate::core::repository::{self, sanitize_name};
+use crate::core::safety;
 
 const IMAGE_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
+pub const MAX_ARCHIVE_ENTRIES: usize = 4_096;
+pub const MAX_ARCHIVE_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_ARCHIVE_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+struct TempDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("TempDirGuard already disarmed")
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+}
+
+struct SwapRollbackGuard {
+    target: PathBuf,
+    backup: PathBuf,
+    had_original: bool,
+    committed: bool,
+}
+
+impl SwapRollbackGuard {
+    fn begin(target: PathBuf, backup: PathBuf) -> Result<Self, String> {
+        let had_original = if target.exists() {
+            std::fs::rename(&target, &backup).map_err(|e| e.to_string())?;
+            true
+        } else {
+            false
+        };
+        Ok(Self {
+            target,
+            backup,
+            had_original,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+        if self.had_original {
+            let _ = std::fs::remove_dir_all(&self.backup);
+        }
+    }
+}
+
+impl Drop for SwapRollbackGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_dir_all(&self.target);
+            if self.had_original && self.backup.exists() {
+                let _ = std::fs::rename(&self.backup, &self.target);
+            }
+        }
+    }
+}
+
+fn sweep_stale_backups(mod_dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(mod_dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("payloads.bak.") || name.starts_with("images.bak.") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
 
 fn slug_id(name: &str, salt: &str) -> String {
     let safe: String = name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
         .collect();
     let safe = safe.trim_matches('_');
     let mut h = Sha1::new();
@@ -34,141 +123,265 @@ fn slug_id(name: &str, salt: &str) -> String {
 }
 
 fn is_patch_filename(name: &str) -> bool {
-    let re = Regex::new(r"(?i)^.+\.patch_\d+(?:\..+)?$").unwrap();
-    re.is_match(name)
+    safety::is_safe_patch_filename(name)
 }
 
-pub fn import_mod(paths: &AppPaths, source_path: &Path, category: &str) -> Result<ImportResult, String> {
+fn copy_bounded<R: Read + ?Sized>(
+    reader: &mut R,
+    outpath: &Path,
+    total_extracted: &mut u64,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<(), String> {
+    let remaining_total = max_total_bytes.saturating_sub(*total_extracted);
+    let cap = max_file_bytes.min(remaining_total);
+    let mut outfile = File::create(outpath).map_err(|e| e.to_string())?;
+    let copied = io::copy(&mut reader.take(cap.saturating_add(1)), &mut outfile)
+        .map_err(|e| e.to_string())?;
+    if copied > cap {
+        drop(outfile);
+        let _ = std::fs::remove_file(outpath);
+        return Err("安全拦截：压缩包解压体积超出安全上限（疑似压缩炸弹）".to_string());
+    }
+    *total_extracted = total_extracted.saturating_add(copied);
+    Ok(())
+}
+
+pub fn import_mod(
+    paths: &AppPaths,
+    source_path: &Path,
+    category: &str,
+) -> Result<ImportResult, String> {
+    import_mod_with_limits(
+        paths,
+        source_path,
+        category,
+        MAX_ARCHIVE_ENTRIES,
+        MAX_ARCHIVE_FILE_BYTES,
+        MAX_ARCHIVE_TOTAL_BYTES,
+    )
+}
+
+pub fn import_mod_with_limits(
+    paths: &AppPaths,
+    source_path: &Path,
+    category: &str,
+    max_entries: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<ImportResult, String> {
     if !source_path.exists() {
         return Err(format!("导入源不存在：{}", source_path.display()));
     }
     paths.ensure_runtime_dirs().map_err(|e| e.to_string())?;
 
-    let (work_raw, temp_extract) = prepare_source(paths, source_path)?;
-    let result = (|| -> Result<ImportResult, String> {
-        let work_root = unwrap_single_folder(&work_raw);
-        let manifest_val = load_manifest(&work_root);
+    let (work_raw, _extract_guard) = prepare_source(
+        paths,
+        source_path,
+        max_entries,
+        max_file_bytes,
+        max_total_bytes,
+    )?;
 
-        let fallback_name = source_path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "未命名Mod".to_string());
+    let work_root = unwrap_single_folder(&work_raw);
+    let manifest_val = load_manifest(&work_root);
 
-        let (guid, raw_name, author, description, link, manifest_icon) =
-            parse_manifest_meta(manifest_val.as_ref(), &fallback_name);
+    let fallback_name = source_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "未命名Mod".to_string());
 
-        let existing = if !guid.is_empty() {
-            repository::find_by_guid(paths, &guid)
-        } else {
-            None
-        };
+    let (guid, raw_name, author, description, link, manifest_icon) =
+        parse_manifest_meta(manifest_val.as_ref(), &fallback_name);
 
-        let (mod_id, mod_dir, old_groups, updated_existing, order, enabled, final_category) =
-            if let Some(ex) = existing {
-                let og = options::load_groups(paths, &ex.id);
-                let cat = if !category.is_empty() {
-                    category.to_string()
-                } else {
-                    ex.category.clone()
-                };
-                (
-                    ex.id.clone(),
-                    PathBuf::from(&ex.mod_dir),
-                    og,
-                    true,
-                    ex.order,
-                    ex.enabled,
-                    cat,
-                )
+    let existing = if !guid.is_empty() {
+        repository::find_by_guid(paths, &guid)
+    } else {
+        None
+    };
+
+    let (mod_id, mod_dir, old_groups, updated_existing, order, enabled, final_category) =
+        if let Some(ex) = existing {
+            let valid_id = safety::validate_mod_id(&ex.id)?.to_string();
+            let dir = safety::resolve_within(&paths.mods_dir(), &valid_id)?;
+            let og = options::load_groups(paths, &valid_id);
+            let cat = if !category.is_empty() {
+                category.to_string()
             } else {
-                let id = unique_mod_id(paths, &sanitize_name(&raw_name));
-                let dir = paths.mods_dir().join(&id);
-                let max_order = repository::list_mods(paths)
-                    .iter()
-                    .map(|m| m.order)
-                    .max()
-                    .unwrap_or(-1);
-                (id, dir, Vec::new(), false, max_order + 1, false, category.to_string())
+                ex.category.clone()
             };
-
-        if mod_dir.exists() {
-            let _ = std::fs::remove_dir_all(mod_dir.join("payloads"));
-            let _ = std::fs::remove_file(mod_dir.join("options.yml"));
-        }
-        std::fs::create_dir_all(&mod_dir).map_err(|e| e.to_string())?;
-
-        let mut groups = if let Some(ref mv) = manifest_val {
-            let parsed = parse_manifest_options(mv);
-            if !parsed.is_empty() {
-                let mut gs = Vec::new();
-                for (g, mappings) in parsed {
-                    for (cid, rel_inc) in mappings {
-                        let src_inc = work_root.join(&rel_inc);
-                        let dst_inc = mod_dir.join("payloads").join(&cid);
-                        if src_inc.exists() {
-                            copy_payload(&src_inc, &dst_inc)?;
-                        }
-                    }
-                    gs.push(g);
-                }
-                gs
-            } else {
-                import_as_default_option(&mod_dir, &work_root)?
-            }
+            (valid_id, dir, og, true, ex.order, ex.enabled, cat)
         } else {
-            let opt_dirs = find_option_directories(&work_root);
-            if opt_dirs.len() >= 2 {
-                import_directory_options(&mod_dir, &opt_dirs)?
-            } else {
-                import_as_default_option(&mod_dir, &work_root)?
+            let id = unique_mod_id(paths, &sanitize_name(&raw_name));
+            safety::validate_mod_id(&id)?;
+            let dir = paths.mods_dir().join(&id);
+            let max_order = repository::list_mods(paths)
+                .iter()
+                .map(|m| m.order)
+                .max()
+                .unwrap_or(-1);
+            (
+                id,
+                dir,
+                Vec::new(),
+                false,
+                max_order + 1,
+                false,
+                category.to_string(),
+            )
+        };
+
+    // Build all payloads, images, and options into an isolated staging dir first.
+    // On any failure, the existing mod directory remains completely untouched.
+    let stage_path = paths
+        .temp_dir()
+        .join(format!("stage_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&stage_path).map_err(|e| e.to_string())?;
+    let mut stage_guard = TempDirGuard::new(stage_path.clone());
+
+    let mut groups = if let Some(ref mv) = manifest_val {
+        let parsed = parse_manifest_options(mv);
+        if !parsed.is_empty() {
+            let mut gs = Vec::new();
+            for (g, mappings) in parsed {
+                for (cid, rel_inc) in mappings {
+                    let safe_rel = safety::safe_rel_path(&rel_inc)?;
+                    let raw_cand = work_root.join(&safe_rel);
+                    if raw_cand.exists() || std::fs::symlink_metadata(&raw_cand).is_ok() {
+                        let src_inc = safety::resolve_within(&work_root, &rel_inc)?;
+                        let dst_inc = stage_path.join("payloads").join(&cid);
+                        copy_payload(&src_inc, &dst_inc)?;
+                    }
+                }
+                gs.push(g);
             }
-        };
-
-        if !old_groups.is_empty() {
-            restore_option_selection(&mut groups, &old_groups);
+            gs
+        } else {
+            import_as_default_option(&stage_path, &work_root)?
         }
-        copy_option_images(&mod_dir, &work_root, &mut groups);
+    } else {
+        let opt_dirs = find_option_directories(&work_root);
+        if opt_dirs.len() >= 2 {
+            import_directory_options(&stage_path, &opt_dirs)?
+        } else {
+            import_as_default_option(&stage_path, &work_root)?
+        }
+    };
+
+    if !old_groups.is_empty() {
+        restore_option_selection(&mut groups, &old_groups);
+    }
+    copy_option_images(&stage_path, &work_root, &mut groups);
+    let preview_rel = copy_preview(&stage_path, &work_root, &manifest_icon);
+    let opt_count = options::count_choices(&groups);
+
+    // Commit staged contents into final mod_dir transactionally.
+    let meta = ModMeta {
+        id: mod_id.clone(),
+        guid,
+        name: raw_name,
+        author,
+        link,
+        order,
+        enabled,
+        description,
+        category: final_category,
+        preview: preview_rel,
+        mod_dir: mod_dir.to_string_lossy().to_string(),
+        preview_abs: None,
+        payload_mtime: 0.0,
+        total_bytes: 0,
+        is_locked: false,
+        conflict_count: 0,
+        option_count: opt_count,
+    };
+
+    if !updated_existing && !mod_dir.exists() {
+        let mut fresh_dir_guard = TempDirGuard::new(mod_dir.clone());
+        if std::fs::rename(&stage_path, &mod_dir).is_ok() {
+            stage_guard.disarm();
+        } else {
+            // Fallback across volumes/locks: copy staged tree into mod_dir
+            std::fs::create_dir_all(&mod_dir).map_err(|e| e.to_string())?;
+            copy_dir_tree(&stage_path, &mod_dir)?;
+        }
         options::save_groups(paths, &mod_id, &groups)?;
+        repository::save_meta(&meta)?;
+        fresh_dir_guard.disarm();
+    } else {
+        std::fs::create_dir_all(&mod_dir).map_err(|e| e.to_string())?;
+        sweep_stale_backups(&mod_dir);
 
-        let preview_rel = copy_preview(&mod_dir, &work_root, &manifest_icon);
-        let opt_count = options::count_choices(&groups);
+        let swap_token = Uuid::new_v4().simple().to_string();
+        let payloads_guard = SwapRollbackGuard::begin(
+            mod_dir.join("payloads"),
+            mod_dir.join(format!("payloads.bak.{swap_token}")),
+        )?;
+        let images_guard = SwapRollbackGuard::begin(
+            mod_dir.join("images"),
+            mod_dir.join(format!("images.bak.{swap_token}")),
+        )?;
 
-        let meta = ModMeta {
-            id: mod_id.clone(),
-            guid,
-            name: raw_name,
-            author,
-            link,
-            order,
-            enabled,
-            description,
-            category: final_category,
-            preview: preview_rel,
-            mod_dir: mod_dir.to_string_lossy().to_string(),
-            preview_abs: None,
-            payload_mtime: 0.0,
-            total_bytes: 0,
-            is_locked: false,
-            conflict_count: 0,
-            option_count: opt_count,
-        };
+        let new_payloads = stage_path.join("payloads");
+        if new_payloads.exists()
+            && std::fs::rename(&new_payloads, mod_dir.join("payloads")).is_err()
+        {
+            copy_dir_tree(&new_payloads, &mod_dir.join("payloads"))?;
+        }
+        let stage_imgs = stage_path.join("images");
+        if stage_imgs.exists() && std::fs::rename(&stage_imgs, mod_dir.join("images")).is_err() {
+            copy_dir_tree(&stage_imgs, &mod_dir.join("images"))?;
+        }
+
+        // Write options.yml & mod.yml BEFORE committing backup deletion; if either fails,
+        // SwapRollbackGuard::drop automatically restores the original payloads/ and images/.
+        options::save_groups(paths, &mod_id, &groups)?;
         repository::save_meta(&meta)?;
 
-        Ok(ImportResult {
-            mod_id,
-            mod_name: meta.name,
-            updated_existing,
-            option_count: opt_count,
-        })
-    })();
-
-    if let Some(tmp) = temp_extract {
-        let _ = std::fs::remove_dir_all(tmp);
+        payloads_guard.commit();
+        images_guard.commit();
     }
-    result
+
+    Ok(ImportResult {
+        mod_id,
+        mod_name: meta.name,
+        updated_existing,
+        option_count: opt_count,
+    })
 }
 
-fn prepare_source(paths: &AppPaths, source: &Path) -> Result<(PathBuf, Option<PathBuf>), String> {
+fn copy_dir_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in WalkDir::new(src).follow_links(false).into_iter().flatten() {
+        if entry.path_is_symlink() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(src) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let target = dst.join(rel);
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+        } else if entry.file_type().is_file() {
+            if let Some(p) = target.parent() {
+                std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+            }
+            std::fs::copy(entry.path(), &target).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn prepare_source(
+    paths: &AppPaths,
+    source: &Path,
+    max_entries: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<(PathBuf, Option<TempDirGuard>), String> {
     if source.is_dir() {
         return Ok((source.to_path_buf(), None));
     }
@@ -176,53 +389,230 @@ fn prepare_source(paths: &AppPaths, source: &Path) -> Result<(PathBuf, Option<Pa
         .extension()
         .map(|s| s.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    let extract_dir = paths.temp_dir().join(format!("extract_{}", Uuid::new_v4().simple()));
+    let extract_dir = paths
+        .temp_dir()
+        .join(format!("extract_{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&extract_dir).map_err(|e| e.to_string())?;
+    let guard = TempDirGuard::new(extract_dir.clone());
 
     match ext.as_str() {
         "zip" => {
             let file = File::open(source).map_err(|e| format!("打开 ZIP 失败：{e}"))?;
-            let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("解析 ZIP 失败：{e}"))?;
+            let mut archive =
+                zip::ZipArchive::new(file).map_err(|e| format!("解析 ZIP 失败：{e}"))?;
+            if archive.len() > max_entries {
+                return Err(format!(
+                    "安全拦截：ZIP 条目数 ({}) 超过安全上限 ({max_entries})",
+                    archive.len()
+                ));
+            }
+            let mut total_extracted: u64 = 0;
             for i in 0..archive.len() {
                 let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-                let Some(enclosed) = entry.enclosed_name().map(PathBuf::from) else {
-                    continue;
-                };
-                let outpath = extract_dir.join(enclosed);
+                if let Some(mode) = entry.unix_mode() {
+                    if (mode & 0o170000) == 0o120000 {
+                        return Err(format!(
+                            "安全拦截：ZIP 包含符号链接条目 ({})",
+                            entry.name()
+                        ));
+                    }
+                }
+                let raw_name = entry.name().to_string();
+                if entry.enclosed_name().is_none() {
+                    return Err(format!("安全拦截：ZIP 包含非法穿越路径 ({raw_name})"));
+                }
+                let safe_rel = safety::safe_rel_path(&raw_name)?;
+                let outpath = guard.path().join(&safe_rel);
                 if entry.is_dir() {
-                    let _ = std::fs::create_dir_all(&outpath);
+                    std::fs::create_dir_all(&outpath).map_err(|e| e.to_string())?;
                 } else {
                     if let Some(p) = outpath.parent() {
-                        let _ = std::fs::create_dir_all(p);
+                        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
                     }
-                    let mut outfile = File::create(&outpath).map_err(|e| e.to_string())?;
-                    io::copy(&mut entry, &mut outfile).map_err(|e| e.to_string())?;
+                    copy_bounded(
+                        &mut entry,
+                        &outpath,
+                        &mut total_extracted,
+                        max_file_bytes,
+                        max_total_bytes,
+                    )?;
                 }
             }
-            Ok((extract_dir.clone(), Some(extract_dir)))
+            Ok((extract_dir, Some(guard)))
         }
         "7z" => {
-            sevenz_rust::decompress_file(source, &extract_dir)
-                .map_err(|e| format!("解压 7z 失败：{e}"))?;
-            Ok((extract_dir.clone(), Some(extract_dir)))
+            let mut entry_count: usize = 0;
+            let mut total_extracted: u64 = 0;
+            let mut security_err: Option<String> = None;
+            let base_extract = guard.path().to_path_buf();
+
+            let decomp_res = sevenz_rust::decompress_file_with_extract_fn(
+                source,
+                &base_extract,
+                |entry, reader, _| {
+                    entry_count += 1;
+                    if entry_count > max_entries {
+                        security_err = Some(format!(
+                            "安全拦截：7z 条目数超过安全上限 ({max_entries})"
+                        ));
+                        return Ok(false);
+                    }
+                    if entry.is_anti_item {
+                        return Ok(true);
+                    }
+                    if entry.has_windows_attributes {
+                        let win_reparse = (entry.windows_attributes & 0x0400) != 0;
+                        let unix_symlink = ((entry.windows_attributes >> 16) & 0o170000) == 0o120000;
+                        if win_reparse || unix_symlink {
+                            security_err = Some(format!(
+                                "安全拦截：7z 包含符号链接条目 ({})",
+                                entry.name()
+                            ));
+                            return Ok(false);
+                        }
+                    }
+                    let safe_rel = match safety::safe_rel_path(entry.name()) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            security_err = Some(format!("安全拦截：7z 路径非法 ({e})"));
+                            return Ok(false);
+                        }
+                    };
+                    let outpath = base_extract.join(&safe_rel);
+                    if entry.is_directory() {
+                        if let Err(e) = std::fs::create_dir_all(&outpath) {
+                            security_err = Some(e.to_string());
+                            return Ok(false);
+                        }
+                        return Ok(true);
+                    }
+                    if let Some(p) = outpath.parent() {
+                        if let Err(e) = std::fs::create_dir_all(p) {
+                            security_err = Some(e.to_string());
+                            return Ok(false);
+                        }
+                    }
+                    if !entry.has_stream() {
+                        if let Err(e) = File::create(&outpath) {
+                            security_err = Some(e.to_string());
+                            return Ok(false);
+                        }
+                        return Ok(true);
+                    }
+                    if let Err(e) = copy_bounded(
+                        reader,
+                        &outpath,
+                        &mut total_extracted,
+                        max_file_bytes,
+                        max_total_bytes,
+                    ) {
+                        security_err = Some(e);
+                        return Ok(false);
+                    }
+                    Ok(true)
+                },
+            );
+
+            if let Some(err) = security_err {
+                return Err(err);
+            }
+            decomp_res.map_err(|e| format!("解压 7z 失败：{e}"))?;
+            Ok((extract_dir, Some(guard)))
         }
         "rar" => {
+            validate_rar_with_7z_cli(source, max_entries, max_file_bytes, max_total_bytes)?;
             let status = Command::new("7z")
-                .args(["x", "-y", &format!("-o{}", extract_dir.display()), "--"])
+                .args(["x", "-y", &format!("-o{}", guard.path().display()), "--"])
                 .arg(source)
                 .output()
                 .map_err(|_| "未找到 7-Zip，请安装并将 7z.exe 加入 PATH 后重试".to_string())?;
             if !status.status.success() {
-                let _ = std::fs::remove_dir_all(&extract_dir);
                 return Err("7-Zip 解压 RAR 失败".to_string());
             }
-            Ok((extract_dir.clone(), Some(extract_dir)))
+            verify_extracted_tree(guard.path(), max_entries, max_total_bytes)?;
+            Ok((extract_dir, Some(guard)))
         }
-        _ => {
-            let _ = std::fs::remove_dir_all(&extract_dir);
-            Err(format!("不支持的压缩包格式：.{ext}"))
+        _ => Err(format!("不支持的压缩包格式：.{ext}")),
+    }
+}
+
+fn validate_rar_with_7z_cli(
+    source: &Path,
+    max_entries: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<(), String> {
+    let out = Command::new("7z")
+        .args(["l", "-slt", "--"])
+        .arg(source)
+        .output()
+        .map_err(|_| "未找到 7-Zip，请安装并将 7z.exe 加入 PATH 后重试".to_string())?;
+    if !out.status.success() {
+        return Err("7-Zip 检查 RAR 目录结构失败".to_string());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut in_entries = false;
+    let mut count = 0usize;
+    let mut total_bytes = 0u64;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "----------" {
+            in_entries = true;
+            continue;
+        }
+        if !in_entries {
+            continue;
+        }
+        if let Some(path) = trimmed.strip_prefix("Path = ") {
+            count += 1;
+            if count > max_entries {
+                return Err(format!("安全拦截：RAR 条目数超过安全上限 ({max_entries})"));
+            }
+            safety::safe_rel_path(path)?;
+        } else if let Some(sz) = trimmed.strip_prefix("Size = ") {
+            if let Ok(n) = sz.trim().parse::<u64>() {
+                if n > max_file_bytes {
+                    return Err("安全拦截：RAR 单文件体积超出安全上限".to_string());
+                }
+                total_bytes = total_bytes.saturating_add(n);
+                if total_bytes > max_total_bytes {
+                    return Err("安全拦截：RAR 解压总体积超出安全上限".to_string());
+                }
+            }
+        } else if let Some(attr) = trimmed.strip_prefix("Attributes = ") {
+            if attr.contains('L') || attr.starts_with('l') {
+                return Err("安全拦截：RAR 包含符号链接条目".to_string());
+            }
         }
     }
+    Ok(())
+}
+
+fn verify_extracted_tree(
+    root: &Path,
+    max_entries: usize,
+    max_total_bytes: u64,
+) -> Result<(), String> {
+    let mut count = 0usize;
+    let mut total = 0u64;
+    for entry in WalkDir::new(root).follow_links(false).into_iter().flatten() {
+        if entry.path_is_symlink() {
+            return Err("安全拦截：解压产物包含符号链接".to_string());
+        }
+        count += 1;
+        if count > max_entries {
+            return Err(format!("安全拦截：解压文件数超过安全上限 ({max_entries})"));
+        }
+        if entry.file_type().is_file() {
+            if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+                if total > max_total_bytes {
+                    return Err("安全拦截：解压总体积超出安全上限".to_string());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn unwrap_single_folder(root: &Path) -> PathBuf {
@@ -236,7 +626,12 @@ fn unwrap_single_folder(root: &Path) -> PathBuf {
             .map(|e| e.path())
             .filter(|p| p.file_name().map(|n| n != "__MACOSX").unwrap_or(true))
             .collect();
-        if entries.len() == 1 && entries[0].is_dir() {
+        if entries.len() == 1
+            && entries[0].is_dir()
+            && !std::fs::symlink_metadata(&entries[0])
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+        {
             current = entries[0].clone();
         } else {
             break;
@@ -289,7 +684,11 @@ fn parse_manifest_meta(
     let name = get_str_any(m, &["Name", "name"]);
     (
         get_str_any(m, &["Guid", "guid"]),
-        if name.is_empty() { fallback_name.to_string() } else { name },
+        if name.is_empty() {
+            fallback_name.to_string()
+        } else {
+            name
+        },
         get_str_any(m, &["Author", "author"]),
         get_str_any(m, &["Description", "description"]),
         get_str_any(m, &["Link", "link"]),
@@ -335,11 +734,19 @@ fn parse_manifest_options(
             continue;
         }
         let gname = get_str_any(item, &["Name", "name"]);
-        let gname = if gname.is_empty() { format!("选项 {}", idx + 1) } else { gname };
+        let gname = if gname.is_empty() {
+            format!("选项 {}", idx + 1)
+        } else {
+            gname
+        };
         let gdesc = get_str_any(item, &["Description", "description"]);
         let gimg = {
             let s = get_str_any(item, &["Image", "image"]);
-            if s.is_empty() { None } else { Some(s) }
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
         };
         let gid = slug_id(&gname, &format!("root:g:{idx}"));
         let mut mappings = Vec::new();
@@ -367,11 +774,19 @@ fn parse_manifest_options(
                     mappings.push((scid, ss.to_string()));
                 } else if sub.is_object() {
                     let sname = get_str_any(sub, &["Name", "name"]);
-                    let sname = if sname.is_empty() { format!("子选项 {}", sidx + 1) } else { sname };
+                    let sname = if sname.is_empty() {
+                        format!("子选项 {}", sidx + 1)
+                    } else {
+                        sname
+                    };
                     let sdesc = get_str_any(sub, &["Description", "description"]);
                     let simg = {
                         let s = get_str_any(sub, &["Image", "image"]);
-                        if s.is_empty() { None } else { Some(s) }
+                        if s.is_empty() {
+                            None
+                        } else {
+                            Some(s)
+                        }
                     };
                     let scid = slug_id(&sname, &format!("{gid}:{sidx}"));
                     let inc = extract_include(sub);
@@ -454,9 +869,15 @@ fn extract_include(obj: &serde_json::Value) -> String {
 }
 
 fn contains_patch_files(dir: &Path) -> bool {
-    WalkDir::new(dir).into_iter().flatten().any(|e| {
-        e.file_type().is_file() && is_patch_filename(&e.file_name().to_string_lossy())
-    })
+    WalkDir::new(dir)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+        .any(|e| {
+            !e.path_is_symlink()
+                && e.file_type().is_file()
+                && is_patch_filename(&e.file_name().to_string_lossy())
+        })
 }
 
 fn find_option_directories(source: &Path) -> Vec<PathBuf> {
@@ -476,6 +897,9 @@ fn find_option_directories(source: &Path) -> Vec<PathBuf> {
         .into_iter()
         .filter(|p| {
             p.is_dir()
+                && !std::fs::symlink_metadata(p)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
                 && p.file_name()
                     .map(|n| n.to_string_lossy().to_lowercase() != "images")
                     .unwrap_or(false)
@@ -543,13 +967,15 @@ fn import_directory_options(
 fn copy_payload(source: &Path, target: &Path) -> Result<(), String> {
     std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
     if source.is_file() {
-        if let Some(fname) = source.file_name() {
-            std::fs::copy(source, target.join(fname)).map_err(|e| e.to_string())?;
+        if let Some(fname) = source.file_name().and_then(|s| s.to_str()) {
+            if is_patch_filename(fname) {
+                std::fs::copy(source, target.join(fname)).map_err(|e| e.to_string())?;
+            }
         }
         return Ok(());
     }
-    for entry in WalkDir::new(source).into_iter().flatten() {
-        if !entry.file_type().is_file() {
+    for entry in WalkDir::new(source).follow_links(false).into_iter().flatten() {
+        if entry.path_is_symlink() || !entry.file_type().is_file() {
             continue;
         }
         if !is_patch_filename(&entry.file_name().to_string_lossy()) {
@@ -570,14 +996,15 @@ fn copy_payload(source: &Path, target: &Path) -> Result<(), String> {
 fn copy_preview(mod_dir: &Path, source: &Path, manifest_icon: &str) -> Option<String> {
     let mut found: Option<PathBuf> = None;
     if !manifest_icon.is_empty() {
-        let cand = source.join(manifest_icon);
-        if cand.is_file() {
-            found = Some(cand);
+        if let Ok(cand) = safety::resolve_within(source, manifest_icon) {
+            if cand.is_file() {
+                found = Some(cand);
+            }
         }
     }
     if found.is_none() {
-        for entry in WalkDir::new(source).into_iter().flatten() {
-            if !entry.file_type().is_file() {
+        for entry in WalkDir::new(source).follow_links(false).into_iter().flatten() {
+            if entry.path_is_symlink() || !entry.file_type().is_file() {
                 continue;
             }
             if let Some(ext) = entry.path().extension().and_then(|s| s.to_str()) {
@@ -592,6 +1019,7 @@ fn copy_preview(mod_dir: &Path, source: &Path, manifest_icon: &str) -> Option<St
     let ext = src
         .extension()
         .map(|s| s.to_string_lossy().to_lowercase())
+        .filter(|e| IMAGE_EXTS.contains(&e.as_str()))
         .unwrap_or_else(|| "png".to_string());
     let img_dir = mod_dir.join("images");
     std::fs::create_dir_all(&img_dir).ok()?;
@@ -604,13 +1032,14 @@ fn copy_option_images(mod_dir: &Path, source: &Path, groups: &mut [OptionGroup])
     let opt_dir = mod_dir.join("images").join("options");
     let copy_one = |rel: &Option<String>, tag: &str| -> Option<String> {
         let rel_str = rel.as_ref()?;
-        let src = source.join(rel_str);
+        let src = safety::resolve_within(source, rel_str).ok()?;
         if !src.is_file() {
             return None;
         }
         let ext = src
             .extension()
             .map(|s| s.to_string_lossy().to_lowercase())
+            .filter(|e| IMAGE_EXTS.contains(&e.as_str()))
             .unwrap_or_else(|| "png".to_string());
         std::fs::create_dir_all(&opt_dir).ok()?;
         let fname = format!("{}.{ext}", sanitize_name(tag));

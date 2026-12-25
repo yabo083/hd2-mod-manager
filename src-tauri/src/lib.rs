@@ -191,12 +191,12 @@ fn update_mod_meta(
     meta.name = if payload.name.trim().is_empty() {
         meta.id.clone()
     } else {
-        payload.name.trim().to_string()
+        payload.name.trim().chars().take(256).collect()
     };
-    meta.author = payload.author.trim().to_string();
-    meta.link = payload.link.trim().to_string();
-    meta.category = payload.category.trim().to_string();
-    meta.description = payload.description.trim().to_string();
+    meta.author = payload.author.trim().chars().take(128).collect();
+    meta.link = payload.link.trim().chars().take(2048).collect();
+    meta.category = payload.category.trim().chars().take(64).collect();
+    meta.description = payload.description.trim().chars().take(16_384).collect();
     repository::save_meta(&meta)?;
     Ok(build_library_snapshot(&state))
 }
@@ -257,13 +257,24 @@ async fn import_local_mods(
 
 #[tauri::command]
 fn set_install_dir(state: State<'_, AppState>, dir: String) -> Result<LibrarySnapshot, String> {
-    let mut p = PathBuf::from(dir.trim());
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return Err("游戏目录不能为空".to_string());
+    }
+    let mut p = PathBuf::from(trimmed);
     if p.join("data").is_dir()
         && p.file_name()
             .map(|n| !n.to_string_lossy().eq_ignore_ascii_case("data"))
             .unwrap_or(true)
     {
         p = p.join("data");
+    }
+    if !p.is_dir() {
+        return Err(format!("所选游戏目录不存在：{}", p.display()));
+    }
+    let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+    if canon.parent().is_none() {
+        return Err("安全拦截：不能将磁盘根目录设为游戏 data 目录".to_string());
     }
     config::save_install_dir(&state.paths, &p).map_err(|e| e.to_string())?;
     Ok(build_library_snapshot(&state))
@@ -1075,5 +1086,168 @@ mod tests {
             marketplace::nexus_thumbnail_candidate("https://ayakamods.com/data/resource_icons/0/1.jpg"),
             None
         );
+    }
+
+    #[test]
+    fn test_safety_containment_and_mod_id_guards() {
+        use crate::core::safety;
+
+        // mod_id traversal & Windows reserved device names
+        for bad in [
+            "",
+            " ",
+            ".",
+            "..",
+            "../evil",
+            "..\\evil",
+            "a/b",
+            "a\\b",
+            "C:\\Windows",
+            "CON",
+            "nul",
+            "COM1.txt",
+            "lpt9",
+            " lead",
+        ] {
+            assert!(safety::validate_mod_id(bad).is_err(), "expected error for {bad:?}");
+        }
+        assert!(safety::validate_mod_id("my_mod_v2").is_ok());
+
+        // sanitize_windows_name protects reserved names & lengths
+        assert_eq!(safety::sanitize_windows_name("CON"), "mod_CON");
+        assert_eq!(safety::sanitize_windows_name(".."), "unnamed_mod");
+        let long = "a".repeat(250);
+        assert!(safety::sanitize_windows_name(&long).chars().count() <= 120);
+
+        // Repository delete_mod & options::save_groups reject traversal
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        paths.ensure_runtime_dirs().unwrap();
+        let sentinel = tmp.path().join("sentinel.txt");
+        std::fs::write(&sentinel, "keep").unwrap();
+
+        assert!(repository::delete_mod(&paths, "..\\..").is_err());
+        assert!(repository::delete_mod(&paths, "../..").is_err());
+        assert!(sentinel.is_file());
+        assert!(options::save_groups(&paths, "..\\..", &[]).is_err());
+        assert!(options::save_groups(&paths, "nonexistent_mod", &[]).is_err());
+
+        // options::selected_payload_roots blocks escaped payloads
+        let mdir = paths.mods_dir().join("safe_mod");
+        std::fs::create_dir_all(&mdir).unwrap();
+        let escaped_yaml = "- id: g1\n  name: G\n  multiple: false\n  choices:\n    - id: c1\n      name: C\n      payload: '..\\\\..\\\\..'\n      selected: true\n";
+        std::fs::write(mdir.join("options.yml"), escaped_yaml).unwrap();
+        assert!(options::selected_payload_roots(&paths, "safe_mod").is_empty());
+
+        // purge_all blocks non-data directories
+        let wrong_dir = tmp.path().join("not_game_folder");
+        std::fs::create_dir_all(&wrong_dir).unwrap();
+        std::fs::write(wrong_dir.join("9ba626afa44a3aa3.patch_0"), b"x").unwrap();
+        assert!(deploy::purge_all(&paths, &wrong_dir).is_err());
+        assert!(wrong_dir.join("9ba626afa44a3aa3.patch_0").is_file());
+
+        // deploy stale-file deletion ignores path-traversal entries in deploy_state.json
+        let game_data = tmp.path().join("Game").join("data");
+        std::fs::create_dir_all(&game_data).unwrap();
+        let outside = tmp.path().join("Game").join("keep_me.txt");
+        std::fs::write(&outside, b"important").unwrap();
+        let bad_state = serde_json::json!({
+            "version": 1,
+            "install_dir": game_data.to_string_lossy(),
+            "updated_at": 0.0,
+            "files": {
+                "..\\keep_me.txt": {
+                    "source": "", "mod_id": "x", "archive_hash": "x",
+                    "patch_number": 0, "size": 1, "mtime_ns": 0, "mode": "copy"
+                }
+            }
+        });
+        std::fs::write(paths.deploy_state_file(), bad_state.to_string()).unwrap();
+        deploy::deploy(&paths, &game_data, "auto").unwrap();
+        assert!(outside.is_file(), "traversal entry in deploy_state must not delete outside files");
+    }
+
+    #[test]
+    fn test_importer_blocks_manifest_traversal_zip_slip_and_preserves_existing_on_failure() {
+        use std::io::Write;
+
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        paths.ensure_runtime_dirs().unwrap();
+
+        // 1. Import a valid mod with a GUID
+        let v1_src = tmp.path().join("mod_v1");
+        std::fs::create_dir_all(v1_src.join("opt1")).unwrap();
+        std::fs::write(
+            v1_src.join("manifest.json"),
+            r#"{"Guid":"guid-test-1","Name":"MyMod","Options":[{"Name":"Opt1","Include":"opt1"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(v1_src.join("opt1").join("9ba626afa44a3aa3.patch_0"), b"V1_DATA").unwrap();
+        let imp1 = importer::import_mod(&paths, &v1_src, "").unwrap();
+        assert_eq!(imp1.mod_id, "MyMod");
+
+        // 2. Try updating the SAME GUID with a malicious manifest.json attempting traversal
+        let v2_bad = tmp.path().join("mod_v2_bad");
+        std::fs::create_dir_all(&v2_bad).unwrap();
+        std::fs::write(
+            v2_bad.join("manifest.json"),
+            r#"{"Guid":"guid-test-1","Name":"MyMod","Options":[{"Name":"Evil","Include":"../../outside"}]}"#,
+        )
+        .unwrap();
+        assert!(importer::import_mod(&paths, &v2_bad, "").is_err());
+
+        // Existing v1 payload MUST still be intact thanks to staging!
+        let roots = options::selected_payload_roots(&paths, "MyMod");
+        assert_eq!(roots.len(), 1);
+        assert!(roots[0].join("9ba626afa44a3aa3.patch_0").is_file());
+
+        // 2b. Valid update replacing preview.png with preview.jpg cleans stale preview.png
+        let mod_dir = paths.mods_dir().join("MyMod");
+        std::fs::create_dir_all(mod_dir.join("images")).unwrap();
+        std::fs::write(mod_dir.join("images").join("preview.png"), b"OLD_PNG").unwrap();
+        let v2_ok = tmp.path().join("mod_v2_ok");
+        std::fs::create_dir_all(v2_ok.join("opt1")).unwrap();
+        std::fs::write(
+            v2_ok.join("manifest.json"),
+            r#"{"Guid":"guid-test-1","Name":"MyMod","IconPath":"cover.jpg","Options":[{"Name":"Opt1","Include":"opt1"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(v2_ok.join("cover.jpg"), b"NEW_JPG").unwrap();
+        std::fs::write(v2_ok.join("opt1").join("9ba626afa44a3aa3.patch_0"), b"V2_DATA").unwrap();
+        importer::import_mod(&paths, &v2_ok, "").unwrap();
+        assert!(!mod_dir.join("images").join("preview.png").exists(), "stale preview.png should be cleaned on update");
+        assert!(mod_dir.join("images").join("preview.jpg").is_file());
+
+        // 3. ZIP with traversal entry must be rejected and temp/extract_* cleaned up
+        let bad_zip_path = tmp.path().join("evil.zip");
+        {
+            let f = std::fs::File::create(&bad_zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../escape.txt", opts).unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(importer::import_mod(&paths, &bad_zip_path, "").is_err());
+        let leftover_extracts: Vec<_> = std::fs::read_dir(paths.temp_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("extract_"))
+            .collect();
+        assert!(leftover_extracts.is_empty(), "extract temp dir must be cleaned up on error");
+
+        // 4. Archive bomb size cap test
+        let bomb_zip = tmp.path().join("bomb.zip");
+        {
+            let f = std::fs::File::create(&bomb_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("9ba626afa44a3aa3.patch_0", opts).unwrap();
+            zw.write_all(&vec![b'A'; 4096]).unwrap();
+            zw.finish().unwrap();
+        }
+        let err = importer::import_mod_with_limits(&paths, &bomb_zip, "", 100, 1024, 1024);
+        assert!(err.is_err(), "archive exceeding byte budget must be rejected");
     }
 }
