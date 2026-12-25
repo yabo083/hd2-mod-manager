@@ -1066,9 +1066,21 @@ export function App() {
 
         <Toaster
           position="bottom-right"
-          richColors
           closeButton
+          gap={10}
+          offset={16}
           theme={isCurrentlyDark ? "dark" : "light"}
+          toastOptions={{
+            classNames: {
+              toast: "hd2-toast",
+              title: "hd2-toast-title",
+              description: "hd2-toast-desc",
+              actionButton: "hd2-toast-action",
+              cancelButton: "hd2-toast-cancel",
+              closeButton: "hd2-toast-close",
+              icon: "hd2-toast-icon",
+            },
+          }}
         />
 
         <div className="relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden">

@@ -335,6 +335,18 @@ fn import_mod_from_extracted(
         }
     };
 
+    if !contains_patch_files(&stage_path.join("payloads")) {
+        if let Some(sample) = find_external_tool_sample(work_root) {
+            return Err(format!(
+                "未检测到 Helldivers 2 补丁文件（*.patch_*）。检测到外部工具/插件文件（{sample}），此类独立程序需手动下载解压运行，无法作为补丁 Mod 导入。"
+            ));
+        }
+        return Err(
+            "未检测到任何有效的 Helldivers 2 补丁文件（*.patch_*），已取消入库以避免生成空壳目录。"
+                .to_string(),
+        );
+    }
+
     if !old_groups.is_empty() {
         restore_option_selection(&mut groups, &old_groups);
     }
@@ -954,6 +966,25 @@ fn extract_include(obj: &serde_json::Value) -> String {
         }
     }
     String::new()
+}
+
+fn find_external_tool_sample(dir: &Path) -> Option<String> {
+    const TOOL_EXTS: [&str; 8] = ["exe", "dll", "asi", "bat", "cmd", "ps1", "py", "lua"];
+    for entry in WalkDir::new(dir).follow_links(false).into_iter().flatten() {
+        if entry.path_is_symlink() || !entry.file_type().is_file() {
+            continue;
+        }
+        let ext = entry
+            .path()
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if TOOL_EXTS.contains(&ext.as_str()) {
+            return Some(entry.file_name().to_string_lossy().to_string());
+        }
+    }
+    None
 }
 
 fn contains_patch_files(dir: &Path) -> bool {

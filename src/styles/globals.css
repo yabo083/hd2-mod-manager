@@ -272,3 +272,146 @@ input[type="range"].hd2-slider:focus-visible {
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+/* Native Frosted-Glass Toast System (matches Obsidian / Alabaster Acrylic UI) */
+[data-sonner-toaster] {
+  font-family: var(--font-sans) !important;
+}
+
+[data-sonner-toast].hd2-toast {
+  background: var(--surface-elevated) !important;
+  border: 1px solid var(--border-strong) !important;
+  color: var(--text-primary) !important;
+  border-radius: 14px !important;
+  padding: 12px 32px 12px 14px !important;
+  gap: 10px !important;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.22), 0 1px 0 rgba(255, 255, 255, 0.06) inset !important;
+  backdrop-filter: blur(24px) saturate(1.25);
+  -webkit-backdrop-filter: blur(24px) saturate(1.25);
+}
+
+.dark [data-sonner-toast].hd2-toast {
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45), 0 1px 0 rgba(255, 255, 255, 0.06) inset !important;
+}
+
+html[data-material="solid"] [data-sonner-toast].hd2-toast {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  [data-sonner-toast].hd2-toast {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+}
+
+[data-sonner-toast].hd2-toast[data-type="success"] {
+  border-color: rgba(16, 185, 129, 0.28) !important;
+}
+[data-sonner-toast].hd2-toast[data-type="error"] {
+  border-color: rgba(244, 63, 94, 0.34) !important;
+}
+[data-sonner-toast].hd2-toast[data-type="warning"] {
+  border-color: rgba(245, 158, 11, 0.34) !important;
+}
+[data-sonner-toast].hd2-toast[data-type="info"] {
+  border-color: var(--accent-border) !important;
+}
+
+[data-sonner-toast].hd2-toast .hd2-toast-icon {
+  margin: 0 !important;
+  width: 24px !important;
+  height: 24px !important;
+  border-radius: 8px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  flex-shrink: 0 !important;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+[data-sonner-toast].hd2-toast .hd2-toast-icon > svg {
+  margin: 0 !important;
+  width: 15px !important;
+  height: 15px !important;
+}
+[data-sonner-toast].hd2-toast[data-type="success"] .hd2-toast-icon {
+  background: rgba(16, 185, 129, 0.14);
+  color: #10b981;
+}
+.dark [data-sonner-toast].hd2-toast[data-type="success"] .hd2-toast-icon {
+  color: #34d399;
+}
+[data-sonner-toast].hd2-toast[data-type="error"] .hd2-toast-icon {
+  background: rgba(244, 63, 94, 0.14);
+  color: #e11d48;
+}
+.dark [data-sonner-toast].hd2-toast[data-type="error"] .hd2-toast-icon {
+  color: #fb7185;
+}
+[data-sonner-toast].hd2-toast[data-type="warning"] .hd2-toast-icon {
+  background: rgba(245, 158, 11, 0.14);
+  color: #d97706;
+}
+.dark [data-sonner-toast].hd2-toast[data-type="warning"] .hd2-toast-icon {
+  color: #fbbf24;
+}
+
+[data-sonner-toast].hd2-toast .hd2-toast-title {
+  font-size: 12.5px !important;
+  font-weight: 550 !important;
+  line-height: 1.45 !important;
+  color: var(--text-primary) !important;
+}
+
+[data-sonner-toast].hd2-toast .hd2-toast-desc {
+  font-size: 11.5px !important;
+  line-height: 1.4 !important;
+  color: var(--text-secondary) !important;
+  margin-top: 2px;
+}
+
+[data-sonner-toast].hd2-toast .hd2-toast-action {
+  background: var(--accent-soft) !important;
+  color: var(--accent) !important;
+  border: 1px solid var(--accent-border) !important;
+  border-radius: 8px !important;
+  font-size: 11.5px !important;
+  font-weight: 550 !important;
+  height: 26px !important;
+  padding: 0 10px !important;
+  transition: background-color 150ms ease, color 150ms ease !important;
+}
+[data-sonner-toast].hd2-toast .hd2-toast-action:hover {
+  background: var(--accent-solid) !important;
+  color: var(--accent-fg) !important;
+}
+
+[data-sonner-toast].hd2-toast .hd2-toast-cancel {
+  background: var(--surface-subtle) !important;
+  color: var(--text-secondary) !important;
+  border-radius: 8px !important;
+  font-size: 11.5px !important;
+}
+
+[data-sonner-toast].hd2-toast .hd2-toast-close {
+  position: absolute !important;
+  left: unset !important;
+  right: 8px !important;
+  top: 8px !important;
+  transform: none !important;
+  width: 20px !important;
+  height: 20px !important;
+  border-radius: 6px !important;
+  border: 0 !important;
+  background: transparent !important;
+  color: var(--text-muted) !important;
+  opacity: 0.65;
+  transition: opacity 150ms ease, background-color 150ms ease, color 150ms ease !important;
+}
+[data-sonner-toast].hd2-toast .hd2-toast-close:hover {
+  opacity: 1;
+  background: var(--surface-subtle) !important;
+  color: var(--text-primary) !important;
+}
