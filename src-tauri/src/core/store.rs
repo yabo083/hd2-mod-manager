@@ -7,17 +7,14 @@
 //! crash, power loss, or a concurrently running HD2MM instance (`--cli` / `--mcp` /
 //! a second GUI window) can never observe a truncated or half-written file.
 //!
-//! Toolchain note: `std::fs::File::try_lock` / `unlock` were stabilized in Rust 1.89;
-//! `Cargo.toml` pins `rust-version = "1.89"` and the build is verified with
-//! `rustc 1.89.0`, so the stable API is used directly (no `fs2`/`fs4` dependency).
+//! Atomic replacement delegates to `tempfile::NamedTempFile::persist`, and cross-process
+//! advisory locking uses Rust 1.89's stabilized `std::fs::File::try_lock` / `unlock`.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-
-use uuid::Uuid;
 
 use crate::core::paths::AppPaths;
 
@@ -32,160 +29,78 @@ pub const WORKSPACE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
-/// Removes the sibling temp file if we bail out before the atomic rename succeeds.
-struct TempFileGuard {
-    path: Option<PathBuf>,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
-/// `<parent>/<name>.<pid>.<uuid>.tmp` — unique per process *and* per call so concurrent
-/// writers never clobber each other's temp file, while staying a sibling of the target
-/// (required for an atomic same-directory rename).
-fn sibling_temp_path(target: &Path) -> Result<PathBuf, String> {
-    let Some(file_name) = target.file_name() else {
-        return Err(format!("无效的目标文件路径：{}", target.display()));
-    };
-    let name = file_name.to_string_lossy();
-    let parent = target.parent().unwrap_or_else(|| Path::new(""));
-    Ok(parent.join(format!(
-        "{name}.{}.{}.tmp",
-        std::process::id(),
-        Uuid::new_v4().simple()
-    )))
-}
-
-/// Atomically write `bytes` to `path`.
+/// Atomically write `bytes` to `path` via `tempfile::NamedTempFile::persist`.
 ///
 /// Guarantees:
 /// 1. Parent directories are created when missing.
-/// 2. Data is written to a unique sibling temp file (RAII-cleaned on any error).
-/// 3. `sync_all()` is called and the handle is closed *before* the rename, so a crash can
-///    never leave a half-written file under the final name and Windows never reports a
-///    sharing violation during replacement.
-/// 4. The replacement itself is atomic (`MoveFileExW(MOVEFILE_REPLACE_EXISTING |
-///    MOVEFILE_WRITE_THROUGH)` on Windows, `rename(2)` elsewhere) and never deletes the
-///    existing file first.
+/// 2. Data is written to a unique sibling temp file in the same directory (auto-removed on drop).
+/// 3. `sync_all()` flushes file contents to disk before `persist()` atomically replaces `path`
+///    (`MoveFileExW(MOVEFILE_REPLACE_EXISTING)` on Windows via `FILE_SHARE_DELETE`, or
+///    `rename(2)` on Unix), with a Windows `std::fs::rename` fallback for >MAX_PATH verbatim
+///    paths where `tempfile`'s direct `MoveFileExW` call may fail.
+///    (Note: `tempfile::persist` does not pass `MOVEFILE_WRITE_THROUGH` or fsync the parent dir.)
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("创建目录失败 ({}): {e}", parent.display()))?;
+    if path.file_name().is_none() {
+        return Err(format!("无效的目标文件路径：{}", path.display()));
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p)
+                .map_err(|e| format!("创建目录失败 ({}): {e}", p.display()))?;
+            p
+        }
+        _ => Path::new("."),
+    };
+
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".hd2mm-")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .map_err(|e| format!("创建临时文件失败 ({}): {e}", parent.display()))?;
+
+    tmp.write_all(bytes)
+        .map_err(|e| format!("写入临时文件失败 ({}): {e}", tmp.path().display()))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("刷新临时文件失败 ({}): {e}", tmp.path().display()))?;
+
+    match tmp.persist(path) {
+        Ok(_file) => Ok(()),
+        Err(pe) => {
+            #[cfg(windows)]
+            {
+                // `tempfile::NamedTempFile::persist` invokes `MoveFileExW` without `\\?\`
+                // verbatim prefixing. For >MAX_PATH targets, close the handle and fall back
+                // to `std::fs::rename` (which applies verbatim long-path prefixing in std).
+                let is_long_path_err = pe.error.raw_os_error() == Some(206)
+                    || pe.error.kind() == std::io::ErrorKind::NotFound
+                    || path.as_os_str().len() > 240;
+                if is_long_path_err {
+                    let tp = pe.file.into_temp_path();
+                    if std::fs::rename(&tp, path).is_ok() {
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "原子替换文件失败 ({} -> {}): {}",
+                        tp.display(),
+                        path.display(),
+                        pe.error
+                    ));
+                }
+            }
+            Err(format!(
+                "原子替换文件失败 ({} -> {}): {}",
+                pe.file.path().display(),
+                path.display(),
+                pe.error
+            ))
         }
     }
-
-    let tmp_path = sibling_temp_path(path)?;
-    let mut cleanup = TempFileGuard::new(tmp_path.clone());
-
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|e| format!("创建临时文件失败 ({}): {e}", tmp_path.display()))?;
-        file.write_all(bytes)
-            .map_err(|e| format!("写入临时文件失败 ({}): {e}", tmp_path.display()))?;
-        file.sync_all()
-            .map_err(|e| format!("刷新临时文件失败 ({}): {e}", tmp_path.display()))?;
-        // `file` drops here: the handle is closed before the rename.
-    }
-
-    replace_file(&tmp_path, path)?;
-    cleanup.disarm();
-    Ok(())
 }
 
 /// Atomically write UTF-8 `text` to `path` (see [`atomic_write_bytes`]).
 pub fn atomic_write_text(path: &Path, text: &str) -> Result<(), String> {
     atomic_write_bytes(path, text.as_bytes())
-}
-
-#[cfg(not(windows))]
-fn replace_file(tmp: &Path, target: &Path) -> Result<(), String> {
-    std::fs::rename(tmp, target).map_err(|e| {
-        format!(
-            "原子替换文件失败 ({} -> {}): {e}",
-            tmp.display(),
-            target.display()
-        )
-    })
-}
-
-#[cfg(windows)]
-fn replace_file(tmp: &Path, target: &Path) -> Result<(), String> {
-    // Raw Win32 FFI (zero extra crate deps). MOVEFILE_REPLACE_EXISTING makes replacing an
-    // existing file a single atomic operation; we NEVER fall back to `remove_file(target)`.
-    extern "system" {
-        fn MoveFileExW(
-            lp_existing_file_name: *const u16,
-            lp_new_file_name: *const u16,
-            dw_flags: u32,
-        ) -> i32;
-    }
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-
-    let from = win32_wide_path(tmp);
-    let to = win32_wide_path(target);
-    let ok = unsafe {
-        MoveFileExW(
-            from.as_ptr(),
-            to.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(format!(
-            "原子替换文件失败 ({} -> {}): {err}",
-            tmp.display(),
-            target.display()
-        ));
-    }
-    Ok(())
-}
-
-/// Encode a path as a NUL-terminated UTF-16 buffer, switching to the `\\?\` verbatim form
-/// for long paths (mirrors what `std::fs` does internally; `MoveFileExW` otherwise rejects
-/// anything past MAX_PATH).
-#[cfg(windows)]
-fn win32_wide_path(path: &Path) -> Vec<u16> {
-    const MAX_NON_VERBATIM_LEN: usize = 240;
-
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
-    let text = abs.to_string_lossy().replace('/', "\\");
-    let final_text = if text.len() > MAX_NON_VERBATIM_LEN && !text.starts_with(r"\\?\") {
-        if let Some(unc) = text.strip_prefix(r"\\") {
-            format!(r"\\?\UNC\{unc}")
-        } else {
-            format!(r"\\?\{text}")
-        }
-    } else {
-        text
-    };
-    final_text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// Path of the cross-process advisory lock file for this HD2MM data directory.

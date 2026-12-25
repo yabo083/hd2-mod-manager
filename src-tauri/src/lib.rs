@@ -673,27 +673,22 @@ async fn install_update_and_relaunch(
     );
 
     // Acquire the workspace write lock so we never exit mid-deploy or mid-import, then perform
-    // the atomic in-place executable swap and spawn the updated binary with `--wait-pid`.
+    // the in-place executable replacement via `self-replace` and spawn the updated binary with
+    // `--wait-pid`. `staged_new` (a `tempfile::TempPath`) is auto-deleted when dropped.
     let current_exe_clone = current_exe.clone();
-    let staged_clone = staged_new.clone();
     let swap_res = with_write_lock_async(&state, move |_paths| {
-        let old_exe = updater::apply_staged_exe_in_place(&current_exe_clone, &staged_clone)?;
+        updater::apply_staged_update(&staged_new)?;
+        drop(staged_new);
         let cur_pid = std::process::id().to_string();
-        if let Err(spawn_err) = std::process::Command::new(&current_exe_clone)
+        std::process::Command::new(&current_exe_clone)
             .args(["--wait-pid", &cur_pid])
             .spawn()
-        {
-            // Roll back immediately if the new binary cannot be launched
-            let _ = std::fs::remove_file(&current_exe_clone);
-            let _ = std::fs::rename(&old_exe, &current_exe_clone);
-            return Err(format!("启动新版程序失败，已自动回滚原版本：{spawn_err}"));
-        }
+            .map_err(|spawn_err| format!("替换完成但自动重启失败，请手动重新打开 HD2MM：{spawn_err}"))?;
         Ok(())
     })
     .await;
 
     if let Err(err) = swap_res {
-        let _ = std::fs::remove_file(&staged_new);
         let _ = app.emit(
             "update-progress",
             updater::UpdateProgressEvent {
@@ -1435,7 +1430,9 @@ mod tests {
         assert!(updater::is_newer_version("2.0.0-beta.2", "2.0.0-beta.10"));
         assert!(!updater::is_newer_version("2.0.0", "2.0.0-rc.1"));
         assert!(!updater::is_newer_version("2.0.0", "v2.0.0"));
+        assert!(!updater::is_newer_version("2.0.0", "2.0.0+build.99"));
         assert!(!updater::is_newer_version("2.0.0", "1.9.9"));
+        assert!(!updater::is_newer_version("2.0.0", "not-a-version"));
     }
 
     #[test]
@@ -2295,7 +2292,7 @@ mod tests {
     }
 
     #[test]
-    fn test_updater_sha256_parsing_and_in_place_swap_and_rollback() {
+    fn test_updater_sha256_parsing_and_legacy_cleanup() {
         let valid_hash = "66ebc0299f43cd6a05483c38fc9bf778b9a4517432cabbbc76b41f8c91efba38";
         assert_eq!(
             updater::parse_sha256_file(&format!("{valid_hash}  hd2mm-windows-x64.exe\n")).as_deref(),
@@ -2306,27 +2303,27 @@ mod tests {
 
         let tmp = tempdir().unwrap();
         let exe_path = tmp.path().join("hd2mm.exe");
-        let staged_path = tmp.path().join("hd2mm.exe.new.abc");
+        let old_exe = tmp.path().join("hd2mm.exe.old");
+        let stale_new = tmp.path().join("hd2mm.exe.new.abc123");
         let data_file = tmp.path().join("settings.yml");
-        std::fs::write(&exe_path, b"OLD_BINARY").unwrap();
-        std::fs::write(&staged_path, b"NEW_BINARY").unwrap();
+        std::fs::write(&exe_path, b"CURRENT_BINARY").unwrap();
+        std::fs::write(&old_exe, b"OLD_BINARY").unwrap();
+        std::fs::write(&stale_new, b"STALE_TEMP").unwrap();
         std::fs::write(&data_file, b"theme: dark\n").unwrap();
 
-        // Successful in-place swap keeps exact exe path and sibling user data untouched
-        let old_exe = updater::apply_staged_exe_in_place(&exe_path, &staged_path).unwrap();
-        assert_eq!(std::fs::read(&exe_path).unwrap(), b"NEW_BINARY");
-        assert_eq!(std::fs::read(&old_exe).unwrap(), b"OLD_BINARY");
-        assert_eq!(std::fs::read(&data_file).unwrap(), b"theme: dark\n");
-
-        // Startup cleanup removes `.old` cleanly while keeping exe & user data
+        // Startup cleanup removes legacy `.old` and stale `.new.*` while keeping exe & user data
         updater::cleanup_old_exe_beside(&exe_path);
         assert!(!old_exe.exists());
+        assert!(!stale_new.exists());
         assert!(exe_path.is_file());
         assert!(data_file.is_file());
 
-        // Rollback test: if staged_new is missing, original exe is restored intact
-        let missing_staged = tmp.path().join("hd2mm.exe.new.missing");
-        assert!(updater::apply_staged_exe_in_place(&exe_path, &missing_staged).is_err());
-        assert_eq!(std::fs::read(&exe_path).unwrap(), b"NEW_BINARY");
+        // Mid-flight self-replace recovery: if hd2mm.exe was relocated and swap failed, recover it
+        std::fs::remove_file(&exe_path).unwrap();
+        let relocated = tmp.path().join(".hd2mm.abcdef123456.__relocated__.exe");
+        std::fs::write(&relocated, b"ORIGINAL_BINARY").unwrap();
+        assert!(updater::recover_relocated_exe(&exe_path, &[tmp.path().to_path_buf()]));
+        assert_eq!(std::fs::read(&exe_path).unwrap(), b"ORIGINAL_BINARY");
+        assert!(!relocated.exists());
     }
 }
