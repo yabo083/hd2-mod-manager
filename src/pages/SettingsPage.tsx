@@ -8,6 +8,7 @@ import {
   FolderOpen,
   HardDrive,
   Image as ImageIcon,
+  Languages,
   Layers,
   Link2,
   LogOut,
@@ -22,6 +23,8 @@ import {
 import type { AppSettings, AuthBundle, CacheStats, UpdateCheckResult } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { formatBytes } from "@/lib/format";
+import { useTranslation } from "react-i18next";
+import type { LanguageSetting } from "@/lib/i18n";
 import { ACCENT_PRESETS, DEFAULT_ACCENT_HEX, normalizeHexColor } from "@/lib/theme";
 import { PageHeaderTitle, PageShell, SectionGroup } from "@/components/layout/PageShell";
 import { Badge, Button, SegmentedControl, Select, Slider } from "@/components/ui/primitives";
@@ -45,7 +48,6 @@ function SettingRow({
         </div>
         <div className="min-w-0">
           <div className="text-[13.5px] font-medium text-[var(--text-primary)]">{title}</div>
-          {/* Global `user-select: none` blocks copying paths — re-enable selection here. */}
           <div
             title={description}
             className="mt-0.5 truncate text-xs text-[var(--text-secondary)] select-text cursor-text"
@@ -70,6 +72,7 @@ export function SettingsPage({
   onLogoutNexus,
   onLogoutAyaka,
   onRegisterNxm,
+  onLanguageChange,
   onThemeChange,
   onAccentColorChange,
   onMaterialChange,
@@ -95,6 +98,7 @@ export function SettingsPage({
   onLogoutNexus: () => void;
   onLogoutAyaka: () => void;
   onRegisterNxm: () => void;
+  onLanguageChange: (language: LanguageSetting) => void;
   onThemeChange: (theme: "system" | "dark" | "light") => void;
   onAccentColorChange: (hex: string) => void;
   onMaterialChange: (material: "mica" | "mica_alt" | "acrylic" | "solid") => void;
@@ -110,6 +114,7 @@ export function SettingsPage({
   onCheckUpdate: () => void;
   onOpenUpdateModal: () => void;
 }) {
+  const { t } = useTranslation();
   const nexusLogged = auth.nexus.logged_in;
   const ayakaLogged = auth.ayaka.logged_in;
   const activeAccent = normalizeHexColor(settings.accent_color) ?? DEFAULT_ACCENT_HEX;
@@ -125,27 +130,34 @@ export function SettingsPage({
   };
 
   return (
-    <PageShell headerLeft={<PageHeaderTitle title="账号授权与设置" />}>
+    <PageShell headerLeft={<PageHeaderTitle title={t("settings.title")} />}>
       <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
         <div className="mx-auto max-w-3xl space-y-6">
-          <SectionGroup title="Nexus Mods（N 网）">
+          <SectionGroup title={t("settings.secNexus")}>
             <SettingRow
               icon={<UserCheck className="h-4 w-4" />}
-              title="Nexus Mods 账号"
+              title={t("settings.nexusAccountTitle")}
               description={
                 nexusLogged
-                  ? `已登录：${auth.nexus.username}（${auth.nexus.is_premium ? "Premium 应用内一键直下" : "Free · 通过 nxm:// 自动接管应用内下载"}）`
-                  : "打开系统浏览器授权并自动识别 API Key，零内置卡顿网页"
+                  ? auth.nexus.is_premium
+                    ? t("settings.nexusLoggedPremium", { username: auth.nexus.username })
+                    : t("settings.nexusLoggedFree", { username: auth.nexus.username })
+                  : t("settings.nexusUnlogged")
               }
               right={
                 <>
                   {nexusLogged && <Badge tone="ok">{auth.nexus.username}</Badge>}
                   <Button variant="primary" onClick={() => onOpenAuth("nexus")}>
                     <ExternalLink className="h-3.5 w-3.5" />
-                    {nexusLogged ? "切换账号" : "系统浏览器登录"}
+                    {nexusLogged ? t("settings.switchAccount") : t("settings.signInBrowser")}
                   </Button>
                   {nexusLogged && (
-                    <Button variant="ghost" size="icon" onClick={onLogoutNexus} title="退出登录">
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      onClick={onLogoutNexus}
+                      title={t("settings.signOut")}
+                    >
                       <LogOut className="h-4 w-4" />
                     </Button>
                   )}
@@ -154,41 +166,42 @@ export function SettingsPage({
             />
             <SettingRow
               icon={<Link2 className="h-4 w-4" />}
-              title="nxm:// 协议接管"
-              description={
-                nxmRegistered
-                  ? "已精确绑定当前 hd2mm.exe：点 Slow Download 直接回传应用内下载，不被第三方下载器拦截"
-                  : "绑定后，N 网免费账号可由本应用直接接管下载并自动入库"
-              }
+              title={t("settings.nxmTitle")}
+              description={nxmRegistered ? t("settings.nxmDescBound") : t("settings.nxmDescUnbound")}
               right={
                 <>
-                  {nxmRegistered && <Badge tone="ok">已精确绑定</Badge>}
+                  {nxmRegistered && <Badge tone="ok">{t("settings.nxmBoundBadge")}</Badge>}
                   <Button variant="secondary" onClick={onRegisterNxm}>
-                    {nxmRegistered ? "重新绑定" : "一键绑定协议"}
+                    {nxmRegistered ? t("settings.nxmRebind") : t("settings.nxmBind")}
                   </Button>
                 </>
               }
             />
           </SectionGroup>
 
-          <SectionGroup title="AyakaMods（A 网）">
+          <SectionGroup title={t("settings.secAyaka")}>
             <SettingRow
               icon={<UserCheck className="h-4 w-4" />}
-              title="AyakaMods 账号"
+              title={t("settings.ayakaAccountTitle")}
               description={
                 ayakaLogged
-                  ? `已登录：${auth.ayaka.username}（支持应用内一键直下并自动入库，完全不经浏览器）`
-                  : "使用系统浏览器登录，支持从剪贴板提取 Cookie / Copy as cURL 并自动填入（需确认后验证）"
+                  ? t("settings.ayakaLogged", { username: auth.ayaka.username })
+                  : t("settings.ayakaUnlogged")
               }
               right={
                 <>
                   {ayakaLogged && <Badge tone="ok">{auth.ayaka.username}</Badge>}
                   <Button variant="primary" onClick={() => onOpenAuth("ayaka")}>
                     <ExternalLink className="h-3.5 w-3.5" />
-                    {ayakaLogged ? "切换账号" : "系统浏览器登录"}
+                    {ayakaLogged ? t("settings.switchAccount") : t("settings.signInBrowser")}
                   </Button>
                   {ayakaLogged && (
-                    <Button variant="ghost" size="icon" onClick={onLogoutAyaka} title="退出登录">
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      onClick={onLogoutAyaka}
+                      title={t("settings.signOut")}
+                    >
                       <LogOut className="h-4 w-4" />
                     </Button>
                   )}
@@ -197,35 +210,59 @@ export function SettingsPage({
             />
           </SectionGroup>
 
-          <SectionGroup title="外观与部署">
+          <SectionGroup title={t("settings.secAppearance")}>
+            <SettingRow
+              icon={<Languages className="h-4 w-4" />}
+              title={t("settings.languageTitle")}
+              description={t("settings.languageDesc")}
+              right={
+                <SegmentedControl
+                  value={settings.language ?? "system"}
+                  onChange={onLanguageChange}
+                  layoutId="settings-lang-seg"
+                  options={[
+                    { value: "system", label: t("settings.langSystem") },
+                    { value: "zh-CN", label: t("settings.langZh") },
+                    { value: "en-US", label: t("settings.langEn") },
+                  ]}
+                />
+              }
+            />
             <SettingRow
               icon={<Palette className="h-4 w-4" />}
-              title="界面主题"
-              description="曜石黑 / 象牙白单色极简基底，同步 Win11 Mica 材质与深浅色自适应"
+              title={t("settings.themeTitle")}
+              description={t("settings.themeDesc")}
               right={
                 <SegmentedControl
                   value={settings.theme}
                   onChange={onThemeChange}
                   layoutId="settings-theme-seg"
                   options={[
-                    { value: "system", label: "跟随系统" },
-                    { value: "light", label: "浅色" },
-                    { value: "dark", label: "深色" },
+                    { value: "system", label: t("settings.themeSystem") },
+                    { value: "light", label: t("settings.themeLight") },
+                    { value: "dark", label: t("settings.themeDark") },
                   ]}
                 />
               }
             />
             <SettingRow
               icon={<Sparkles className="h-4 w-4" />}
-              title="主题强调色"
+              title={t("settings.accentTitle")}
               description={
                 activePreset
-                  ? `当前预设：${activePreset.name}（${activeAccent.toUpperCase()}）· 自动计算按钮高对比度前景色`
-                  : `自定义强调色：${activeAccent.toUpperCase()} · 自动适配浅色与深色可读性`
+                  ? t("settings.accentPresetDesc", {
+                      name: activePreset.name,
+                      hex: activeAccent.toUpperCase(),
+                    })
+                  : t("settings.accentCustomDesc", { hex: activeAccent.toUpperCase() })
               }
               right={
                 <div className="flex items-center gap-2">
-                  <div className="flex items-center gap-1.5" role="radiogroup" aria-label="预设主题色">
+                  <div
+                    className="flex items-center gap-1.5"
+                    role="radiogroup"
+                    aria-label={t("settings.accentTitle")}
+                  >
                     {ACCENT_PRESETS.map((preset) => {
                       const selected = activeAccent === preset.hex;
                       return (
@@ -238,7 +275,8 @@ export function SettingsPage({
                           onClick={() => onAccentColorChange(preset.hex)}
                           className={cn(
                             "relative flex h-6 w-6 items-center justify-center rounded-full transition-transform duration-150 hover:scale-110 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--surface-card)]",
-                            selected && "ring-2 ring-[var(--text-primary)] ring-offset-2 ring-offset-[var(--surface-card)] scale-105"
+                            selected &&
+                              "ring-2 ring-[var(--text-primary)] ring-offset-2 ring-offset-[var(--surface-card)] scale-105"
                           )}
                           style={{ backgroundColor: preset.hex }}
                         >
@@ -254,13 +292,13 @@ export function SettingsPage({
 
                   <div className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)]">
                     <label
-                      title="点击打开自定义取色器"
+                      title={t("settings.accentPickTitle")}
                       className="inline-flex items-center cursor-pointer text-[var(--accent)] hover:opacity-80"
                     >
                       <Pipette className="h-3.5 w-3.5" />
                       <input
                         type="color"
-                        aria-label="自定义主题色取色器"
+                        aria-label={t("settings.accentPickAria")}
                         value={activeAccent}
                         onChange={(e) => onAccentColorChange(e.target.value)}
                         className="sr-only"
@@ -268,7 +306,7 @@ export function SettingsPage({
                     </label>
                     <input
                       type="text"
-                      aria-label="自定义十六进制色值"
+                      aria-label={t("settings.accentHexAria")}
                       value={hexDraft ?? activeAccent.toUpperCase()}
                       onFocus={() => setHexDraft(activeAccent.toUpperCase())}
                       onChange={(e) => {
@@ -297,8 +335,8 @@ export function SettingsPage({
             />
             <SettingRow
               icon={<Layers className="h-4 w-4" />}
-              title="Windows 11 窗口材质"
-              description="实时切换原生 Mica / Mica Alt / Acrylic 磨砂半透明或纯净实色底"
+              title={t("settings.materialTitle")}
+              description={t("settings.materialDesc")}
               right={
                 <SegmentedControl
                   value={settings.window_material}
@@ -308,15 +346,20 @@ export function SettingsPage({
                     { value: "mica", label: "Mica" },
                     { value: "mica_alt", label: "Mica Alt" },
                     { value: "acrylic", label: "Acrylic" },
-                    { value: "solid", label: "纯色" },
+                    { value: "solid", label: t("settings.materialSolid") },
                   ]}
                 />
               }
             />
             <SettingRow
               icon={<SlidersHorizontal className="h-4 w-4" />}
-              title="界面表面不透明度"
-              description={`当前 ${settings.window_material === "solid" ? "100%（纯色模式）" : `${settings.surface_opacity}%`} · 调低可增强桌面壁纸与毛玻璃透光感`}
+              title={t("settings.opacityTitle")}
+              description={t("settings.opacityDesc", {
+                value:
+                  settings.window_material === "solid"
+                    ? t("settings.opacitySolid")
+                    : `${settings.surface_opacity}%`,
+              })}
               right={
                 <div className="flex items-center gap-3">
                   <div className="w-36 flex items-center">
@@ -327,7 +370,7 @@ export function SettingsPage({
                       disabled={settings.window_material === "solid"}
                       value={settings.window_material === "solid" ? 100 : settings.surface_opacity}
                       onChange={onOpacityChange}
-                      aria-label="界面表面不透明度"
+                      aria-label={t("settings.opacityTitle")}
                       valueText={
                         settings.window_material === "solid"
                           ? "100%"
@@ -343,16 +386,16 @@ export function SettingsPage({
             />
             <SettingRow
               icon={<HardDrive className="h-4 w-4" />}
-              title="Mod 部署方式"
-              description="同盘自动使用 NTFS 硬链接（0 写入、0 额外空间），跨盘自动回退复制"
+              title={t("settings.deployModeTitle")}
+              description={t("settings.deployModeDesc")}
               right={
                 <Select
                   value={settings.deploy_mode}
                   onValueChange={(v) => onDeployModeChange(v as "auto" | "hardlink" | "copy")}
                   options={[
-                    { value: "auto", label: "自动（同盘 NTFS 硬链接）" },
-                    { value: "hardlink", label: "强制硬链接" },
-                    { value: "copy", label: "强制物理复制" },
+                    { value: "auto", label: t("settings.deployAuto") },
+                    { value: "hardlink", label: t("settings.deployHardlink") },
+                    { value: "copy", label: t("settings.deployCopy") },
                   ]}
                   className="w-52"
                 />
@@ -360,71 +403,81 @@ export function SettingsPage({
             />
             <SettingRow
               icon={<FolderOpen className="h-4 w-4" />}
-              title="游戏 data 目录"
-              description={installDir || "未配置 Helldivers 2 data 目录"}
+              title={t("settings.gameDirTitle")}
+              description={installDir || t("settings.gameDirUnset")}
               right={
                 <Button variant="secondary" onClick={onSelectGameDir}>
-                  更改目录
+                  {t("settings.changeDir")}
                 </Button>
               }
             />
             <SettingRow
               icon={<FolderOpen className="h-4 w-4" />}
-              title="本地 Mod 库目录"
+              title={t("settings.baseDirTitle")}
               description={baseDir}
               right={
                 <Button variant="secondary" onClick={onOpenDataDir}>
-                  打开目录
+                  {t("settings.openDir")}
                 </Button>
               }
             />
           </SectionGroup>
 
-          <SectionGroup title="Agent-Native 接入（MCP / CLI）">
+          <SectionGroup title={t("settings.secAgent")}>
             <SettingRow
               icon={<Bot className="h-4 w-4" />}
-              title="内置 Stdio MCP Server（hd2mm --mcp）"
-              description="让 Claude / Gemini / OMP / Cursor 直接查询冲突、开关排序 Mod 并执行硬链接同步"
+              title={t("settings.mcpTitle")}
+              description={t("settings.mcpDesc")}
               right={
                 <Button variant="primary" onClick={onCopyMcpConfig}>
                   <Copy className="h-3.5 w-3.5" />
-                  复制 MCP 配置 JSON
+                  {t("settings.copyMcp")}
                 </Button>
               }
             />
             <SettingRow
               icon={<Terminal className="h-4 w-4" />}
-              title="无头 JSON 命令行（hd2mm --cli）"
-              description="支持 status / list / conflicts / toggle / deploy / purge / profile / loadout 子命令"
+              title={t("settings.cliTitle")}
+              description={t("settings.cliDesc")}
               right={<Badge tone="accent">JSON stdout</Badge>}
             />
           </SectionGroup>
 
-          <SectionGroup title="本地封面缓存与版本更新">
+          <SectionGroup title={t("settings.secCacheUpdate")}>
             <SettingRow
               icon={<ImageIcon className="h-4 w-4" />}
-              title="市场封面缩略图缓存"
-              description={`已缓存 ${cacheStats.file_count} 张缩略图 · ${formatBytes(cacheStats.total_bytes)} / 上限 ${formatBytes(cacheStats.max_bytes)} · 自动淘汰 ${cacheStats.ttl_days} 天过期文件`}
+              title={t("settings.cacheTitle")}
+              description={t("settings.cacheDesc", {
+                count: cacheStats.file_count,
+                used: formatBytes(cacheStats.total_bytes),
+                max: formatBytes(cacheStats.max_bytes),
+                days: cacheStats.ttl_days,
+              })}
               right={
                 <Button variant="secondary" onClick={onClearCache}>
                   <Trash2 className="h-3.5 w-3.5" />
-                  清空缓存
+                  {t("settings.clearCache")}
                 </Button>
               }
             />
             <SettingRow
               icon={<ArrowUpCircle className="h-4 w-4" />}
-              title="GitHub Releases 自动更新"
+              title={t("settings.updaterTitle")}
               description={
                 updateInfo?.has_update
-                  ? `发现新版本 v${updateInfo.latest_version}（当前 v${updateInfo.current_version}）`
-                  : `当前版本 v${updateInfo?.current_version ?? appVersion} · 直连官方 GitHub Releases 零遥测`
+                  ? t("settings.updaterHasUpdate", {
+                      latest: updateInfo.latest_version,
+                      current: updateInfo.current_version,
+                    })
+                  : t("settings.updaterCurrent", {
+                      current: updateInfo?.current_version ?? appVersion,
+                    })
               }
               right={
                 <>
                   {updateInfo?.has_update && (
                     <Button variant="accent" onClick={onOpenUpdateModal}>
-                      查看更新 v{updateInfo.latest_version}
+                      {t("settings.viewUpdate", { version: updateInfo.latest_version })}
                     </Button>
                   )}
                   <Button
@@ -433,7 +486,7 @@ export function SettingsPage({
                     onClick={onCheckUpdate}
                     className="min-w-[86px]"
                   >
-                    {checkingUpdate ? "检查中..." : "检查更新"}
+                    {checkingUpdate ? t("settings.checking") : t("settings.checkUpdate")}
                   </Button>
                 </>
               }

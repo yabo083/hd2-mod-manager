@@ -38,9 +38,12 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { formatBytes, toAssetUrl } from "@/lib/format";
+import { useTranslation } from "react-i18next";
+import { setAppLanguage, type LanguageSetting } from "@/lib/i18n";
 import { applyAccentTokens, DEFAULT_ACCENT_HEX, normalizeHexColor } from "@/lib/theme";
 import { Button, Modal } from "@/components/ui/primitives";
 import { ContextMenuProvider, type ContextMenuItem } from "@/components/ContextMenu";
+import { MarkdownView } from "@/components/MarkdownView";
 import { TitleBar } from "@/components/TitleBar";
 import { AuthSheet } from "@/components/AuthSheet";
 import { CommandPalette } from "@/components/CommandPalette";
@@ -58,6 +61,7 @@ import { SettingsPage } from "@/pages/SettingsPage";
 type NavPage = "library" | "market" | "downloads" | "settings";
 
 export function App() {
+  const { t } = useTranslation();
   const [page, setPage] = useState<NavPage>("library");
   const [snap, setSnap] = useState<LibrarySnapshot | null>(null);
   const [activeModId, setActiveModId] = useState<string | null>(null);
@@ -181,6 +185,7 @@ export function App() {
   const loadSnapshot = useCallback(async () => {
     const s = await api.getSnapshot();
     if (!applyMonotonicSnapshot(s)) return;
+    setAppLanguage(s.settings.language ?? "system");
     setSystemDark(s.os_dark);
     applyVisualSettings(
       s.settings.theme,
@@ -368,6 +373,9 @@ export function App() {
    * not re-rendered yet.
    */
   const selectMod = useCallback((modId: string | null) => {
+    if (modId !== activeModIdRef.current) {
+      setActiveGroups([]);
+    }
     activeModIdRef.current = modId;
     setActiveModId(modId);
   }, []);
@@ -572,6 +580,19 @@ export function App() {
       } catch (e) {
         toast.error(`设置游戏目录失败：${String(e)}`);
       }
+    }
+  };
+
+  const handleLanguageChange = async (language: LanguageSetting) => {
+    setAppLanguage(language);
+    setSnap((prev) =>
+      prev ? { ...prev, settings: { ...prev.settings, language } } : prev
+    );
+    try {
+      const next = await api.updateSettings({ language });
+      applyMonotonicSnapshot(next);
+    } catch (e) {
+      toast.error(String(e));
     }
   };
 
@@ -802,10 +823,10 @@ export function App() {
         setUpdateProgress(null);
         setUpdateModalOpen(true);
       } else if (!silent) {
-        toast.success(`当前已是最新版本（v${res.current_version}）`);
+        toast.success(t("update.upToDateToast", { version: res.current_version }));
       }
     } catch (e) {
-      if (!silent) toast.error(`检查更新失败：${String(e)}`);
+      if (!silent) toast.error(t("update.checkFailedToast", { error: String(e) }));
     } finally {
       setCheckingUpdate(false);
     }
@@ -818,11 +839,11 @@ export function App() {
       downloaded: 0,
       total: 0,
       stage: "downloading",
-      message: "正在连接 GitHub Releases 下载新版程序...",
+      message: t("update.connecting"),
     });
     try {
       await api.installUpdateAndRelaunch(updateInfo.download_url, updateInfo.sha256_url);
-      toast.success("更新已就绪，正在自动重启至新版本...");
+      toast.success(t("update.restartingToast"));
     } catch (e) {
       const msg = String(e);
       setUpdateProgress({
@@ -831,7 +852,7 @@ export function App() {
         stage: "error",
         message: msg,
       });
-      toast.error(`应用内更新失败：${msg}`);
+      toast.error(t("update.failedToast", { error: msg }));
       setInstallingUpdate(false);
     }
   };
@@ -912,17 +933,17 @@ export function App() {
     {
       id: "library",
       icon: Layers,
-      label: "Mod 库",
+      label: t("nav.library"),
       badge: snap ? `${snap.status.enabled_mod_count}/${snap.status.total_mod_count}` : undefined,
     },
-    { id: "market", icon: Compass, label: "探索市场" },
+    { id: "market", icon: Compass, label: t("nav.market") },
     {
       id: "downloads",
       icon: Download,
-      label: "下载任务",
+      label: t("nav.downloads"),
       badge: activeDownloads > 0 ? String(activeDownloads) : undefined,
     },
-    { id: "settings", icon: Settings, label: "账号与设置" },
+    { id: "settings", icon: Settings, label: t("nav.settings") },
   ];
 
   const activeModPreviewUrl =
@@ -934,7 +955,7 @@ export function App() {
     {
       id: "global:deploy",
       slot: "primary",
-      label: snap?.status.is_dirty ? "应用变更到游戏目录" : "同步 Mod 到游戏目录",
+      label: snap?.status.is_dirty ? t("ctx.deployDirty") : t("ctx.deployClean"),
       icon: <RefreshCw className="h-3.5 w-3.5" />,
       disabled: busy || !snap,
       onSelect: () => void handleDeploy(),
@@ -942,7 +963,7 @@ export function App() {
     {
       id: "global:import-files",
       slot: "primary",
-      label: "导入 Mod 压缩包...",
+      label: t("ctx.importArchives"),
       icon: <FolderPlus className="h-3.5 w-3.5" />,
       disabled: busy,
       onSelect: () => void handleImportFiles(),
@@ -950,7 +971,7 @@ export function App() {
     {
       id: "global:import-folder",
       slot: "primary",
-      label: "导入 Mod 文件夹...",
+      label: t("ctx.importFolder"),
       icon: <FolderUp className="h-3.5 w-3.5" />,
       disabled: busy,
       onSelect: () => void handleImportFolder(),
@@ -958,7 +979,7 @@ export function App() {
     {
       id: "global:palette",
       slot: "secondary",
-      label: "打开命令面板",
+      label: t("ctx.palette"),
       shortcut: "Ctrl+K",
       icon: <Search className="h-3.5 w-3.5" />,
       onSelect: () => setPaletteOpen(true),
@@ -966,32 +987,32 @@ export function App() {
     {
       id: "global:profiles",
       slot: "secondary",
-      label: "配装方案（Profiles）",
+      label: t("ctx.profiles"),
       icon: <Bookmark className="h-3.5 w-3.5" />,
       onSelect: () => setProfilesOpen(true),
     },
     {
       id: "global:bisect",
       slot: "secondary",
-      label: "二分法崩溃排查向导",
+      label: t("ctx.bisect"),
       icon: <Bug className="h-3.5 w-3.5" />,
       onSelect: () => setBisectOpen(true),
     },
     {
       id: "global:theme",
       slot: "navigation",
-      label: isCurrentlyDark ? "切换为浅色模式" : "切换为深色模式",
+      label: isCurrentlyDark ? t("ctx.switchToLight") : t("ctx.switchToDark"),
       icon: isCurrentlyDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />,
       onSelect: () => void handleThemeChange(isCurrentlyDark ? "light" : "dark"),
     },
     {
       id: "global:refresh",
       slot: "navigation",
-      label: "刷新本地 Mod 库",
+      label: t("ctx.refreshLibrary"),
       icon: <RefreshCw className="h-3.5 w-3.5" />,
       onSelect: () =>
         void loadSnapshot()
-          .then(() => toast.success("已刷新本地 Mod 库"))
+          .then(() => toast.success(t("ctx.refreshLibrary")))
           .catch((e) => toast.error(String(e))),
     },
     ...(snap
@@ -999,7 +1020,7 @@ export function App() {
           {
             id: "global:open-base",
             slot: "navigation" as const,
-            label: "打开本地 Mod 库目录",
+            label: t("ctx.openBaseDir"),
             icon: <FolderOpen className="h-3.5 w-3.5" />,
             onSelect: () =>
               void api.openLocalDir(snap.status.base_dir).catch((e) => toast.error(String(e))),
@@ -1061,7 +1082,7 @@ export function App() {
                 className="mr-1 inline-flex h-6 items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2.5 text-[11px] font-semibold text-[var(--accent)] ring-1 ring-inset ring-[var(--accent-border)] transition-colors hover:bg-[var(--accent-solid)] hover:text-[var(--accent-fg)] cursor-pointer"
               >
                 <ArrowUpCircle className="h-3 w-3" />
-                发现新版本 v{updateInfo.latest_version}
+                {t("update.badge", { version: updateInfo.latest_version })}
               </button>
             ) : undefined
           }
@@ -1123,9 +1144,9 @@ export function App() {
               >
                 <Globe className="h-4 w-4 shrink-0 text-[var(--accent)]" />
                 <div className="min-w-0 flex-1">
-                  <div className="font-medium text-[var(--text-primary)]">超级地球战况</div>
+                  <div className="font-medium text-[var(--text-primary)]">{t("sidebar.warTitle")}</div>
                   <div className="truncate text-[11px] text-[var(--text-muted)]">
-                    {snap?.war_text.split("\n").filter(Boolean)[1] || "点击查看重要指令"}
+                    {snap?.war_text.split("\n").filter(Boolean)[1] || t("sidebar.warFallback")}
                   </div>
                 </div>
               </button>
@@ -1137,12 +1158,12 @@ export function App() {
                   onClick={() => void handleLaunchGame()}
                 >
                   <Play className="h-3.5 w-3.5 fill-current" />
-                  启动游戏
+                  {t("sidebar.launchGame")}
                 </Button>
                 <Button
                   variant="secondary"
                   size="icon"
-                  title="切换深色 / 浅色模式"
+                  title={t("sidebar.toggleTheme")}
                   onClick={() => void handleThemeChange(isCurrentlyDark ? "light" : "dark")}
                 >
                   {isCurrentlyDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
@@ -1155,7 +1176,7 @@ export function App() {
           <main className="flex min-w-0 flex-1 flex-col bg-[var(--surface-canvas)]">
             {!snap ? (
               <div className="flex flex-1 items-center justify-center text-xs text-[var(--text-muted)]">
-                正在加载本地 Mod 库...
+                {t("loading.library")}
               </div>
             ) : page === "library" ? (
               <LibraryPage
@@ -1243,6 +1264,7 @@ export function App() {
                     })
                     .catch((e) => toast.error(String(e)))
                 }
+                onLanguageChange={(l) => void handleLanguageChange(l)}
                 onThemeChange={(t) => void handleThemeChange(t)}
                 onAccentColorChange={handleAccentColorChange}
                 onMaterialChange={(m) => void handleMaterialChange(m)}
@@ -1291,10 +1313,10 @@ export function App() {
                   <FolderUp className="h-6 w-6" />
                 </div>
                 <div className="text-base font-semibold text-[var(--text-primary)]">
-                  松开即可导入 Mod
+                  {t("drop.title")}
                 </div>
                 <div className="text-xs text-[var(--text-secondary)]">
-                  支持 .zip / .7z / .rar 压缩包或文件夹，将自动复制到本地 Mod 库
+                  {t("drop.desc")}
                 </div>
               </motion.div>
             </motion.div>
@@ -1367,12 +1389,22 @@ export function App() {
             if (!open) setUpdateProgress(null);
             setUpdateModalOpen(open);
           }}
-          title={`发现新版本 v${updateInfo?.latest_version ?? ""}`}
-          description={`当前版本 v${updateInfo?.current_version ?? appVersion}${updateInfo?.published_at ? ` · 发布于 ${updateInfo.published_at}` : ""}`}
+          title={t("update.modalTitle", { version: updateInfo?.latest_version ?? "" })}
+          description={t("update.modalDesc", {
+            current: updateInfo?.current_version ?? appVersion,
+            published: updateInfo?.published_at
+              ? t("update.publishedSuffix", { date: updateInfo.published_at })
+              : "",
+          })}
         >
           <div className="space-y-4">
-            <div className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-4 text-xs leading-relaxed text-[var(--text-primary)] select-text cursor-text">
-              {updateInfo?.notes || "本次发布包含稳定性与体验优化，详见 GitHub Release 页面。"}
+            <div className="max-h-60 overflow-y-auto overscroll-contain rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-4">
+              <MarkdownView
+                content={updateInfo?.notes || t("update.defaultNotes")}
+                onOpenUrl={(url) =>
+                  void api.openExternalUrl(url).catch((e) => toast.error(String(e)))
+                }
+              />
             </div>
 
             {updateProgress ? (
@@ -1427,9 +1459,7 @@ export function App() {
             ) : (
               <div className="flex items-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-card)] px-3.5 py-2.5 text-[11.5px] text-[var(--text-secondary)]">
                 <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-500" />
-                <span>
-                  将自动校验 SHA-256 并原位替换当前程序，本地 Mod 库、配置、登录态与桌面快捷方式完整保留。
-                </span>
+                <span>{t("update.integrityHint")}</span>
               </div>
             )}
 
@@ -1442,7 +1472,7 @@ export function App() {
                   setUpdateModalOpen(false);
                 }}
               >
-                稍后再说
+                {t("update.later")}
               </Button>
               <Button
                 variant="secondary"
@@ -1455,7 +1485,7 @@ export function App() {
                 }
               >
                 <ExternalLink className="h-3.5 w-3.5" />
-                查看 Release 页
+                {t("update.viewRelease")}
               </Button>
               {updateInfo?.download_url && (
                 <Button
@@ -1468,7 +1498,7 @@ export function App() {
                   ) : (
                     <Download className="h-3.5 w-3.5" />
                   )}
-                  {installingUpdate ? "更新中..." : "一键原位更新并重启"}
+                  {installingUpdate ? t("update.updating") : t("update.applyAndRestart")}
                 </Button>
               )}
             </div>
@@ -1485,7 +1515,7 @@ export function App() {
         >
           <div className="flex justify-end gap-2 pt-2">
             <Button variant="ghost" onClick={() => setConfirmState(null)}>
-              取消
+              {t("common.cancel")}
             </Button>
             <Button
               variant={confirmState?.variant ?? "primary"}
@@ -1495,7 +1525,7 @@ export function App() {
                 if (action) void action();
               }}
             >
-              {confirmState?.confirmLabel ?? "确定"}
+              {confirmState?.confirmLabel ?? t("common.confirm")}
             </Button>
           </div>
         </Modal>
@@ -1503,12 +1533,12 @@ export function App() {
         <Modal
           open={warOpen}
           onOpenChange={setWarOpen}
-          title="超级地球战况简报"
-          description="实时同步 api.helldivers2.dev 重要指令（Major Order）"
+          title={t("war.modalTitle")}
+          description={t("war.modalDesc")}
         >
           <div className="space-y-4">
-            <div className="whitespace-pre-wrap rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-4 text-[13px] leading-relaxed text-[var(--text-primary)]">
-              {snap?.war_text || "正在获取战况..."}
+            <div className="whitespace-pre-wrap rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-4 text-[13px] leading-relaxed text-[var(--text-primary)] select-text">
+              {snap?.war_text || t("war.loading")}
             </div>
             <div className="flex justify-end gap-2">
               <Button
@@ -1517,10 +1547,10 @@ export function App() {
                 onClick={() => void handleRefreshWar()}
               >
                 <RefreshCw className={cn("h-3.5 w-3.5", warLoading && "animate-spin")} />
-                刷新战况
+                {t("war.refresh")}
               </Button>
               <Button variant="primary" onClick={() => setWarOpen(false)}>
-                关闭
+                {t("common.close")}
               </Button>
             </div>
           </div>

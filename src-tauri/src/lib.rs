@@ -395,6 +395,7 @@ async fn update_settings(
     surface_opacity: Option<u8>,
     library_view: Option<String>,
     accent_color: Option<String>,
+    language: Option<String>,
 ) -> Result<LibrarySnapshot, String> {
     let valid_theme = theme.filter(|t| matches!(t.as_str(), "system" | "dark" | "light"));
     let valid_deploy_mode =
@@ -406,6 +407,7 @@ async fn update_settings(
     let valid_accent = accent_color
         .as_deref()
         .and_then(config::normalize_hex_color);
+    let valid_language = language.filter(|l| matches!(l.as_str(), "system" | "zh-CN" | "en-US"));
 
     // Clone the sanitised payload into the blocking task so the YAML write stays off the
     // async runtime thread; the window material/theme apply happens back on the async side.
@@ -415,6 +417,7 @@ async fn update_settings(
         let valid_material = valid_material.clone();
         let valid_library_view = valid_library_view.clone();
         let valid_accent = valid_accent.clone();
+        let valid_language = valid_language.clone();
         with_write_lock_async(&state, move |paths| {
             // Apply ONLY the requested partial fields onto fresh disk state so concurrent
             // partial updates (e.g. debounced opacity + theme toggle) never clobber each other.
@@ -436,6 +439,9 @@ async fn update_settings(
             }
             if let Some(ref ac) = valid_accent {
                 fresh.accent_color = ac.clone();
+            }
+            if let Some(ref lang) = valid_language {
+                fresh.language = lang.clone();
             }
             config::save_settings(paths, &fresh)?;
             Ok(fresh)
@@ -2285,6 +2291,7 @@ mod tests {
         std::fs::write(paths.settings_file(), "theme: dark\ndeploy_mode: auto\n").unwrap();
         let loaded = config::load_settings(&paths);
         assert_eq!(loaded.accent_color, "#f5c518");
+        assert_eq!(loaded.language, "system");
     }
 
     #[test]

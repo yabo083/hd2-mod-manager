@@ -30,6 +30,14 @@ Project-level engineering guidelines for AI coding agents working on this reposi
   - Deploy stage uses NTFS hardlinks (`std::fs::hard_link`) + incremental diff when source and game `data/` share the same volume, falling back to file copy across volumes.
 - **System Browser Auth**: No embedded browser engine; use `tauri-plugin-opener` (`ShellExecuteW`) for system browser auth and `nxm://` protocol handoff.
 - **Unified Layout Primitives**: All top-level views must use `<PageShell>` (`src/components/layout/PageShell.tsx`) to maintain consistent header heights and spacing.
+- **Non-Modal Floating Drawers vs Centered Modals**: Detail/inspector panels accompanying a list or gallery must render as **non-modal floating side drawers** (`fixed` overlay with zero list reflow and interactive background); reserve centered dimmed modals strictly for blocking confirmations, forms, and update prompts.
+
+## Internationalization (i18n) & Copy Discipline (Mandatory)
+
+- **Standard Library (`i18next` + `react-i18next`)**: Use `i18next` + `react-i18next` initialized in `src/lib/i18n.ts` with JSON catalogs under `src/locales/zh-CN.json` and `src/locales/en-US.json`. Never hand-roll ad-hoc translation maps or scatter `isEn ? ... : ...` ternaries inside components.
+- **Compile-Time Parity**: `src/lib/i18n.ts` enforces exact TypeScript structural parity between `zh-CN.json` and `en-US.json` (plus `CustomTypeOptions` typed `useTranslation()` keys), so any missing key fails `tsc --noEmit`.
+- **Language Setting**: `settings.yml` persists `language: "system" | "zh-CN" | "en-US"` (default `"system"`, auto-resolving from OS/browser locale).
+- **Concise, Natural Copy**: Prefer short, direct action verbs over implementation jargon in buttons and headings (e.g., `"更新并重启"` / `"Update & Restart"` rather than `"一键原位热替换更新并重启"`). Render Markdown release notes with `MarkdownView` (pure React, zero `dangerouslySetInnerHTML`, clickable `https://` links via `api.openExternalUrl`) instead of raw plain-text boxes.
 
 ## Common Commands
 
