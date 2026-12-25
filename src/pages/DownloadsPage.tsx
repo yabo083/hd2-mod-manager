@@ -24,22 +24,21 @@ export function DownloadsPage({
 }) {
   return (
     <PageShell
-      header={
-        <>
-          <PageHeaderTitle
-            title="下载与自动入库任务"
-            badge={
-              <Badge tone={nxmRegistered ? "ok" : "warn"}>
-                {nxmRegistered ? "nxm:// 已精确绑定" : "nxm:// 未绑定"}
-              </Badge>
-            }
-          />
-          <div className="flex-1" />
-          <Button variant="ghost" size="sm" onClick={onClearCompleted}>
-            <Trash2 className="h-3.5 w-3.5" />
-            清空已完成
-          </Button>
-        </>
+      headerLeft={
+        <PageHeaderTitle
+          title="下载与自动入库任务"
+          badge={
+            <Badge tone={nxmRegistered ? "ok" : "warn"}>
+              {nxmRegistered ? "nxm:// 已精确绑定" : "nxm:// 未绑定"}
+            </Badge>
+          }
+        />
+      }
+      headerRight={
+        <Button variant="ghost" size="sm" onClick={onClearCompleted}>
+          <Trash2 className="h-3.5 w-3.5" />
+          清空已完成
+        </Button>
       }
     >
       <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
@@ -81,7 +80,9 @@ export function DownloadsPage({
                         失败
                       </Badge>
                     ) : (
-                      <Badge tone="neutral">{t.total > 0 ? `${pct}%` : "进行中"}</Badge>
+                      <Badge tone="neutral" className="min-w-[54px] justify-center tabular-nums">
+                        {t.total > 0 ? `${pct}%` : "进行中"}
+                      </Badge>
                     )}
                   </div>
 

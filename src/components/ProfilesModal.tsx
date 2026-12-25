@@ -198,6 +198,7 @@ export function ProfilesModal({
               <Button
                 variant="secondary"
                 size="sm"
+                className="min-w-[120px]"
                 onClick={() => setShowImport((v) => !v)}
               >
                 <Upload className="h-3 w-3" />

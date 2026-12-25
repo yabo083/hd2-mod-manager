@@ -359,9 +359,9 @@ export function LibraryPage({
 
   return (
     <PageShell
-      header={
+      headerLeft={
         <>
-          <div className="relative flex-1 max-w-sm">
+          <div className="relative w-64 min-w-[120px] shrink">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
             <Input
               ref={searchInputRef}
@@ -376,6 +376,7 @@ export function LibraryPage({
             value={filterMode}
             onChange={setFilterMode}
             layoutId="library-filter-seg"
+            className="shrink-0"
             options={[
               { value: "all", label: "全部" },
               { value: "enabled", label: "已启用" },
@@ -387,11 +388,11 @@ export function LibraryPage({
             value={categoryFilter}
             onValueChange={setCategoryFilter}
             options={categoryOptions}
-            className="w-28"
+            className="w-28 shrink-0"
           />
 
           {/* Dual view toggle: List vs Gallery */}
-          <div className="inline-flex h-8 items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-0.5">
+          <div className="inline-flex h-8 shrink-0 items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-0.5">
             <button
               type="button"
               onClick={() => onViewModeChange("list")}
@@ -419,9 +420,10 @@ export function LibraryPage({
               <LayoutGrid className="h-3.5 w-3.5" />
             </button>
           </div>
-
-          <div className="flex-1" />
-
+        </>
+      }
+      headerRight={
+        <>
           <div className="relative">
             <Button
               variant="secondary"
@@ -480,6 +482,7 @@ export function LibraryPage({
             variant={status.is_dirty ? "accent" : "primary"}
             disabled={busy}
             onClick={onDeploy}
+            className="w-[116px]"
           >
             <RefreshCw className={cn("h-3.5 w-3.5", busy && "animate-spin")} />
             {status.is_dirty ? "应用变更" : "应用到游戏"}
@@ -487,67 +490,73 @@ export function LibraryPage({
         </>
       }
       subbar={
-        <div className="flex w-full items-center gap-3 text-xs">
-          <label className="inline-flex items-center gap-2 cursor-pointer text-[var(--text-secondary)]">
-            <Checkbox
-              checked={allVisibleSelected}
-              onCheckedChange={(v) => toggleSelectAll(v === true)}
-            />
-            <span>全选</span>
-          </label>
+        <div className="flex w-full items-center justify-between gap-3 text-xs">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+            <label className="inline-flex shrink-0 items-center gap-2 cursor-pointer text-[var(--text-secondary)]">
+              <Checkbox
+                checked={allVisibleSelected}
+                onCheckedChange={(v) => toggleSelectAll(v === true)}
+              />
+              <span>全选</span>
+            </label>
 
-          {selectedArray.length > 0 ? (
-            <div className="flex items-center gap-1.5">
-              <Badge tone="accent">已选 {selectedArray.length}</Badge>
-              <Button size="sm" variant="ghost" onClick={() => onBatchToggle(selectedArray, true)}>
-                启用
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => onBatchToggle(selectedArray, false)}>
-                禁用
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={selectedArray.length < 2}
-                onClick={() => onLockMods(selectedArray)}
-              >
-                <Lock className="h-3 w-3" />
-                锁定联动
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => onUnlockMods(selectedArray)}>
-                <Unlock className="h-3 w-3" />
-                解锁
-              </Button>
-            </div>
-          ) : (
-            <>
-              <Badge
-                tone={
-                  !status.install_dir ? "danger" : status.can_hardlink ? "ok" : "warn"
-                }
-              >
-                <HardDrive className="h-3 w-3" />
-                {!status.install_dir
-                  ? "未配置目录"
-                  : status.can_hardlink
-                    ? "NTFS 硬链接"
-                    : "跨盘复制"}
-              </Badge>
-              <span className="truncate text-[var(--text-muted)] tabular-nums">
-                {status.total_patch_files} 个 patch · {formatBytes(status.total_bytes)}
-                {status.conflicts.length > 0 && ` · ${status.conflicts.length} 处档案叠加`}
-              </span>
-              <div className="flex-1" />
-              <Button size="sm" variant="ghost" onClick={onOpenProfiles}>
-                <Bookmark className="h-3.5 w-3.5" />
-                配装方案
-              </Button>
-              <Button size="sm" variant="ghost" onClick={onOpenBisect}>
-                <Bug className="h-3.5 w-3.5" />
-                崩溃排障
-              </Button>
-            </>
-          )}
+            {selectedArray.length > 0 ? (
+              <div className="flex min-w-0 items-center gap-1.5">
+                <Badge tone="accent" className="min-w-[60px] justify-center tabular-nums">
+                  已选 {selectedArray.length}
+                </Badge>
+                <Button size="sm" variant="ghost" onClick={() => onBatchToggle(selectedArray, true)}>
+                  启用
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => onBatchToggle(selectedArray, false)}>
+                  禁用
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={selectedArray.length < 2}
+                  onClick={() => onLockMods(selectedArray)}
+                >
+                  <Lock className="h-3 w-3" />
+                  锁定联动
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => onUnlockMods(selectedArray)}>
+                  <Unlock className="h-3 w-3" />
+                  解锁
+                </Button>
+              </div>
+            ) : (
+              <>
+                <Badge
+                  tone={
+                    !status.install_dir ? "danger" : status.can_hardlink ? "ok" : "warn"
+                  }
+                >
+                  <HardDrive className="h-3 w-3" />
+                  {!status.install_dir
+                    ? "未配置目录"
+                    : status.can_hardlink
+                      ? "NTFS 硬链接"
+                      : "跨盘复制"}
+                </Badge>
+                <span className="truncate text-[var(--text-muted)] tabular-nums">
+                  {status.total_patch_files} 个 patch · {formatBytes(status.total_bytes)}
+                  {status.conflicts.length > 0 && ` · ${status.conflicts.length} 处档案叠加`}
+                </span>
+              </>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button size="sm" variant="ghost" onClick={onOpenProfiles}>
+              <Bookmark className="h-3.5 w-3.5" />
+              配装方案
+            </Button>
+            <Button size="sm" variant="ghost" onClick={onOpenBisect}>
+              <Bug className="h-3.5 w-3.5" />
+              崩溃排障
+            </Button>
+          </div>
         </div>
       }
     >
