@@ -578,7 +578,7 @@ async fn get_remote_files(
 
 #[tauri::command]
 async fn cache_cover_image(state: State<'_, AppState>, url: String) -> Result<String, String> {
-    let path = marketplace::fetch_and_cache_cover(&state.image_cache, &url).await?;
+    let path = marketplace::fetch_and_cache_cover(Arc::clone(&state.image_cache), &url).await?;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -1050,5 +1050,30 @@ mod tests {
         assert!(!updater::is_newer_version("2.0.0", "2.0.0-rc.1"));
         assert!(!updater::is_newer_version("2.0.0", "v2.0.0"));
         assert!(!updater::is_newer_version("2.0.0", "1.9.9"));
+    }
+
+    #[test]
+    fn test_nexus_thumbnail_candidate_url() {
+        assert_eq!(
+            marketplace::nexus_thumbnail_candidate(
+                "https://staticdelivery.nexusmods.com/mods/6119/images/12345/12345-1712345-987.png"
+            )
+            .as_deref(),
+            Some(
+                "https://staticdelivery.nexusmods.com/mods/6119/images/thumbnails/12345/12345-1712345-987.png"
+            )
+        );
+        // Already a thumbnail -> None
+        assert_eq!(
+            marketplace::nexus_thumbnail_candidate(
+                "https://staticdelivery.nexusmods.com/mods/6119/images/thumbnails/12345/a.jpg"
+            ),
+            None
+        );
+        // Non-Nexus CDN -> None
+        assert_eq!(
+            marketplace::nexus_thumbnail_candidate("https://ayakamods.com/data/resource_icons/0/1.jpg"),
+            None
+        );
     }
 }

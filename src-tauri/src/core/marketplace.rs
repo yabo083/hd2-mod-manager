@@ -1,5 +1,6 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -64,12 +65,48 @@ pub struct SearchPage {
     pub has_next: bool,
 }
 
-fn http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(|e| e.to_string())
+fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(USER_AGENT)
+                .connect_timeout(Duration::from_secs(10))
+                .pool_idle_timeout(Duration::from_secs(90))
+                .pool_max_idle_per_host(12)
+                .tcp_keepalive(Duration::from_secs(30))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+/// Derive the official Nexus Mods CDN thumbnail URL from a full-size cover image URL.
+/// Returns `None` for non-Nexus URLs or URLs that are already thumbnails.
+pub fn nexus_thumbnail_candidate(url: &str) -> Option<String> {
+    let mut parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "staticdelivery.nexusmods.com" {
+        return None;
+    }
+    let path = parsed.path().to_string();
+    if path.contains("/thumbnails/") {
+        return None;
+    }
+    // Standard Nexus cover path: /mods/<gameId>/images/<modId>/<file>
+    let marker = "/images/";
+    let idx = path.find(marker)?;
+    if !path.starts_with("/mods/") {
+        return None;
+    }
+    let next_path = format!(
+        "{}/images/thumbnails/{}",
+        &path[..idx],
+        &path[idx + marker.len()..]
+    );
+    parsed.set_path(&next_path);
+    Some(parsed.to_string())
 }
 
 // ============================================================================
@@ -81,9 +118,10 @@ pub async fn validate_nexus_key(api_key: &str) -> Result<NexusAuth, String> {
     if key.is_empty() {
         return Err("请输入 Nexus Mods Personal API Key".to_string());
     }
-    let client = http_client(15)?;
+    let client = shared_http_client()?;
     let resp = client
         .get(format!("{NEXUS_REST_BASE}/users/validate.json"))
+        .timeout(Duration::from_secs(15))
         .header("apikey", key)
         .header("Accept", "application/json")
         .send()
@@ -160,9 +198,10 @@ pub async fn search_nexus(
     "#;
 
     let offset = page.saturating_sub(1) * page_size;
-    let client = http_client(18)?;
+    let client = shared_http_client()?;
     let mut req = client
         .post(NEXUS_GRAPHQL_URL)
+        .timeout(Duration::from_secs(18))
         .header("Accept", "application/json")
         .header("Application-Name", "HD2MM")
         .header("Application-Version", "1.0.0")
@@ -291,8 +330,11 @@ pub async fn get_nexus_mod_files(auth: &NexusAuth, mod_id: &str) -> Result<Vec<R
           }
         }
     "#;
-    let client = http_client(18)?;
-    let mut req = client.post(NEXUS_GRAPHQL_URL).json(&json!({
+    let client = shared_http_client()?;
+    let mut req = client
+        .post(NEXUS_GRAPHQL_URL)
+        .timeout(Duration::from_secs(18))
+        .json(&json!({
         "query": gql,
         "variables": { "modId": mid, "gameId": NEXUS_GAME_ID }
     }));
@@ -380,9 +422,10 @@ pub async fn get_nexus_mod_info(auth: &NexusAuth, mod_id: &str) -> Option<Remote
     if !auth.is_logged_in() {
         return None;
     }
-    let client = http_client(12).ok()?;
+    let client = shared_http_client().ok()?;
     let resp = client
         .get(format!("{NEXUS_REST_BASE}/games/{NEXUS_GAME_DOMAIN}/mods/{mod_id}.json"))
+        .timeout(Duration::from_secs(12))
         .header("apikey", auth.api_key.trim())
         .send()
         .await
@@ -423,11 +466,12 @@ pub async fn resolve_nexus_download_url(
     if !auth.is_logged_in() {
         return Err("请先在「账号与设置」中授权登录 Nexus Mods".to_string());
     }
-    let client = http_client(15)?;
+    let client = shared_http_client()?;
     let mut req = client
         .get(format!(
             "{NEXUS_REST_BASE}/games/{NEXUS_GAME_DOMAIN}/mods/{mod_id}/files/{file_id}/download_link.json"
         ))
+        .timeout(Duration::from_secs(15))
         .header("apikey", auth.api_key.trim())
         .header("Accept", "application/json");
     if let (Some(k), Some(exp)) = (nxm_key, nxm_expires) {
@@ -467,10 +511,11 @@ pub async fn validate_ayaka_auth(api_key: &str, raw_cookie: &str) -> Result<Ayak
         return Err("请输入 AyakaMods Cookie / cURL 或官方 XF-Api-Key".to_string());
     }
 
-    let client = http_client(20)?;
+    let client = shared_http_client()?;
     if !key.is_empty() {
         let r = client
             .get(format!("{AYAKA_BASE}/api/me/"))
+            .timeout(Duration::from_secs(20))
             .header("XF-Api-Key", &key)
             .header("Accept", "application/json")
             .send()
@@ -492,6 +537,7 @@ pub async fn validate_ayaka_auth(api_key: &str, raw_cookie: &str) -> Result<Ayak
         }
         let r2 = client
             .get(format!("{AYAKA_BASE}/api/mod-games/"))
+            .timeout(Duration::from_secs(20))
             .header("XF-Api-Key", &key)
             .send()
             .await
@@ -508,6 +554,7 @@ pub async fn validate_ayaka_auth(api_key: &str, raw_cookie: &str) -> Result<Ayak
 
     let resp = client
         .get(format!("{AYAKA_BASE}/account/account-details"))
+        .timeout(Duration::from_secs(20))
         .header("Cookie", &cookie)
         .send()
         .await
@@ -552,7 +599,7 @@ pub async fn search_ayaka(
     sort: &str,
     page: usize,
 ) -> Result<SearchPage, String> {
-    let client = http_client(25)?;
+    let client = shared_http_client()?;
     let order = match sort {
         "downloads" => Some("download_count"),
         "endorsements" => Some("rating_weighted"),
@@ -562,6 +609,7 @@ pub async fn search_ayaka(
     let fetch_page = |pg: usize| {
         let mut req = client
             .get(format!("{AYAKA_BASE}{AYAKA_HD2_PATH}"))
+            .timeout(Duration::from_secs(25))
             .query(&[("page", pg.max(1).to_string())]);
         if let Some(o) = order {
             req = req.query(&[("order", o)]);
@@ -727,8 +775,9 @@ pub async fn get_ayaka_mod_files(auth: &AyakaAuth, mod_item: &RemoteMod) -> Resu
     if mod_item.page_url.is_empty() {
         return Ok(Vec::new());
     }
-    let client = http_client(20)?;
+    let client = shared_http_client()?;
     let add_auth = |mut req: reqwest::RequestBuilder| {
+        req = req.timeout(Duration::from_secs(20));
         if !auth.cookie.trim().is_empty() {
             req = req.header("Cookie", auth.cookie.trim());
         }
@@ -814,22 +863,51 @@ pub async fn get_ayaka_mod_files(auth: &AyakaAuth, mod_item: &RemoteMod) -> Resu
 // ============================================================================
 
 pub async fn fetch_and_cache_cover(
-    cache: &ImageCacheService,
+    cache: Arc<ImageCacheService>,
     url: &str,
 ) -> Result<PathBuf, String> {
     if let Some(hit) = cache.get_cached_path(url) {
         return Ok(hit);
     }
-    let client = http_client(14)?;
+    let client = shared_http_client()?;
+
+    // Fast path: try official Nexus Mods CDN thumbnail first (typically 10-30x smaller than raw cover).
+    if let Some(thumb_url) = nexus_thumbnail_candidate(url) {
+        if let Ok(resp) = client
+            .get(&thumb_url)
+            .timeout(Duration::from_secs(7))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    let cache_bg = Arc::clone(&cache);
+                    let key_url = url.to_string();
+                    if let Ok(Ok(saved)) = tokio::task::spawn_blocking(move || {
+                        cache_bg.put_bytes(&key_url, &bytes)
+                    })
+                    .await
+                    {
+                        return Ok(saved);
+                    }
+                }
+            }
+        }
+    }
+
     let resp = client
         .get(url)
+        .timeout(Duration::from_secs(14))
         .send()
         .await
         .map_err(|e| e.to_string())?
         .error_for_status()
         .map_err(|e| e.to_string())?;
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    cache.put_bytes(url, &bytes)
+    let key_url = url.to_string();
+    tokio::task::spawn_blocking(move || cache.put_bytes(&key_url, &bytes))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 pub async fn download_and_import<F>(
@@ -844,8 +922,8 @@ where
     F: FnMut(u64, u64, &str),
 {
     std::fs::create_dir_all(paths.downloads_dir()).map_err(|e| e.to_string())?;
-    let client = http_client(120)?;
-    let mut req = client.get(download_url);
+    let client = shared_http_client()?;
+    let mut req = client.get(download_url).timeout(Duration::from_secs(1800));
     if let Some(ck) = cookie_header.filter(|s| !s.trim().is_empty()) {
         req = req.header("Cookie", ck.trim());
     }
@@ -873,7 +951,7 @@ where
     let total = resp.content_length().unwrap_or(0);
     let mut downloaded = 0u64;
 
-    {
+    let stream_res: Result<(), String> = async {
         let mut out = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
         let mut stream = resp.bytes_stream();
         while let Some(chunk_res) = stream.next().await {
@@ -882,6 +960,12 @@ where
             downloaded += chunk.len() as u64;
             on_progress(downloaded, total, &format!("下载中：{filename}"));
         }
+        Ok(())
+    }
+    .await;
+    if let Err(err) = stream_res {
+        let _ = std::fs::remove_file(&dest);
+        return Err(err);
     }
 
     on_progress(1, 1, "正在解压并复制到本地 Mod 库...");
@@ -941,9 +1025,10 @@ fn infer_filename(resp: &reqwest::Response, url: &str, fallback: &str) -> String
 }
 
 async fn download_cover_into_mod(mod_dir: &Path, picture_url: &str) -> Result<String, String> {
-    let client = http_client(10)?;
+    let client = shared_http_client()?;
     let resp = client
         .get(picture_url)
+        .timeout(Duration::from_secs(10))
         .send()
         .await
         .map_err(|e| e.to_string())?

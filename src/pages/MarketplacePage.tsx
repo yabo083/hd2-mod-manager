@@ -38,41 +38,141 @@ import {
 
 export type MarketSourceTab = "nexus" | "ayaka" | "favorites";
 
-export interface MarketMemoryState {
-  source: MarketSourceTab;
+export interface CachedSearchEntry {
+  data: SearchPage;
+  fetchedAt: number;
+  touchedAt?: number;
+}
+
+export interface RemoteQueryOpts {
+  source: "nexus" | "ayaka";
   query: string;
   category: string;
   sort: string;
   page: number;
   includeAdult: boolean;
+}
+
+export interface MarketMemoryState {
+  source: MarketSourceTab;
+  query: string;
+  submittedQuery: string;
+  category: string;
+  sort: string;
+  page: number;
+  includeAdult: boolean;
   recentSearches: string[];
-  result: SearchPage | null;
+  pageCache: Record<string, CachedSearchEntry>;
+  fileCache: Record<string, { files: RemoteFile[]; fetchedAt: number }>;
   covers: Record<string, string>;
 }
 
 export const MARKET_STORAGE_KEY = "hd2mm_market_prefs_v1";
+export const MARKET_PAGES_STORAGE_KEY = "hd2mm_market_pages_v1";
+
+const MAX_CACHED_PAGES = 40;
+const MAX_PERSISTED_PAGES = 6;
+const MAX_FILE_CACHE_ENTRIES = 30;
+/** Freshness window for "最新更新" page 1 so newly uploaded mods surface quickly via SWR */
+const LATEST_PAGE1_SOFT_TTL_MS = 45 * 1000;
+/** Freshness window for deeper pages & other sort modes */
+const DEFAULT_SOFT_TTL_MS = 3 * 60 * 1000;
+/** Maximum age for cold-start persisted snapshots displayed while revalidating */
+const COLD_START_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const FILE_CACHE_TTL_MS = 5 * 60 * 1000;
+
+export function buildMarketCacheKey(opts: RemoteQueryOpts): string {
+  return `${opts.source}|${opts.category}|${opts.sort}|${opts.includeAdult ? 1 : 0}|${opts.query.trim().toLowerCase()}|${opts.page}`;
+}
+
+function softTtlFor(opts: RemoteQueryOpts): number {
+  if (opts.sort === "updated" && opts.page === 1 && !opts.query.trim()) {
+    return LATEST_PAGE1_SOFT_TTL_MS;
+  }
+  return DEFAULT_SOFT_TTL_MS;
+}
+
+function prunePageCache(
+  cache: Record<string, CachedSearchEntry>,
+  maxEntries = MAX_CACHED_PAGES,
+  keepKey?: string | null
+): Record<string, CachedSearchEntry> {
+  const entries = Object.entries(cache);
+  if (entries.length <= maxEntries) return cache;
+  entries.sort((a, b) => {
+    if (keepKey && a[0] === keepKey) return -1;
+    if (keepKey && b[0] === keepKey) return 1;
+    return (b[1].touchedAt ?? b[1].fetchedAt) - (a[1].touchedAt ?? a[1].fetchedAt);
+  });
+  return Object.fromEntries(entries.slice(0, maxEntries));
+}
+
+function pruneFileCache(
+  cache: Record<string, { files: RemoteFile[]; fetchedAt: number }>
+): Record<string, { files: RemoteFile[]; fetchedAt: number }> {
+  const now = Date.now();
+  const fresh = Object.entries(cache).filter(
+    ([, entry]) => now - entry.fetchedAt < FILE_CACHE_TTL_MS
+  );
+  if (fresh.length <= MAX_FILE_CACHE_ENTRIES) {
+    return Object.fromEntries(fresh);
+  }
+  fresh.sort((a, b) => b[1].fetchedAt - a[1].fetchedAt);
+  return Object.fromEntries(fresh.slice(0, MAX_FILE_CACHE_ENTRIES));
+}
+
+function loadPersistedPageCache(): Record<string, CachedSearchEntry> {
+  try {
+    const raw = localStorage.getItem(MARKET_PAGES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return {};
+    const now = Date.now();
+    const out: Record<string, CachedSearchEntry> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!v || typeof v !== "object") continue;
+      const entry = v as Partial<CachedSearchEntry>;
+      if (
+        entry.data &&
+        Array.isArray(entry.data.items) &&
+        typeof entry.fetchedAt === "number" &&
+        now - entry.fetchedAt < COLD_START_MAX_AGE_MS
+      ) {
+        out[k] = { data: entry.data, fetchedAt: entry.fetchedAt };
+      }
+    }
+    return prunePageCache(out, MAX_PERSISTED_PAGES);
+  } catch {
+    return {};
+  }
+}
 
 export function loadInitialMarketMemory(): MarketMemoryState {
+  const persistedPages = loadPersistedPageCache();
   const base: MarketMemoryState = {
     source: "nexus",
     query: "",
+    submittedQuery: "",
     category: "__ALL__",
     sort: "updated",
     page: 1,
     includeAdult: false,
     recentSearches: [],
-    result: null,
+    pageCache: persistedPages,
+    fileCache: {},
     covers: {},
   };
   try {
     const raw = localStorage.getItem(MARKET_STORAGE_KEY);
     if (!raw) return base;
     const saved = JSON.parse(raw);
+    const savedQuery = typeof saved.query === "string" ? saved.query : "";
     return {
       ...base,
       source:
         saved.source === "ayaka" || saved.source === "favorites" ? saved.source : "nexus",
-      query: typeof saved.query === "string" ? saved.query : "",
+      query: savedQuery,
+      submittedQuery: savedQuery,
       category: typeof saved.category === "string" ? saved.category : "__ALL__",
       sort: typeof saved.sort === "string" ? saved.sort : "updated",
       page: typeof saved.page === "number" && saved.page >= 1 ? saved.page : 1,
@@ -129,12 +229,48 @@ export function MarketplacePage({
   onCacheUpdated: () => void;
 }) {
   const [loading, setLoading] = useState(false);
+  const [revalidating, setRevalidating] = useState(false);
   const [detailMod, setDetailMod] = useState<RemoteMod | null>(null);
   const [detailFiles, setDetailFiles] = useState<RemoteFile[]>([]);
   const [loadingFiles, setLoadingFiles] = useState(false);
 
   const reqSeqRef = useRef(0);
-  const lastFetchedSigRef = useRef<string>("");
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const inFlightPagesRef = useRef<Set<string>>(new Set());
+  const inFlightCoversRef = useRef<Set<string>>(new Set());
+  const coversRef = useRef<Record<string, string>>(memory.covers);
+  coversRef.current = memory.covers;
+  const pageCacheRef = useRef<Record<string, CachedSearchEntry>>(memory.pageCache);
+  pageCacheRef.current = memory.pageCache;
+
+  const activeOpts: RemoteQueryOpts | null = useMemo(() => {
+    if (memory.source === "favorites") return null;
+    return {
+      source: memory.source,
+      query: memory.submittedQuery,
+      category: memory.category,
+      sort: memory.sort,
+      page: memory.page,
+      includeAdult: memory.includeAdult,
+    };
+  }, [
+    memory.source,
+    memory.submittedQuery,
+    memory.category,
+    memory.sort,
+    memory.page,
+    memory.includeAdult,
+  ]);
+
+  const activeCacheKey = useMemo(
+    () => (activeOpts ? buildMarketCacheKey(activeOpts) : null),
+    [activeOpts]
+  );
+
+  const currentEntry = activeCacheKey ? memory.pageCache[activeCacheKey] ?? null : null;
+  const currentPageData = currentEntry?.data ?? null;
+
+  const authSig = `${Boolean(auth.nexus.api_key)}:${auth.nexus.is_premium}:${Boolean(auth.ayaka.api_key || auth.ayaka.cookie)}`;
 
   // Persist user browsing preferences to localStorage automatically
   useEffect(() => {
@@ -143,7 +279,7 @@ export function MarketplacePage({
         MARKET_STORAGE_KEY,
         JSON.stringify({
           source: memory.source,
-          query: memory.query,
+          query: memory.submittedQuery,
           category: memory.category,
           sort: memory.sort,
           page: memory.page,
@@ -156,13 +292,27 @@ export function MarketplacePage({
     }
   }, [
     memory.source,
-    memory.query,
+    memory.submittedQuery,
     memory.category,
     memory.sort,
     memory.page,
     memory.includeAdult,
     memory.recentSearches,
   ]);
+
+  // Persist the most recent 6 pages to localStorage for 0ms cold-start SWR
+  useEffect(() => {
+    try {
+      const compact = prunePageCache(
+        memory.pageCache,
+        MAX_PERSISTED_PAGES,
+        activeCacheKey
+      );
+      localStorage.setItem(MARKET_PAGES_STORAGE_KEY, JSON.stringify(compact));
+    } catch {
+      // ignore quota errors
+    }
+  }, [memory.pageCache, activeCacheKey]);
 
   const installedUrls = useMemo(() => {
     const set = new Set<string>();
@@ -179,127 +329,240 @@ export function MarketplacePage({
     [favorites]
   );
 
-  const fetchRemotePage = async (opts: {
-    source: "nexus" | "ayaka";
-    query: string;
-    category: string;
-    sort: string;
-    page: number;
-    includeAdult: boolean;
-  }) => {
-    const seq = ++reqSeqRef.current;
-    const sig = JSON.stringify(opts);
-    lastFetchedSigRef.current = sig;
-    setLoading(true);
-    try {
-      const res = await api.searchMarketplace(opts);
-      if (seq !== reqSeqRef.current) return;
-
-      const initialCovers: Record<string, string> = {};
-      const missingUrls: string[] = [];
-      for (const item of res.items) {
-        if (item.cached_cover_path) {
-          const url = toAssetUrl(item.cached_cover_path);
-          if (url) initialCovers[item.picture_url] = url;
-        } else if (item.picture_url) {
-          missingUrls.push(item.picture_url);
+  const hydrateCovers = (
+    items: RemoteMod[],
+    opts: { concurrency: number; maxCount?: number; notifyStats: boolean; seqGuard?: number }
+  ) => {
+    const initialCovers: Record<string, string> = {};
+    const missingUrls: string[] = [];
+    for (const item of items) {
+      if (!item.picture_url) continue;
+      if (coversRef.current[item.picture_url]) continue;
+      if (item.cached_cover_path) {
+        const assetUrl = toAssetUrl(item.cached_cover_path);
+        if (assetUrl) {
+          initialCovers[item.picture_url] = assetUrl;
+          continue;
         }
       }
+      if (!inFlightCoversRef.current.has(item.picture_url)) {
+        missingUrls.push(item.picture_url);
+      }
+    }
+
+    if (Object.keys(initialCovers).length > 0) {
+      onUpdateMemory((prev) => ({
+        ...prev,
+        covers: { ...prev.covers, ...initialCovers },
+      }));
+    }
+
+    const targets =
+      opts.maxCount !== undefined ? missingUrls.slice(0, opts.maxCount) : missingUrls;
+    if (targets.length === 0) return;
+
+    const queue = [...targets];
+    const workerCount = Math.min(opts.concurrency, queue.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (queue.length > 0) {
+        if (opts.seqGuard !== undefined && opts.seqGuard !== reqSeqRef.current) return;
+        const url = queue.shift()!;
+        if (coversRef.current[url] || inFlightCoversRef.current.has(url)) continue;
+        inFlightCoversRef.current.add(url);
+        try {
+          const localPath = await api.cacheCoverImage(url);
+          const assetUrl = toAssetUrl(localPath);
+          if (assetUrl) {
+            onUpdateMemory((prev) =>
+              prev.covers[url] === assetUrl
+                ? prev
+                : { ...prev, covers: { ...prev.covers, [url]: assetUrl } }
+            );
+          }
+        } catch {
+          // skip broken remote cover
+        } finally {
+          inFlightCoversRef.current.delete(url);
+        }
+      }
+    });
+
+    void Promise.all(workers).then(() => {
+      if (
+        opts.notifyStats &&
+        (opts.seqGuard === undefined || opts.seqGuard === reqSeqRef.current)
+      ) {
+        onCacheUpdated();
+      }
+    });
+  };
+
+  const fetchRemotePage = async (
+    opts: RemoteQueryOpts,
+    mode: { silent?: boolean; forceRefresh?: boolean } = {}
+  ) => {
+    const cacheKey = buildMarketCacheKey(opts);
+    const seq = ++reqSeqRef.current;
+    const prevCached = pageCacheRef.current[cacheKey];
+
+    if (mode.silent) {
+      setRevalidating(true);
+    } else {
+      setLoading(true);
+    }
+
+    inFlightPagesRef.current.add(cacheKey);
+    try {
+      const res = await api.searchMarketplace(opts);
+      const fetchedAt = Date.now();
 
       onUpdateMemory((prev) => ({
         ...prev,
-        result: res,
-        covers:
-          Object.keys(initialCovers).length > 0
-            ? { ...prev.covers, ...initialCovers }
-            : prev.covers,
+        pageCache: prunePageCache(
+          {
+            ...prev.pageCache,
+            [cacheKey]: { data: res, fetchedAt, touchedAt: fetchedAt },
+          },
+          MAX_CACHED_PAGES,
+          activeCacheKey
+        ),
       }));
 
-      if (missingUrls.length > 0) {
-        const queue = [...missingUrls];
-        const workers = Array.from({ length: 4 }, async () => {
-          while (queue.length > 0) {
-            if (seq !== reqSeqRef.current) return;
-            const url = queue.shift()!;
-            try {
-              const localPath = await api.cacheCoverImage(url);
-              const assetUrl = toAssetUrl(localPath);
-              if (assetUrl && seq === reqSeqRef.current) {
-                onUpdateMemory((prev) => ({
-                  ...prev,
-                  covers: { ...prev.covers, [url]: assetUrl },
-                }));
-              }
-            } catch {
-              // skip broken remote cover
-            }
-          }
-        });
-        void Promise.all(workers).then(() => {
-          if (seq === reqSeqRef.current) onCacheUpdated();
+      // Notify non-intrusively when background SWR discovers freshly uploaded/updated mods on page 1
+      if (
+        mode.silent &&
+        seq === reqSeqRef.current &&
+        prevCached &&
+        opts.sort === "updated" &&
+        opts.page === 1
+      ) {
+        const oldIds = new Set(prevCached.data.items.map((m) => m.remote_id));
+        const newCount = res.items.filter((m) => !oldIds.has(m.remote_id)).length;
+        if (newCount > 0) {
+          toast.info(`市场已同步：发现 ${newCount} 个最新更新的 Mod`);
+        }
+      }
+
+      if (seq === reqSeqRef.current) {
+        hydrateCovers(res.items, {
+          concurrency: 8,
+          notifyStats: true,
+          seqGuard: seq,
         });
       }
     } catch (e) {
-      if (seq === reqSeqRef.current) {
+      if (!mode.silent && seq === reqSeqRef.current) {
         toast.error(`加载市场列表失败：${String(e)}`);
       }
     } finally {
-      if (seq === reqSeqRef.current) setLoading(false);
+      inFlightPagesRef.current.delete(cacheKey);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+        setRevalidating(false);
+      }
     }
   };
 
-  // Auto-load only if query params actually changed or no result cached in memory yet!
+  // Core SWR controller:
+  // - Fresh cache hit (< softTtl): 0ms instant render, hydrate any missing covers, zero API request.
+  // - Stale cache hit (>= softTtl): 0ms instant render + silent background revalidation for newest mods.
+  // - Cache miss: blocking skeleton + foreground fetch.
   useEffect(() => {
-    if (memory.source === "favorites") return;
-    const opts = {
-      source: memory.source,
-      query: memory.query,
-      category: memory.category,
-      sort: memory.sort,
-      page: memory.page,
-      includeAdult: memory.includeAdult,
-    };
-    const sig = JSON.stringify(opts);
-    if (memory.result && memory.result.source === memory.source && lastFetchedSigRef.current === sig) {
+    if (!activeOpts || !activeCacheKey) return;
+    scrollContainerRef.current?.scrollTo({ top: 0 });
+
+    const cached = pageCacheRef.current[activeCacheKey];
+    if (cached) {
+      const seq = ++reqSeqRef.current;
+      const now = Date.now();
+      setLoading(false);
+      if (now - (cached.touchedAt ?? cached.fetchedAt) > 10_000) {
+        onUpdateMemory((prev) => {
+          const cur = prev.pageCache[activeCacheKey];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            pageCache: {
+              ...prev.pageCache,
+              [activeCacheKey]: { ...cur, touchedAt: now },
+            },
+          };
+        });
+      }
+      hydrateCovers(cached.data.items, {
+        concurrency: 8,
+        notifyStats: false,
+        seqGuard: seq,
+      });
+      const age = now - cached.fetchedAt;
+      if (age >= softTtlFor(activeOpts)) {
+        void fetchRemotePage(activeOpts, { silent: true });
+      } else {
+        setRevalidating(false);
+      }
       return;
     }
-    // If we already have memory.result matching current source on tab re-entry, keep it without jarring flash!
-    if (
-      memory.result &&
-      memory.result.source === memory.source &&
-      memory.result.page === memory.page &&
-      lastFetchedSigRef.current === ""
-    ) {
-      lastFetchedSigRef.current = sig;
-      return;
-    }
-    void fetchRemotePage(opts);
+
+    void fetchRemotePage(activeOpts, { silent: false });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [memory.source, memory.category, memory.sort, memory.page, memory.includeAdult]);
+  }, [activeCacheKey]);
+
+  // Predictive next-page prefetch: after 450ms idle on page N, warm page N+1 & its top covers silently
+  useEffect(() => {
+    if (!activeOpts || !currentPageData?.has_next || loading) return;
+    const nextOpts: RemoteQueryOpts = { ...activeOpts, page: activeOpts.page + 1 };
+    const nextKey = buildMarketCacheKey(nextOpts);
+    const existing = pageCacheRef.current[nextKey];
+    if (existing && Date.now() - existing.fetchedAt < DEFAULT_SOFT_TTL_MS) {
+      return;
+    }
+    if (inFlightPagesRef.current.has(nextKey)) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled || inFlightPagesRef.current.has(nextKey)) return;
+      inFlightPagesRef.current.add(nextKey);
+      void api
+        .searchMarketplace(nextOpts)
+        .then((res) => {
+          onUpdateMemory((prev) => ({
+            ...prev,
+            pageCache: prunePageCache(
+              {
+                ...prev.pageCache,
+                [nextKey]: { data: res, fetchedAt: Date.now() },
+              },
+              MAX_CACHED_PAGES,
+              activeCacheKey
+            ),
+          }));
+          if (!cancelled) {
+            hydrateCovers(res.items, {
+              concurrency: 3,
+              maxCount: 9,
+              notifyStats: false,
+            });
+          }
+        })
+        .catch(() => {
+          // Silent prefetch failure is intentionally ignored
+        })
+        .finally(() => {
+          inFlightPagesRef.current.delete(nextKey);
+        });
+    }, 450);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeCacheKey, currentPageData?.has_next, loading]);
 
   // Cache covers for favorites tab as well
   useEffect(() => {
     if (memory.source !== "favorites") return;
-    const missing = favorites
-      .map((f) => f.picture_url)
-      .filter((u) => u && !memory.covers[u]);
-    if (missing.length === 0) return;
-    void Promise.all(
-      missing.slice(0, 12).map(async (url) => {
-        try {
-          const p = await api.cacheCoverImage(url);
-          const asset = toAssetUrl(p);
-          if (asset) {
-            onUpdateMemory((prev) => ({
-              ...prev,
-              covers: { ...prev.covers, [url]: asset },
-            }));
-          }
-        } catch {
-          // ignore
-        }
-      })
-    );
+    hydrateCovers(favorites, { concurrency: 6, maxCount: 18, notifyStats: false });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [memory.source, favorites]);
 
@@ -308,31 +571,57 @@ export function MarketplacePage({
     const nextHistory = q
       ? [q, ...memory.recentSearches.filter((x) => x !== q)].slice(0, 6)
       : memory.recentSearches;
+    const sameActiveSearch =
+      memory.source !== "favorites" &&
+      q === memory.submittedQuery &&
+      memory.page === 1;
     onUpdateMemory((prev) => ({
       ...prev,
       query: q,
+      submittedQuery: q,
       page: 1,
       recentSearches: nextHistory,
     }));
-    if (memory.source !== "favorites") {
-      void fetchRemotePage({
-        source: memory.source,
-        query: q,
-        category: memory.category,
-        sort: memory.sort,
-        page: 1,
-        includeAdult: memory.includeAdult,
-      });
+    // If user presses Enter on the exact same query & page, force-refresh to fetch newest results
+    if (sameActiveSearch && memory.source !== "favorites") {
+      void fetchRemotePage(
+        {
+          source: memory.source,
+          query: q,
+          category: memory.category,
+          sort: memory.sort,
+          page: 1,
+          includeAdult: memory.includeAdult,
+        },
+        { forceRefresh: true }
+      );
     }
   };
 
   const openDetail = async (mod: RemoteMod) => {
     setDetailMod(mod);
+    const fileKey = `${authSig}|${mod.source}:${mod.remote_id}`;
+    const cachedFiles = memory.fileCache[fileKey];
+    if (cachedFiles && Date.now() - cachedFiles.fetchedAt < FILE_CACHE_TTL_MS) {
+      setDetailFiles(cachedFiles.files);
+      setLoadingFiles(false);
+      return;
+    }
+
     setDetailFiles([]);
     setLoadingFiles(true);
     try {
       const files = await api.getRemoteFiles(mod);
       setDetailFiles(files);
+      if (files.length > 0) {
+        onUpdateMemory((prev) => ({
+          ...prev,
+          fileCache: pruneFileCache({
+            ...prev.fileCache,
+            [fileKey]: { files, fetchedAt: Date.now() },
+          }),
+        }));
+      }
     } catch (e) {
       toast.error(`获取可下载文件失败：${String(e)}`);
     } finally {
@@ -348,8 +637,8 @@ export function MarketplacePage({
         `${m.name} ${m.author} ${m.summary}`.toLowerCase().includes(kw)
       );
     }
-    return memory.result?.items ?? [];
-  }, [memory.source, memory.query, memory.result, favorites]);
+    return currentPageData?.items ?? [];
+  }, [memory.source, memory.query, currentPageData, favorites]);
 
   const activeSiteForAuth: "nexus" | "ayaka" =
     memory.source === "ayaka" ? "ayaka" : "nexus";
@@ -533,7 +822,7 @@ export function MarketplacePage({
               <Button
                 variant="secondary"
                 size="sm"
-                disabled={loading || !memory.result?.has_next}
+                disabled={loading || !currentPageData?.has_next}
                 onClick={() =>
                   onUpdateMemory((prev) => ({ ...prev, page: prev.page + 1 }))
                 }
@@ -546,34 +835,40 @@ export function MarketplacePage({
             <Button
               variant="ghost"
               size="sm"
+              className="min-w-[88px]"
               disabled={loading}
               onClick={() =>
-                void fetchRemotePage({
-                  source: memory.source as "nexus" | "ayaka",
-                  query: memory.query,
-                  category: memory.category,
-                  sort: memory.sort,
-                  page: memory.page,
-                  includeAdult: memory.includeAdult,
-                })
+                activeOpts && void fetchRemotePage(activeOpts, { forceRefresh: true })
               }
             >
-              <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
-              刷新列表
+              <RefreshCw className={cn("h-3.5 w-3.5", (loading || revalidating) && "animate-spin")} />
+              刷新最新
             </Button>
           </>
         ) : undefined
       }
     >
-      <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+      <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
         {memory.source !== "favorites" && (
-          <div className="mb-3 flex items-center justify-between text-xs text-[var(--text-muted)]">
-            <span>
-              {loading
+          <div className="mb-3 flex items-center justify-between gap-3 text-xs text-[var(--text-muted)]">
+            <span className="min-w-0 truncate">
+              {loading && !currentPageData
                 ? `正在加载 ${memory.source === "nexus" ? "Nexus Mods" : "AyakaMods"} 第 ${memory.page} 页...`
-                : memory.result
-                  ? `${memory.source === "nexus" ? "Nexus Mods" : "AyakaMods"} · 本页 ${memory.result.items.length} 个 Mod · 共约 ${memory.result.total_count.toLocaleString()} 个`
+                : currentPageData
+                  ? `${memory.source === "nexus" ? "Nexus Mods" : "AyakaMods"} · 本页 ${currentPageData.items.length} 个 Mod · 共约 ${currentPageData.total_count.toLocaleString()} 个`
                   : "准备加载远端 Mod"}
+            </span>
+            <span className="min-w-[118px] shrink-0 text-right tabular-nums opacity-80">
+              {revalidating
+                ? "后台同步最新中..."
+                : currentEntry
+                  ? `更新于 ${new Date(currentEntry.fetchedAt).toLocaleTimeString([], {
+                      hour: "2-digit",
+                      minute: "2-digit",
+                      second: "2-digit",
+                      hour12: false,
+                    })}`
+                  : ""}
             </span>
           </div>
         )}
