@@ -1,6 +1,6 @@
 [package]
 name = "hd2mm"
-version = "2.0.0"
+version = "2.2.0"
 description = "HD2MM — Helldivers 2 Mod Manager (Tauri 2 + Rust + React)"
 edition = "2021"
 rust-version = "1.89"
