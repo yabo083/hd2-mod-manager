@@ -2,6 +2,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::core::paths::AppPaths;
+use crate::core::store;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NexusAuth {
@@ -55,9 +56,8 @@ pub fn load_auth(paths: &AppPaths) -> AuthBundle {
 }
 
 pub fn save_auth(paths: &AppPaths, bundle: &AuthBundle) -> Result<(), String> {
-    std::fs::create_dir_all(&paths.base_dir).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(bundle).map_err(|e| e.to_string())?;
-    std::fs::write(paths.auth_file(), json).map_err(|e| e.to_string())
+    store::atomic_write_text(&paths.auth_file(), &json)
 }
 
 /// Smartly extract a Cookie string from raw input, HTTP header (`Cookie: ...`),

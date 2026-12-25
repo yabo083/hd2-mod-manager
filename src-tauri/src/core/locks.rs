@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::core::paths::AppPaths;
+use crate::core::store;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct LockGroupEntry {
@@ -60,7 +61,6 @@ pub fn save_groups(paths: &AppPaths, groups: Vec<BTreeSet<String>>) -> Result<()
         let _ = std::fs::remove_file(paths.mod_locks_file());
         return Ok(());
     }
-    std::fs::create_dir_all(&paths.base_dir).map_err(|e| e.to_string())?;
     let data: Vec<LockGroupEntry> = merged
         .into_iter()
         .map(|g| LockGroupEntry {
@@ -68,7 +68,7 @@ pub fn save_groups(paths: &AppPaths, groups: Vec<BTreeSet<String>>) -> Result<()
         })
         .collect();
     let yaml = serde_yaml::to_string(&data).map_err(|e| e.to_string())?;
-    std::fs::write(paths.mod_locks_file(), yaml).map_err(|e| e.to_string())
+    store::atomic_write_text(&paths.mod_locks_file(), &yaml)
 }
 
 pub fn lock_ids(paths: &AppPaths, ids: &[String]) -> Result<(), String> {

@@ -1,5 +1,6 @@
 use crate::core::marketplace::RemoteMod;
 use crate::core::paths::AppPaths;
+use crate::core::store;
 
 pub fn load_favorites(paths: &AppPaths) -> Vec<RemoteMod> {
     let Ok(raw) = std::fs::read_to_string(paths.favorites_file()) else {
@@ -9,9 +10,8 @@ pub fn load_favorites(paths: &AppPaths) -> Vec<RemoteMod> {
 }
 
 pub fn save_favorites(paths: &AppPaths, items: &[RemoteMod]) -> Result<(), String> {
-    std::fs::create_dir_all(&paths.base_dir).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(items).map_err(|e| e.to_string())?;
-    std::fs::write(paths.favorites_file(), json).map_err(|e| e.to_string())
+    store::atomic_write_text(&paths.favorites_file(), &json)
 }
 
 pub fn toggle_favorite(paths: &AppPaths, item: RemoteMod) -> Result<(bool, Vec<RemoteMod>), String> {

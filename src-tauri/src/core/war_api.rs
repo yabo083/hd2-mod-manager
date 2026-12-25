@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::core::paths::AppPaths;
+use crate::core::store;
 
 const API_BASE: &str = "https://api.helldivers2.dev/api/v1";
 
@@ -77,13 +78,12 @@ pub async fn fetch_and_cache(paths: &AppPaths) -> Result<String, String> {
     }
 
     let text = format_assignments(assignments.as_array().map(Vec::as_slice).unwrap_or(&[]), &planet_map);
-    let _ = std::fs::create_dir_all(&paths.base_dir);
     let cache = WarCache {
         text: text.clone(),
         updated_at: Local::now().to_rfc3339(),
     };
     if let Ok(json) = serde_json::to_string_pretty(&cache) {
-        let _ = std::fs::write(paths.war_status_cache_file(), json);
+        let _ = store::atomic_write_text(&paths.war_status_cache_file(), &json);
     }
     Ok(text)
 }

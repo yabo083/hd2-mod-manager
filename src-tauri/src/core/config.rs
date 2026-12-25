@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::core::models::AppSettings;
 use crate::core::paths::{discover_hd2_data_dir, AppPaths};
+use crate::core::store;
 
 pub fn load_install_dir(paths: &AppPaths) -> Option<PathBuf> {
     let cfg = paths.config_file();
@@ -36,10 +37,9 @@ pub fn load_install_dir(paths: &AppPaths) -> Option<PathBuf> {
     trimmed.lines().next().map(|l| PathBuf::from(l.trim()))
 }
 
-pub fn save_install_dir(paths: &AppPaths, dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(&paths.base_dir)?;
+pub fn save_install_dir(paths: &AppPaths, dir: &Path) -> Result<(), String> {
     // Preserve exact legacy single-line format
-    std::fs::write(paths.config_file(), format!("{}\n", dir.display()))
+    store::atomic_write_text(&paths.config_file(), &format!("{}\n", dir.display()))
 }
 
 pub fn load_settings(paths: &AppPaths) -> AppSettings {
@@ -74,7 +74,6 @@ pub fn load_settings(paths: &AppPaths) -> AppSettings {
 }
 
 pub fn save_settings(paths: &AppPaths, settings: &AppSettings) -> Result<(), String> {
-    std::fs::create_dir_all(&paths.base_dir).map_err(|e| e.to_string())?;
     let yaml = serde_yaml::to_string(settings).map_err(|e| e.to_string())?;
-    std::fs::write(paths.settings_file(), yaml).map_err(|e| e.to_string())
+    store::atomic_write_text(&paths.settings_file(), &yaml)
 }

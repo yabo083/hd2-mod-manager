@@ -9,6 +9,7 @@ use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::Url;
+use uuid::Uuid;
 
 use crate::core::auth::{extract_cookie_smart, AyakaAuth, NexusAuth};
 use crate::core::image_cache::ImageCacheService;
@@ -16,6 +17,7 @@ use crate::core::importer;
 use crate::core::models::ImportResult;
 use crate::core::paths::AppPaths;
 use crate::core::repository::{self, sanitize_name};
+use crate::core::store;
 
 pub const NEXUS_GRAPHQL_URL: &str = "https://api.nexusmods.com/v2/graphql";
 pub const NEXUS_REST_BASE: &str = "https://api.nexusmods.com/v1";
@@ -910,14 +912,17 @@ pub async fn fetch_and_cache_cover(
         .map_err(|e| e.to_string())?
 }
 
-pub async fn download_and_import<F>(
+/// Phase 1 of a remote install: resolve nothing, just stream the archive to a unique temp
+/// file inside `temp/downloads`. Performs NO workspace mutation, so it must be called
+/// WITHOUT the HD2MM workspace write lock (network I/O).
+pub async fn download_archive_to_temp<F>(
     paths: &AppPaths,
     download_url: &str,
     remote_mod: &RemoteMod,
     cookie_header: Option<&str>,
     api_key_header: Option<&str>,
     mut on_progress: F,
-) -> Result<ImportResult, String>
+) -> Result<(PathBuf, String), String>
 where
     F: FnMut(u64, u64, &str),
 {
@@ -947,7 +952,10 @@ where
     }
 
     let filename = infer_filename(&resp, download_url, &remote_mod.name);
-    let dest = paths.downloads_dir().join(&filename);
+    // Unique sibling name: two concurrent downloads of the same file must never overwrite
+    // or delete each other's temp archive.
+    let dl_name = format!("{}_{}", Uuid::new_v4().simple(), filename);
+    let dest = paths.downloads_dir().join(&dl_name);
     let total = resp.content_length().unwrap_or(0);
     let mut downloaded = 0u64;
 
@@ -968,10 +976,21 @@ where
         return Err(err);
     }
 
-    on_progress(1, 1, "正在解压并复制到本地 Mod 库...");
-    let imp = importer::import_mod(paths, &dest, "");
-    let _ = std::fs::remove_file(&dest);
-    let imp = imp?;
+    on_progress(1, 1, "下载完成，正在解压并复制到本地 Mod 库...");
+    Ok((dest, filename))
+}
+
+/// Phase 2: import an already downloaded archive into the local mod library and enrich its
+/// metadata from the marketplace record. This mutates the workspace, so callers must hold
+/// the HD2MM write lock. The temp archive is always removed.
+pub fn import_downloaded_archive(
+    paths: &AppPaths,
+    archive_path: &Path,
+    remote_mod: &RemoteMod,
+) -> Result<ImportResult, String> {
+    let imp_res = importer::import_mod(paths, archive_path, "");
+    let _ = std::fs::remove_file(archive_path);
+    let imp = imp_res?;
 
     if let Some(mut meta) = repository::get_mod(paths, &imp.mod_id) {
         if !remote_mod.name.is_empty() && (meta.name == imp.mod_id || meta.name.ends_with(".zip")) {
@@ -986,15 +1005,52 @@ where
         if !remote_mod.summary.is_empty() && meta.description.is_empty() {
             meta.description = remote_mod.summary.clone();
         }
-        if meta.preview.is_none() && !remote_mod.picture_url.is_empty() {
-            if let Ok(saved) = download_cover_into_mod(&PathBuf::from(&meta.mod_dir), &remote_mod.picture_url).await {
-                meta.preview = Some(saved);
-            }
-        }
         let _ = repository::save_meta(&meta);
     }
 
     Ok(imp)
+}
+
+/// Full remote install used by CLI/embedded callers: download (no lock) then import (under the
+/// workspace write lock). The GUI command drives the two phases itself so it can emit
+/// progress events and keep the lock off the network path.
+pub async fn download_and_import<F>(
+    paths: &AppPaths,
+    download_url: &str,
+    remote_mod: &RemoteMod,
+    cookie_header: Option<&str>,
+    api_key_header: Option<&str>,
+    on_progress: F,
+) -> Result<ImportResult, String>
+where
+    F: FnMut(u64, u64, &str),
+{
+    let (archive_path, _filename) = download_archive_to_temp(
+        paths,
+        download_url,
+        remote_mod,
+        cookie_header,
+        api_key_header,
+        on_progress,
+    )
+    .await?;
+
+    let paths_owned = paths.clone();
+    let mod_owned = remote_mod.clone();
+    let archive_for_lock = archive_path.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let guard = store::acquire_workspace_lock(&paths_owned, store::WORKSPACE_LOCK_TIMEOUT)?;
+        let out = import_downloaded_archive(&paths_owned, &archive_for_lock, &mod_owned);
+        drop(guard);
+        out
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if res.is_err() {
+        // Clean the temp archive if the lock could not even be acquired.
+        let _ = std::fs::remove_file(&archive_path);
+    }
+    res
 }
 
 fn infer_filename(resp: &reqwest::Response, url: &str, fallback: &str) -> String {
@@ -1010,7 +1066,7 @@ fn infer_filename(resp: &reqwest::Response, url: &str, fallback: &str) -> String
         }
     }
     if let Ok(u) = Url::parse(resp.url().as_str()).or_else(|_| Url::parse(url)) {
-        if let Some(seg) = u.path_segments().and_then(|s| s.last()) {
+        if let Some(seg) = u.path_segments().and_then(|mut s| s.next_back()) {
             let p = Path::new(seg);
             if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
                 let low = ext.to_lowercase();
@@ -1024,7 +1080,9 @@ fn infer_filename(resp: &reqwest::Response, url: &str, fallback: &str) -> String
     format!("{}.zip", sanitize_name(fallback))
 }
 
-async fn download_cover_into_mod(mod_dir: &Path, picture_url: &str) -> Result<String, String> {
+/// Network-only phase of remote cover fetching: returns `(extension, bytes)`.
+/// Performs NO workspace mutation, so it must be called WITHOUT the write lock.
+pub async fn download_cover_bytes(picture_url: &str) -> Result<(String, Vec<u8>), String> {
     let client = shared_http_client()?;
     let resp = client
         .get(picture_url)
@@ -1044,9 +1102,25 @@ async fn download_cover_into_mod(mod_dir: &Path, picture_url: &str) -> Result<St
         })
         .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
         .unwrap_or_else(|| "jpg".to_string());
-    let img_dir = mod_dir.join("images");
-    std::fs::create_dir_all(&img_dir).map_err(|e| e.to_string())?;
+    Ok((ext, bytes.to_vec()))
+}
+
+/// Persist a downloaded cover into `mods/<id>/images/preview.<ext>` and record it in `mod.yml`.
+/// Mutates the workspace — callers must hold the HD2MM write lock.
+pub fn apply_remote_cover(
+    paths: &AppPaths,
+    mod_id: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let Some(mut meta) = repository::get_mod(paths, mod_id) else {
+        return Ok(());
+    };
+    if meta.preview.is_some() {
+        return Ok(());
+    }
     let fname = format!("preview.{ext}");
-    std::fs::write(img_dir.join(&fname), &bytes).map_err(|e| e.to_string())?;
-    Ok(format!("images/{fname}"))
+    store::atomic_write_bytes(&PathBuf::from(&meta.mod_dir).join("images").join(&fname), bytes)?;
+    meta.preview = Some(format!("images/{fname}"));
+    repository::save_meta(&meta)
 }

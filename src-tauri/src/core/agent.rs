@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -9,6 +10,22 @@ use crate::core::locks;
 use crate::core::paths::AppPaths;
 use crate::core::profiles;
 use crate::core::repository;
+use crate::core::store;
+
+/// Budget for acquiring the cross-process HD2MM workspace write lock in `--cli` / `--mcp`.
+const AGENT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Run a mutating agent operation under the cross-process HD2MM workspace write lock, so
+/// `--mcp` / `--cli` never race the GUI or each other.
+fn with_agent_lock<T, F>(paths: &AppPaths, f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    let guard = store::acquire_workspace_lock(paths, AGENT_LOCK_TIMEOUT)?;
+    let out = f();
+    drop(guard);
+    out
+}
 
 /// Build a ready-to-paste `mcpServers` JSON snippet pointing to the current `hd2mm.exe --mcp`.
 pub fn build_mcp_config_snippet(paths: &AppPaths) -> String {
@@ -91,7 +108,7 @@ fn dispatch_cli(paths: &AppPaths, args: &[String]) -> Result<Value, String> {
             Some("list") => call_tool(paths, "hd2mm_list_profiles", &json!({})),
             Some("save") => {
                 let name = args.get(2).ok_or_else(|| "请提供方案名称".to_string())?;
-                let prof = profiles::save_profile(paths, name, None)?;
+                let prof = with_agent_lock(paths, || profiles::save_profile(paths, name, None))?;
                 Ok(serde_json::to_value(prof).map_err(|e| e.to_string())?)
             }
             Some("switch") => {
@@ -110,7 +127,7 @@ fn dispatch_cli(paths: &AppPaths, args: &[String]) -> Result<Value, String> {
             Some("import") => {
                 let file = args.get(2).ok_or_else(|| "请提供 loadout.json 文件路径".to_string())?;
                 let raw = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
-                let rep = profiles::import_loadout_json(paths, &raw)?;
+                let rep = with_agent_lock(paths, || profiles::import_loadout_json(paths, &raw))?;
                 Ok(serde_json::to_value(rep).map_err(|e| e.to_string())?)
             }
             _ => Err("用法: hd2mm --cli loadout <export|import <path>>".into()),
@@ -442,17 +459,21 @@ fn call_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Value, String
                 return Err(format!("存在未知 mod_id: {}", unknown.join(", ")));
             }
 
-            let expanded = locks::expand_ids(paths, &ids);
-            let mut updated = Vec::new();
-            for id in expanded {
-                if let Some(mut m) = repository::get_mod(paths, &id) {
-                    if m.enabled != enabled {
-                        m.enabled = enabled;
-                        repository::save_meta(&m)?;
-                        updated.push(id);
+            // Lock expansion + the write it drives must happen atomically together.
+            let updated = with_agent_lock(paths, || {
+                let expanded = locks::expand_ids(paths, &ids);
+                let mut updated = Vec::new();
+                for id in expanded {
+                    if let Some(mut m) = repository::get_mod(paths, &id) {
+                        if m.enabled != enabled {
+                            m.enabled = enabled;
+                            repository::save_meta(&m)?;
+                            updated.push(id);
+                        }
                     }
                 }
-            }
+                Ok(updated)
+            })?;
             Ok(json!({ "ok": true, "enabled": enabled, "updated_ids": updated }))
         }
         "hd2mm_reorder_mods" => {
@@ -489,15 +510,19 @@ fn call_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Value, String
                     ordered.push(m.id.clone());
                 }
             }
-            repository::save_order(paths, &ordered)?;
+            with_agent_lock(paths, || repository::save_order(paths, &ordered))?;
             Ok(json!({ "ok": true, "applied_count": ordered.len() }))
         }
         "hd2mm_deploy" => {
-            let settings = config::load_settings(paths);
             let install_dir = config::load_install_dir(paths)
                 .filter(|p| p.is_dir())
                 .ok_or_else(|| "未配置有效的 Helldivers 2 data 目录".to_string())?;
-            let res = deploy::deploy(paths, &install_dir, &settings.deploy_mode)?;
+            // Settings are read under the lock so a concurrent settings change cannot make
+            // the plan and the mode disagree.
+            let res = with_agent_lock(paths, || {
+                let settings = config::load_settings(paths);
+                deploy::deploy(paths, &install_dir, &settings.deploy_mode)
+            })?;
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
         "hd2mm_purge" => {
@@ -514,7 +539,7 @@ fn call_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Value, String
                     install_dir.display()
                 ));
             }
-            let res = deploy::purge_all(paths, &install_dir)?;
+            let res = with_agent_lock(paths, || deploy::purge_all(paths, &install_dir))?;
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
         "hd2mm_list_profiles" => {
@@ -534,13 +559,17 @@ fn call_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Value, String
             } else {
                 None
             };
-            let prof = profiles::switch_profile(paths, pid)?;
-            let deploy_res = if let Some(install_dir) = deploy_target {
-                let settings = config::load_settings(paths);
-                Some(deploy::deploy(paths, &install_dir, &settings.deploy_mode)?)
-            } else {
-                None
-            };
+            // Profile switch (+ optional deploy) must be one atomic workspace transaction.
+            let (prof, deploy_res) = with_agent_lock(paths, || {
+                let prof = profiles::switch_profile(paths, pid)?;
+                let deploy_res = if let Some(ref install_dir) = deploy_target {
+                    let settings = config::load_settings(paths);
+                    Some(deploy::deploy(paths, install_dir, &settings.deploy_mode)?)
+                } else {
+                    None
+                };
+                Ok((prof, deploy_res))
+            })?;
             Ok(json!({ "profile": prof, "deploy": deploy_res }))
         }
         "hd2mm_export_loadout" => {
