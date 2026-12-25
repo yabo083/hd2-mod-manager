@@ -501,7 +501,7 @@ export function App() {
   const handleMarketplaceDownload = async (mod: RemoteMod, file: RemoteFile) => {
     if (!snap) return;
     if (mod.source === "nexus") {
-      if (!snap.auth.nexus.api_key) {
+      if (!snap.auth.nexus.logged_in) {
         setAuthSite("nexus");
         toast.info("请先登录 Nexus Mods 账号");
         return;
@@ -516,7 +516,7 @@ export function App() {
           }
         }
         // Uses tauri-plugin-opener ShellExecuteW directly — preserves `&file_id=...&nmm=1`!
-        await api.openPath(
+        await api.openExternalUrl(
           `https://www.nexusmods.com/helldivers2/mods/${mod.remote_id}?tab=files&file_id=${file.file_id}&nmm=1`
         );
         toast.info(
@@ -524,7 +524,7 @@ export function App() {
         );
         return;
       }
-    } else if (!snap.auth.ayaka.api_key && !snap.auth.ayaka.cookie) {
+    } else if (!snap.auth.ayaka.logged_in) {
       setAuthSite("ayaka");
       toast.info("请先登录 AyakaMods 账号以开启应用内直接下载");
       return;
@@ -795,8 +795,8 @@ export function App() {
                 onPurge={() => void handlePurge()}
                 onImportFiles={() => void handleImportFiles()}
                 onImportFolder={() => void handleImportFolder()}
-                onOpenDir={(p) => void api.openPath(p)}
-                onOpenLink={(u) => void api.openPath(u)}
+                onOpenDir={(p) => void api.openLocalDir(p).catch((e) => toast.error(String(e)))}
+                onOpenLink={(u) => void api.openExternalUrl(u).catch((e) => toast.error(String(e)))}
                 onOpenProfiles={() => setProfilesOpen(true)}
                 onOpenBisect={() => setBisectOpen(true)}
               />
@@ -857,7 +857,9 @@ export function App() {
                 onOpacityChange={(o) => void handleOpacityChange(o)}
                 onDeployModeChange={(m) => void handleDeployModeChange(m)}
                 onSelectGameDir={() => void handleSelectGameDir()}
-                onOpenDataDir={() => void api.openPath(snap.status.base_dir)}
+                onOpenDataDir={() =>
+                  void api.openLocalDir(snap.status.base_dir).catch((e) => toast.error(String(e)))
+                }
                 onClearCache={() => void handleClearImageCache()}
                 onCopyMcpConfig={() =>
                   void api
@@ -984,7 +986,9 @@ export function App() {
                 variant="secondary"
                 onClick={() =>
                   updateInfo &&
-                  void api.openPath(updateInfo.release_url).catch((e) => toast.error(String(e)))
+                  void api
+                    .openExternalUrl(updateInfo.release_url)
+                    .catch((e) => toast.error(String(e)))
                 }
               >
                 <ExternalLink className="h-3.5 w-3.5" />
@@ -994,7 +998,9 @@ export function App() {
                 <Button
                   variant="accent"
                   onClick={() =>
-                    void api.openPath(updateInfo.download_url!).catch((e) => toast.error(String(e)))
+                    void api
+                      .openExternalUrl(updateInfo.download_url!)
+                      .catch((e) => toast.error(String(e)))
                   }
                 >
                   <Download className="h-3.5 w-3.5" />

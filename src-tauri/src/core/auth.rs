@@ -48,6 +48,51 @@ pub struct AuthBundle {
     pub ayaka: AyakaAuth,
 }
 
+/// Redacted Nexus auth view safe to send across IPC into the WebView (never carries `api_key`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NexusAuthPublic {
+    pub logged_in: bool,
+    pub username: String,
+    pub user_id: i64,
+    pub is_premium: bool,
+    pub avatar_url: String,
+}
+
+/// Redacted AyakaMods auth view safe to send across IPC into the WebView (never carries secrets).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AyakaAuthPublic {
+    pub logged_in: bool,
+    pub has_api_key: bool,
+    pub has_cookie: bool,
+    pub username: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AuthStatusBundle {
+    pub nexus: NexusAuthPublic,
+    pub ayaka: AyakaAuthPublic,
+}
+
+impl AuthBundle {
+    pub fn to_public(&self) -> AuthStatusBundle {
+        AuthStatusBundle {
+            nexus: NexusAuthPublic {
+                logged_in: self.nexus.is_logged_in(),
+                username: self.nexus.username.clone(),
+                user_id: self.nexus.user_id,
+                is_premium: self.nexus.is_premium,
+                avatar_url: self.nexus.avatar_url.clone(),
+            },
+            ayaka: AyakaAuthPublic {
+                logged_in: self.ayaka.is_logged_in(),
+                has_api_key: !self.ayaka.api_key.trim().is_empty(),
+                has_cookie: !self.ayaka.cookie.trim().is_empty(),
+                username: self.ayaka.username.clone(),
+            },
+        }
+    }
+}
+
 pub fn load_auth(paths: &AppPaths) -> AuthBundle {
     let Ok(raw) = std::fs::read_to_string(paths.auth_file()) else {
         return AuthBundle::default();

@@ -17,7 +17,21 @@ use crate::core::importer;
 use crate::core::models::ImportResult;
 use crate::core::paths::AppPaths;
 use crate::core::repository::{self, sanitize_name};
+use crate::core::safety;
 use crate::core::store;
+
+const AYAKA_HOSTS: [&str; 1] = ["ayakamods.com"];
+const COVER_HOSTS: [&str; 2] = ["nexusmods.com", "ayakamods.com"];
+const MAX_REDIRECT_HOPS: usize = 10;
+
+pub struct NexusSearchQuery<'a> {
+    pub query: &'a str,
+    pub category: &'a str,
+    pub sort: &'a str,
+    pub page: usize,
+    pub page_size: usize,
+    pub include_adult: bool,
+}
 
 pub const NEXUS_GRAPHQL_URL: &str = "https://api.nexusmods.com/v2/graphql";
 pub const NEXUS_REST_BASE: &str = "https://api.nexusmods.com/v1";
@@ -67,12 +81,17 @@ pub struct SearchPage {
     pub has_next: bool,
 }
 
+/// Shared HTTP/2 connection-pooled client with automatic redirects DISABLED (`Policy::none()`).
+/// All API calls (`api.nexusmods.com`, `ayakamods.com/api`) never follow unvalidated redirects
+/// (preventing custom `apikey`/`XF-Api-Key`/`Cookie` header leaks), and GET endpoints that may
+/// legitimately redirect route through [`send_safe_get_with_redirects`].
 fn shared_http_client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
                 .user_agent(USER_AGENT)
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
                 .pool_idle_timeout(Duration::from_secs(90))
                 .pool_max_idle_per_host(12)
@@ -82,6 +101,53 @@ fn shared_http_client() -> Result<&'static reqwest::Client, String> {
         })
         .as_ref()
         .map_err(|e| e.clone())
+}
+
+/// Perform an HTTPS GET with manual redirect handling so that:
+/// 1. Every hop is validated as a public `https://` domain (blocking SSRF & HTTP downgrades).
+/// 2. `Cookie` and `XF-Api-Key` are attached ONLY when the current hop's host matches
+///    `auth_allowed_hosts` — cross-host redirects automatically strip all credentials.
+async fn send_safe_get_with_redirects(
+    initial_url: Url,
+    timeout: Duration,
+    cookie: Option<&str>,
+    api_key: Option<&str>,
+    auth_allowed_hosts: &[&str],
+) -> Result<reqwest::Response, String> {
+    let client = shared_http_client()?;
+    let mut current = initial_url;
+    for _ in 0..=MAX_REDIRECT_HOPS {
+        let mut req = client.get(current.as_str()).timeout(timeout);
+        if !auth_allowed_hosts.is_empty()
+            && safety::host_matches_allowlist(&current, auth_allowed_hosts)
+        {
+            if let Some(ck) = cookie.filter(|s| !s.trim().is_empty()) {
+                req = req.header("Cookie", ck.trim());
+            }
+            if let Some(ak) = api_key.filter(|s| !s.trim().is_empty()) {
+                req = req.header("XF-Api-Key", ak.trim());
+            }
+        }
+
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Ok(resp);
+            };
+            let next_raw = current
+                .join(loc.trim())
+                .map_err(|e| format!("无效的重定向地址：{e}"))?;
+            current = safety::validate_public_https_url(next_raw.as_str())?;
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err("重定向次数过多，已中止请求".to_string())
 }
 
 /// Derive the official Nexus Mods CDN thumbnail URL from a full-size cover image URL.
@@ -148,13 +214,14 @@ pub async fn validate_nexus_key(api_key: &str) -> Result<NexusAuth, String> {
 pub async fn search_nexus(
     auth: &NexusAuth,
     cache: &ImageCacheService,
-    query: &str,
-    category: &str,
-    sort: &str,
-    page: usize,
-    page_size: usize,
-    include_adult: bool,
+    params: &NexusSearchQuery<'_>,
 ) -> Result<SearchPage, String> {
+    let query = params.query;
+    let category = params.category;
+    let sort = params.sort;
+    let page = params.page.max(1);
+    let page_size = params.page_size;
+    let include_adult = params.include_adult;
     let sort_json = match sort {
         "downloads" => json!([{ "downloads": { "direction": "DESC" } }]),
         "endorsements" => json!([{ "endorsements": { "direction": "DESC" } }]),
@@ -513,16 +580,17 @@ pub async fn validate_ayaka_auth(api_key: &str, raw_cookie: &str) -> Result<Ayak
         return Err("请输入 AyakaMods Cookie / cURL 或官方 XF-Api-Key".to_string());
     }
 
-    let client = shared_http_client()?;
     if !key.is_empty() {
-        let r = client
-            .get(format!("{AYAKA_BASE}/api/me/"))
-            .timeout(Duration::from_secs(20))
-            .header("XF-Api-Key", &key)
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+        let me_url =
+            safety::validate_https_host_allowlist(&format!("{AYAKA_BASE}/api/me/"), &AYAKA_HOSTS)?;
+        let r = send_safe_get_with_redirects(
+            me_url,
+            Duration::from_secs(20),
+            None,
+            Some(&key),
+            &AYAKA_HOSTS,
+        )
+        .await?;
         if r.status().is_success() {
             let v: Value = r.json().await.unwrap_or_default();
             let username = v
@@ -537,13 +605,18 @@ pub async fn validate_ayaka_auth(api_key: &str, raw_cookie: &str) -> Result<Ayak
                 username,
             });
         }
-        let r2 = client
-            .get(format!("{AYAKA_BASE}/api/mod-games/"))
-            .timeout(Duration::from_secs(20))
-            .header("XF-Api-Key", &key)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+        let games_url = safety::validate_https_host_allowlist(
+            &format!("{AYAKA_BASE}/api/mod-games/"),
+            &AYAKA_HOSTS,
+        )?;
+        let r2 = send_safe_get_with_redirects(
+            games_url,
+            Duration::from_secs(20),
+            None,
+            Some(&key),
+            &AYAKA_HOSTS,
+        )
+        .await?;
         if r2.status().is_success() {
             return Ok(AyakaAuth {
                 api_key: key,
@@ -554,13 +627,18 @@ pub async fn validate_ayaka_auth(api_key: &str, raw_cookie: &str) -> Result<Ayak
         return Err(format!("AyakaMods API Key 验证失败（HTTP {}）", r.status().as_u16()));
     }
 
-    let resp = client
-        .get(format!("{AYAKA_BASE}/account/account-details"))
-        .timeout(Duration::from_secs(20))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let account_url = safety::validate_https_host_allowlist(
+        &format!("{AYAKA_BASE}/account/account-details"),
+        &AYAKA_HOSTS,
+    )?;
+    let resp = send_safe_get_with_redirects(
+        account_url,
+        Duration::from_secs(20),
+        Some(&cookie),
+        None,
+        &AYAKA_HOSTS,
+    )
+    .await?;
 
     if resp.url().path().contains("/login") || matches!(resp.status().as_u16(), 401 | 403) {
         return Err("Cookie 已失效或未包含登录会话，请先在系统浏览器登录 ayakamods.com".to_string());
@@ -601,39 +679,42 @@ pub async fn search_ayaka(
     sort: &str,
     page: usize,
 ) -> Result<SearchPage, String> {
-    let client = shared_http_client()?;
     let order = match sort {
         "downloads" => Some("download_count"),
         "endorsements" => Some("rating_weighted"),
         _ => None,
     };
+    let cookie = (!auth.cookie.trim().is_empty()).then_some(auth.cookie.trim());
+    let api_key = (!auth.api_key.trim().is_empty()).then_some(auth.api_key.trim());
 
-    let fetch_page = |pg: usize| {
-        let mut req = client
-            .get(format!("{AYAKA_BASE}{AYAKA_HD2_PATH}"))
-            .timeout(Duration::from_secs(25))
-            .query(&[("page", pg.max(1).to_string())]);
-        if let Some(o) = order {
-            req = req.query(&[("order", o)]);
+    let build_page_url = |pg: usize| -> Result<Url, String> {
+        let mut u = safety::validate_https_host_allowlist(
+            &format!("{AYAKA_BASE}{AYAKA_HD2_PATH}"),
+            &AYAKA_HOSTS,
+        )?;
+        {
+            let mut pairs = u.query_pairs_mut();
+            pairs.append_pair("page", &pg.max(1).to_string());
+            if let Some(o) = order {
+                pairs.append_pair("order", o);
+            }
         }
-        if !auth.cookie.trim().is_empty() {
-            req = req.header("Cookie", auth.cookie.trim());
-        }
-        if !auth.api_key.trim().is_empty() {
-            req = req.header("XF-Api-Key", auth.api_key.trim());
-        }
-        req
+        Ok(u)
     };
 
-    let html = fetch_page(page)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .text()
-        .await
-        .map_err(|e| e.to_string())?;
+    let html = send_safe_get_with_redirects(
+        build_page_url(page)?,
+        Duration::from_secs(25),
+        cookie,
+        api_key,
+        &AYAKA_HOSTS,
+    )
+    .await?
+    .error_for_status()
+    .map_err(|e| e.to_string())?
+    .text()
+    .await
+    .map_err(|e| e.to_string())?;
 
     let (mut items, max_page) = parse_ayaka_listing(&html, cache);
     let q = query.trim().to_lowercase();
@@ -661,10 +742,20 @@ pub async fn search_ayaka(
         items.retain(&matches_filter);
         let mut extra = page + 1;
         while items.len() < 8 && extra <= (page + 3).min(max_page) {
-            if let Ok(resp) = fetch_page(extra).send().await {
-                if let Ok(h2) = resp.text().await {
-                    let (more, _) = parse_ayaka_listing(&h2, cache);
-                    items.extend(more.into_iter().filter(&matches_filter));
+            if let Ok(extra_url) = build_page_url(extra) {
+                if let Ok(resp) = send_safe_get_with_redirects(
+                    extra_url,
+                    Duration::from_secs(25),
+                    cookie,
+                    api_key,
+                    &AYAKA_HOSTS,
+                )
+                .await
+                {
+                    if let Ok(h2) = resp.text().await {
+                        let (more, _) = parse_ayaka_listing(&h2, cache);
+                        items.extend(more.into_iter().filter(&matches_filter));
+                    }
                 }
             }
             extra += 1;
@@ -777,31 +868,27 @@ pub async fn get_ayaka_mod_files(auth: &AyakaAuth, mod_item: &RemoteMod) -> Resu
     if mod_item.page_url.is_empty() {
         return Ok(Vec::new());
     }
-    let client = shared_http_client()?;
-    let add_auth = |mut req: reqwest::RequestBuilder| {
-        req = req.timeout(Duration::from_secs(20));
-        if !auth.cookie.trim().is_empty() {
-            req = req.header("Cookie", auth.cookie.trim());
-        }
-        if !auth.api_key.trim().is_empty() {
-            req = req.header("XF-Api-Key", auth.api_key.trim());
-        }
-        req
-    };
+    let validated_page = safety::validate_https_host_allowlist(&mod_item.page_url, &AYAKA_HOSTS)?;
+    let cookie = (!auth.cookie.trim().is_empty()).then_some(auth.cookie.trim());
+    let api_key = (!auth.api_key.trim().is_empty()).then_some(auth.api_key.trim());
 
     let base_url = Url::parse(AYAKA_BASE).unwrap();
     let mut files: Vec<RemoteFile> = Vec::new();
     let dl_sel = Selector::parse("a[href*='/download']").unwrap();
 
-    let html = add_auth(client.get(&mod_item.page_url))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .text()
-        .await
-        .map_err(|e| e.to_string())?;
+    let html = send_safe_get_with_redirects(
+        validated_page.clone(),
+        Duration::from_secs(20),
+        cookie,
+        api_key,
+        &AYAKA_HOSTS,
+    )
+    .await?
+    .error_for_status()
+    .map_err(|e| e.to_string())?
+    .text()
+    .await
+    .map_err(|e| e.to_string())?;
 
     {
         let doc = Html::parse_document(&html);
@@ -811,6 +898,9 @@ pub async fn get_ayaka_mod_files(auth: &AyakaAuth, mod_item: &RemoteMod) -> Resu
                 continue;
             }
             let Ok(full) = base_url.join(href) else { continue };
+            if !safety::host_matches_allowlist(&full, &AYAKA_HOSTS) {
+                continue;
+            }
             let full_str = full.to_string();
             if files.iter().any(|f| f.download_url == full_str) {
                 continue;
@@ -828,30 +918,43 @@ pub async fn get_ayaka_mod_files(auth: &AyakaAuth, mod_item: &RemoteMod) -> Resu
         }
     }
 
-    let hist_url = format!("{}/history", mod_item.page_url.trim_end_matches('/'));
-    if let Ok(rh) = add_auth(client.get(&hist_url)).send().await {
-        if rh.status().is_success() {
-            if let Ok(hhtml) = rh.text().await {
-                let hdoc = Html::parse_document(&hhtml);
-                for a in hdoc.select(&dl_sel) {
-                    let Some(href) = a.value().attr("href") else { continue };
-                    if href.contains("svg") {
-                        continue;
+    let hist_raw = format!("{}/history", validated_page.as_str().trim_end_matches('/'));
+    if let Ok(hist_url) = safety::validate_https_host_allowlist(&hist_raw, &AYAKA_HOSTS) {
+        if let Ok(rh) = send_safe_get_with_redirects(
+            hist_url,
+            Duration::from_secs(20),
+            cookie,
+            api_key,
+            &AYAKA_HOSTS,
+        )
+        .await
+        {
+            if rh.status().is_success() {
+                if let Ok(hhtml) = rh.text().await {
+                    let hdoc = Html::parse_document(&hhtml);
+                    for a in hdoc.select(&dl_sel) {
+                        let Some(href) = a.value().attr("href") else { continue };
+                        if href.contains("svg") {
+                            continue;
+                        }
+                        let Ok(full) = base_url.join(href) else { continue };
+                        if !safety::host_matches_allowlist(&full, &AYAKA_HOSTS) {
+                            continue;
+                        }
+                        let full_str = full.to_string();
+                        if files.iter().any(|f| f.download_url == full_str) {
+                            continue;
+                        }
+                        files.push(RemoteFile {
+                            file_id: full_str.trim_end_matches('/').rsplit('/').next().unwrap_or("ver").to_string(),
+                            name: format!("{} 历史版本", mod_item.name),
+                            version: "archive".to_string(),
+                            size_bytes: 0,
+                            category: "VERSION".to_string(),
+                            download_url: full_str,
+                            description: String::new(),
+                        });
                     }
-                    let Ok(full) = base_url.join(href) else { continue };
-                    let full_str = full.to_string();
-                    if files.iter().any(|f| f.download_url == full_str) {
-                        continue;
-                    }
-                    files.push(RemoteFile {
-                        file_id: full_str.trim_end_matches('/').rsplit('/').next().unwrap_or("ver").to_string(),
-                        name: format!("{} 历史版本", mod_item.name),
-                        version: "archive".to_string(),
-                        size_bytes: 0,
-                        category: "VERSION".to_string(),
-                        download_url: full_str,
-                        description: String::new(),
-                    });
                 }
             }
         }
@@ -868,53 +971,60 @@ pub async fn fetch_and_cache_cover(
     cache: Arc<ImageCacheService>,
     url: &str,
 ) -> Result<PathBuf, String> {
-    if let Some(hit) = cache.get_cached_path(url) {
+    let validated = safety::validate_https_host_allowlist(url, &COVER_HOSTS)?;
+    if let Some(hit) = cache.get_cached_path(validated.as_str()) {
         return Ok(hit);
     }
-    let client = shared_http_client()?;
 
     // Fast path: try official Nexus Mods CDN thumbnail first (typically 10-30x smaller than raw cover).
-    if let Some(thumb_url) = nexus_thumbnail_candidate(url) {
-        if let Ok(resp) = client
-            .get(&thumb_url)
-            .timeout(Duration::from_secs(7))
-            .send()
+    if let Some(thumb_url) = nexus_thumbnail_candidate(validated.as_str()) {
+        if let Ok(thumb_parsed) = safety::validate_https_host_allowlist(&thumb_url, &COVER_HOSTS) {
+            if let Ok(resp) = send_safe_get_with_redirects(
+                thumb_parsed,
+                Duration::from_secs(7),
+                None,
+                None,
+                &[],
+            )
             .await
-        {
-            if resp.status().is_success() {
-                if let Ok(bytes) = resp.bytes().await {
-                    let cache_bg = Arc::clone(&cache);
-                    let key_url = url.to_string();
-                    if let Ok(Ok(saved)) = tokio::task::spawn_blocking(move || {
-                        cache_bg.put_bytes(&key_url, &bytes)
-                    })
-                    .await
-                    {
-                        return Ok(saved);
+            {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes().await {
+                        let cache_bg = Arc::clone(&cache);
+                        let key_url = validated.to_string();
+                        if let Ok(Ok(saved)) = tokio::task::spawn_blocking(move || {
+                            cache_bg.put_bytes(&key_url, &bytes)
+                        })
+                        .await
+                        {
+                            return Ok(saved);
+                        }
                     }
                 }
             }
         }
     }
 
-    let resp = client
-        .get(url)
-        .timeout(Duration::from_secs(14))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?;
+    let resp = send_safe_get_with_redirects(
+        validated.clone(),
+        Duration::from_secs(14),
+        None,
+        None,
+        &[],
+    )
+    .await?
+    .error_for_status()
+    .map_err(|e| e.to_string())?;
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    let key_url = url.to_string();
+    let key_url = validated.to_string();
     tokio::task::spawn_blocking(move || cache.put_bytes(&key_url, &bytes))
         .await
         .map_err(|e| e.to_string())?
 }
 
-/// Phase 1 of a remote install: resolve nothing, just stream the archive to a unique temp
-/// file inside `temp/downloads`. Performs NO workspace mutation, so it must be called
-/// WITHOUT the HD2MM workspace write lock (network I/O).
+/// Phase 1 of a remote install: stream the archive to a unique temp file inside
+/// `temp/downloads`. Enforces HTTPS host validation and strips credentials on any
+/// cross-host redirect. Performs NO workspace mutation, so it runs WITHOUT the write lock.
 pub async fn download_archive_to_temp<F>(
     paths: &AppPaths,
     download_url: &str,
@@ -926,17 +1036,24 @@ pub async fn download_archive_to_temp<F>(
 where
     F: FnMut(u64, u64, &str),
 {
-    std::fs::create_dir_all(paths.downloads_dir()).map_err(|e| e.to_string())?;
-    let client = shared_http_client()?;
-    let mut req = client.get(download_url).timeout(Duration::from_secs(1800));
-    if let Some(ck) = cookie_header.filter(|s| !s.trim().is_empty()) {
-        req = req.header("Cookie", ck.trim());
-    }
-    if let Some(ak) = api_key_header.filter(|s| !s.trim().is_empty()) {
-        req = req.header("XF-Api-Key", ak.trim());
-    }
+    let has_ayaka_creds = cookie_header.is_some_and(|s| !s.trim().is_empty())
+        || api_key_header.is_some_and(|s| !s.trim().is_empty());
+    let validated_url = if has_ayaka_creds || remote_mod.source == "ayaka" {
+        safety::validate_https_host_allowlist(download_url, &AYAKA_HOSTS)?
+    } else {
+        safety::validate_public_https_url(download_url)?
+    };
+    let auth_hosts: &[&str] = if has_ayaka_creds { &AYAKA_HOSTS } else { &[] };
 
-    let resp = req.send().await.map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(paths.downloads_dir()).map_err(|e| e.to_string())?;
+    let resp = send_safe_get_with_redirects(
+        validated_url,
+        Duration::from_secs(1800),
+        cookie_header,
+        api_key_header,
+        auth_hosts,
+    )
+    .await?;
     if matches!(resp.status().as_u16(), 401 | 403) {
         return Err("下载被站点拒绝，请检查账号授权或登录状态".to_string());
     }
@@ -1083,23 +1200,21 @@ fn infer_filename(resp: &reqwest::Response, url: &str, fallback: &str) -> String
 /// Network-only phase of remote cover fetching: returns `(extension, bytes)`.
 /// Performs NO workspace mutation, so it must be called WITHOUT the write lock.
 pub async fn download_cover_bytes(picture_url: &str) -> Result<(String, Vec<u8>), String> {
-    let client = shared_http_client()?;
-    let resp = client
-        .get(picture_url)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?;
+    let validated = safety::validate_https_host_allowlist(picture_url, &COVER_HOSTS)?;
+    let resp = send_safe_get_with_redirects(
+        validated.clone(),
+        Duration::from_secs(10),
+        None,
+        None,
+        &[],
+    )
+    .await?
+    .error_for_status()
+    .map_err(|e| e.to_string())?;
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    let ext = Url::parse(picture_url)
-        .ok()
-        .and_then(|u| {
-            Path::new(u.path())
-                .extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
-        })
+    let ext = Path::new(validated.path())
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
         .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
         .unwrap_or_else(|| "jpg".to_string());
     Ok((ext, bytes.to_vec()))

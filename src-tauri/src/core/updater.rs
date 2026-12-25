@@ -4,6 +4,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::core::safety;
+
+const GITHUB_RELEASE_HOSTS: [&str; 2] = ["github.com", "githubusercontent.com"];
+
 pub const GITHUB_REPO: &str = "yabo083/hd2-mod-manager";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -126,11 +130,13 @@ pub async fn check_github_release() -> Result<UpdateCheckResult, String> {
         .and_then(|v| v.as_str())
         .unwrap_or(CURRENT_VERSION);
     let latest_clean = tag.trim().trim_start_matches(['v', 'V']).to_string();
+    let default_release_url = format!("https://github.com/{GITHUB_REPO}/releases");
     let release_url = body
         .get("html_url")
         .and_then(|v| v.as_str())
+        .filter(|u| safety::validate_https_host_allowlist(u, &GITHUB_RELEASE_HOSTS).is_ok())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("https://github.com/{GITHUB_REPO}/releases"));
+        .unwrap_or(default_release_url);
     let published_at = body
         .get("published_at")
         .and_then(|v| v.as_str())
@@ -154,8 +160,12 @@ pub async fn check_github_release() -> Result<UpdateCheckResult, String> {
                 let name = a.get("name")?.as_str()?;
                 let lower = name.to_lowercase();
                 if predicate(&lower) {
-                    let dl = a.get("browser_download_url")?.as_str()?.to_string();
-                    Some((name.to_string(), dl))
+                    let dl = a.get("browser_download_url")?.as_str()?;
+                    if safety::validate_https_host_allowlist(dl, &GITHUB_RELEASE_HOSTS).is_ok() {
+                        Some((name.to_string(), dl.to_string()))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }

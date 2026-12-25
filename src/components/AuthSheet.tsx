@@ -58,7 +58,7 @@ export function AuthSheet({
       site === "nexus"
         ? "https://www.nexusmods.com/users/myaccount?tab=api"
         : "https://ayakamods.com/login/";
-    await api.openPath(url);
+    await api.openExternalUrl(url);
     setWatching(true);
     toast.info(
       site === "nexus"
