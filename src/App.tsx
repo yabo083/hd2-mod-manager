@@ -787,6 +787,15 @@ export function App() {
                     toast.success("已清空全部封面缓存");
                   })
                 }
+                onCopyMcpConfig={() =>
+                  void api
+                    .getMcpConfigSnippet()
+                    .then((json) => navigator.clipboard.writeText(json))
+                    .then(() =>
+                      toast.success("已复制 MCP Server 配置 JSON，可直接粘贴到 Claude / Cursor / OMP")
+                    )
+                    .catch((e) => toast.error(`复制失败：${String(e)}`))
+                }
               />
             )}
           </main>
