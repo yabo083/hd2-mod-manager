@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
+  Bookmark,
+  Bug,
   Compass,
   Download,
   FolderUp,
@@ -29,6 +31,8 @@ import { Button, Modal } from "@/components/ui/primitives";
 import { TitleBar } from "@/components/TitleBar";
 import { AuthSheet } from "@/components/AuthSheet";
 import { CommandPalette } from "@/components/CommandPalette";
+import { ProfilesModal } from "@/components/ProfilesModal";
+import { CrashBisectModal } from "@/components/CrashBisectModal";
 import { LibraryPage } from "@/pages/LibraryPage";
 import {
   MarketplacePage,
@@ -54,6 +58,8 @@ export function App() {
   const [tasks, setTasks] = useState<DownloadTaskItem[]>([]);
   const [dragHovering, setDragHovering] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [profilesOpen, setProfilesOpen] = useState(false);
+  const [bisectOpen, setBisectOpen] = useState(false);
   const [confirmState, setConfirmState] = useState<{
     title: string;
     description: string;
@@ -654,6 +660,8 @@ export function App() {
                 onImportFolder={() => void handleImportFolder()}
                 onOpenDir={(p) => void api.openPath(p)}
                 onOpenLink={(u) => void api.openPath(u)}
+                onOpenProfiles={() => setProfilesOpen(true)}
+                onOpenBisect={() => setBisectOpen(true)}
               />
             ) : page === "market" ? (
               <MarketplacePage
@@ -775,6 +783,39 @@ export function App() {
               toast.success("已清空全部封面缓存");
             })
           }
+          extraCommands={[
+            {
+              id: "act:profiles",
+              group: "快捷操作",
+              title: "管理配装方案（Profiles）与导入/导出清单",
+              subtitle: `当前已保存 ${snap?.profiles.length ?? 0} 套配装方案`,
+              icon: <Bookmark className="h-4 w-4" />,
+              onRun: () => setProfilesOpen(true),
+            },
+            {
+              id: "act:bisect",
+              group: "快捷操作",
+              title: "启动二分法崩溃排查向导",
+              subtitle: "折半部署硬链接，快速定位更新后致崩 Mod",
+              icon: <Bug className="h-4 w-4" />,
+              onRun: () => setBisectOpen(true),
+            },
+          ]}
+        />
+
+        <ProfilesModal
+          open={profilesOpen}
+          onOpenChange={setProfilesOpen}
+          profiles={snap?.profiles ?? []}
+          onSnapshot={(next) => setSnap(next)}
+          onDeployAfterSwitch={handleDeploy}
+        />
+
+        <CrashBisectModal
+          open={bisectOpen}
+          onOpenChange={setBisectOpen}
+          mods={snap?.mods ?? []}
+          onSnapshot={(next) => setSnap(next)}
         />
 
         {/* Unified Animated Radix Confirmation Dialog (Zero ugly window.confirm!) */}

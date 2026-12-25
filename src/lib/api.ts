@@ -99,6 +99,26 @@ export interface CacheStats {
   ttl_days: number;
 }
 
+export interface ProfileModState {
+  id: string;
+  enabled: boolean;
+  order: number;
+  selected_choices: string[];
+}
+
+export interface ModProfile {
+  id: string;
+  name: string;
+  updated_at: string;
+  enabled_count: number;
+  mods: ProfileModState[];
+}
+
+export interface LoadoutImportReport {
+  matched_count: number;
+  missing_mods: string[];
+}
+
 export interface LibrarySnapshot {
   mods: ModMeta[];
   status: DeployStatusSummary;
@@ -108,6 +128,7 @@ export interface LibrarySnapshot {
   war_text: string;
   cache_stats: CacheStats;
   favorites: RemoteMod[];
+  profiles: ModProfile[];
 }
 
 export interface DeployResult {
@@ -241,6 +262,17 @@ export const api = {
   }) => invoke<SearchPage>("search_marketplace", params),
   toggleFavorite: (modItem: RemoteMod) =>
     invoke<[boolean, RemoteMod[]]>("toggle_favorite", { modItem }),
+  saveProfile: (name: string, existingId?: string | null) =>
+    invoke<[ModProfile, LibrarySnapshot]>("save_profile", { name, existingId: existingId ?? null }),
+  switchProfile: (profileId: string) =>
+    invoke<[ModProfile, LibrarySnapshot]>("switch_profile", { profileId }),
+  deleteProfile: (profileId: string) =>
+    invoke<LibrarySnapshot>("delete_profile", { profileId }),
+  applyExactEnabledSet: (enabledIds: string[]) =>
+    invoke<LibrarySnapshot>("apply_exact_enabled_set", { enabledIds }),
+  exportLoadoutJson: () => invoke<string>("export_loadout_json"),
+  importLoadoutJson: (rawJson: string) =>
+    invoke<[LoadoutImportReport, LibrarySnapshot]>("import_loadout_json", { rawJson }),
   getRemoteFiles: (modItem: RemoteMod) =>
     invoke<RemoteFile[]>("get_remote_files", { modItem }),
   cacheCoverImage: (url: string) => invoke<string>("cache_cover_image", { url }),

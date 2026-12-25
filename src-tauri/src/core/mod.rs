@@ -10,5 +10,6 @@ pub mod models;
 pub mod nxm;
 pub mod options;
 pub mod paths;
+pub mod profiles;
 pub mod repository;
 pub mod war_api;

@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Bookmark,
+  Bug,
   FolderPlus,
   GripVertical,
   HardDrive,
@@ -198,6 +200,8 @@ export function LibraryPage({
   onImportFolder,
   onOpenDir,
   onOpenLink,
+  onOpenProfiles,
+  onOpenBisect,
 }: {
   mods: ModMeta[];
   status: DeployStatusSummary;
@@ -229,6 +233,8 @@ export function LibraryPage({
   onImportFolder: () => void;
   onOpenDir: (path: string) => void;
   onOpenLink: (url: string) => void;
+  onOpenProfiles: () => void;
+  onOpenBisect: () => void;
 }) {
   const [search, setSearch] = useState("");
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
@@ -529,6 +535,15 @@ export function LibraryPage({
                 {status.total_patch_files} 个 patch · {formatBytes(status.total_bytes)}
                 {status.conflicts.length > 0 && ` · ${status.conflicts.length} 处档案叠加`}
               </span>
+              <div className="flex-1" />
+              <Button size="sm" variant="ghost" onClick={onOpenProfiles}>
+                <Bookmark className="h-3.5 w-3.5" />
+                配装方案
+              </Button>
+              <Button size="sm" variant="ghost" onClick={onOpenBisect}>
+                <Bug className="h-3.5 w-3.5" />
+                崩溃排障
+              </Button>
             </>
           )}
         </div>
