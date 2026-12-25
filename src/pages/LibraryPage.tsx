@@ -276,7 +276,7 @@ export function LibraryPage({
   const dirtyOrderRef = useRef(false);
   const lastCheckedIdRef = useRef<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const { openMenu } = useContextMenu();
+  const { registerMenu } = useContextMenu();
   const { t } = useTranslation();
   /**
    * Mirror of the live drag order. `handleDragEndPersist` runs in the same render that the
@@ -402,9 +402,7 @@ export function LibraryPage({
     onReorderMods(next);
   };
 
-  const openModContextMenu = (e: React.MouseEvent, mod: ModMeta) => {
-    e.preventDefault();
-    e.stopPropagation();
+  const openModContextMenu = (mod: ModMeta) => {
     const batchTargets =
       selectedIds.has(mod.id) && selectedIds.size >= 2 ? Array.from(selectedIds) : null;
 
@@ -506,9 +504,7 @@ export function LibraryPage({
       },
     ];
 
-    openMenu({
-      x: e.clientX,
-      y: e.clientY,
+    registerMenu({
       title: mod.name,
       items,
     });
@@ -759,7 +755,7 @@ export function LibraryPage({
                       key={mod.id}
                       data-mod-row={mod.id}
                       onClick={() => onSelectMod(mod.id)}
-                      onContextMenu={(e) => openModContextMenu(e, mod)}
+                      onContextMenu={() => openModContextMenu(mod)}
                       className={cn(
                         "group flex flex-col overflow-hidden rounded-xl border transition-all duration-150 cursor-pointer",
                         isActive
@@ -852,7 +848,7 @@ export function LibraryPage({
                     isActive={mod.id === activeModId}
                     isChecked={selectedIds.has(mod.id)}
                     onSelect={() => onSelectMod(mod.id)}
-                    onContextMenu={(e) => openModContextMenu(e, mod)}
+                    onContextMenu={() => openModContextMenu(mod)}
                     onToggleEnabled={(v) => onToggleMod(mod.id, v)}
                     onToggleChecked={(v, shift) => toggleSelectOne(mod.id, v, shift)}
                     onDragEndPersist={handleDragEndPersist}
@@ -869,7 +865,7 @@ export function LibraryPage({
                     isActive={mod.id === activeModId}
                     isChecked={selectedIds.has(mod.id)}
                     onSelect={() => onSelectMod(mod.id)}
-                    onContextMenu={(e) => openModContextMenu(e, mod)}
+                    onContextMenu={() => openModContextMenu(mod)}
                     onToggleEnabled={(v) => onToggleMod(mod.id, v)}
                     onToggleChecked={(v, shift) => toggleSelectOne(mod.id, v, shift)}
                     onDragEndPersist={handleDragEndPersist}

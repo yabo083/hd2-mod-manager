@@ -3,11 +3,12 @@ import React, {
   useCallback,
   useContext,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
+import * as ContextMenuPrimitive from "@radix-ui/react-context-menu";
+import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/cn";
 
 export type ContextMenuSlotId = "primary" | "secondary" | "navigation" | "danger" | (string & {});
@@ -24,22 +25,21 @@ export interface ContextMenuItem {
   onSelect: () => void;
 }
 
-export interface OpenContextMenuOptions {
-  x: number;
-  y: number;
+export interface SlotContextMenuOptions {
   title?: string;
   items: ContextMenuItem[];
   /** Optional explicit slot order override. Defaults to primary -> secondary -> navigation -> danger. */
   slotOrder?: readonly string[];
 }
 
-interface ContextMenuState extends OpenContextMenuOptions {
-  open: boolean;
-}
-
 interface ContextMenuContextValue {
-  openMenu: (opts: OpenContextMenuOptions) => void;
-  closeMenu: () => void;
+  /**
+   * Register contextual slot items inside a child element's `onContextMenu` handler.
+   * Do NOT call `e.preventDefault()` or `e.stopPropagation()` — let the event bubble to the
+   * root Radix `ContextMenu.Trigger` so Radix owns pointer anchoring, collision flipping,
+   * roving focus, typeahead, and dismissal natively.
+   */
+  registerMenu: (opts: SlotContextMenuOptions) => void;
 }
 
 const DEFAULT_SLOT_ORDER: readonly string[] = [
@@ -104,220 +104,133 @@ export function ContextMenuProvider({
   /** Fallback global workspace menu items when user right-clicks anywhere not handled by a child. */
   getDefaultItems?: () => ContextMenuItem[];
 }) {
-  const [menu, setMenu] = useState<ContextMenuState | null>(null);
-  const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
-  const popoverRef = useRef<HTMLDivElement>(null);
+  const { t } = useTranslation();
+  const [activeMenu, setActiveMenu] = useState<SlotContextMenuOptions | null>(null);
+  const pendingMenuRef = useRef<SlotContextMenuOptions | null>(null);
   const getDefaultRef = useRef(getDefaultItems);
   getDefaultRef.current = getDefaultItems;
 
-  const closeMenu = useCallback(() => {
-    const el = popoverRef.current;
-    if (el && "hidePopover" in el) {
-      try {
-        if (el.matches(":popover-open")) el.hidePopover();
-      } catch {
-        // ignore if already hidden
-      }
+  const registerMenu = useCallback((opts: SlotContextMenuOptions) => {
+    // Innermost bubble target wins; capture phase resets pendingMenuRef before each right-click.
+    if (!pendingMenuRef.current && opts.items.length > 0) {
+      pendingMenuRef.current = opts;
     }
-    setMenu(null);
   }, []);
 
-  const openMenu = useCallback((opts: OpenContextMenuOptions) => {
-    if (opts.items.length === 0) return;
-    setPos({ left: opts.x, top: opts.y });
-    setMenu({ ...opts, open: true });
-  }, []);
-
-  // Global contextmenu takeover: preserve native edit menu inside text inputs, suppress raw
-  // browser menu inside modal dialogs without fighting Radix FocusScope/disableOutsidePointerEvents,
-  // and open the slot-based workspace menu everywhere else.
+  // Suppress WebView2's raw browser menu on portaled dialogs/overlays outside the main trigger,
+  // while preserving native Cut/Copy/Paste inside editable inputs and textareas.
   useEffect(() => {
-    const onGlobalContextMenu = (e: MouseEvent) => {
-      if (e.defaultPrevented) return;
-      if (isNativeEditableTarget(e.target)) return;
+    const onWindowContextMenu = (e: MouseEvent) => {
+      if (e.defaultPrevented || isNativeEditableTarget(e.target)) return;
       e.preventDefault();
-      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) {
-        return;
-      }
-      const defaults = getDefaultRef.current?.() ?? [];
-      if (defaults.length > 0) {
-        openMenu({ x: e.clientX, y: e.clientY, items: defaults });
-      }
     };
-    window.addEventListener("contextmenu", onGlobalContextMenu);
-    return () => window.removeEventListener("contextmenu", onGlobalContextMenu);
-  }, [openMenu]);
-
-  // Promote to native top-layer Popover, clamp within viewport boundaries, and focus first enabled item
-  useLayoutEffect(() => {
-    if (!menu?.open) return;
-    const el = popoverRef.current;
-    if (!el) return;
-
-    if ("showPopover" in el) {
-      try {
-        if (!el.matches(":popover-open")) {
-          el.showPopover();
-        }
-      } catch {
-        // Fallback to fixed z-50 positioning if browser lacks Popover API
-      }
-    }
-
-    const pad = 8;
-    const rect = el.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    let left = menu.x;
-    let top = menu.y;
-    if (left + rect.width + pad > vw) {
-      left = Math.max(pad, menu.x - rect.width);
-    }
-    if (top + rect.height + pad > vh) {
-      top = Math.max(pad, menu.y - rect.height);
-    }
-    left = Math.max(pad, Math.min(left, vw - rect.width - pad));
-    top = Math.max(pad, Math.min(top, vh - rect.height - pad));
-    setPos({ left, top });
-
-    const firstEnabled = el.querySelector<HTMLButtonElement>(
-      'button[role="menuitem"]:not(:disabled)'
-    );
-    firstEnabled?.focus();
-  }, [menu]);
-
-  // Dismiss on outside click, blur, scroll, resize, or Escape; Arrow/Home/End keyboard navigation
-  useEffect(() => {
-    if (!menu?.open) return;
-    const onPointerDown = (e: PointerEvent) => {
-      const el = popoverRef.current;
-      if (el && !el.contains(e.target as Node)) {
-        closeMenu();
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      const el = popoverRef.current;
-      if (!el) return;
-      if (e.key === "Escape" || e.key === "Tab") {
-        e.preventDefault();
-        closeMenu();
-        return;
-      }
-      const buttons = Array.from(
-        el.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)')
-      );
-      if (buttons.length === 0) return;
-      const curIdx = buttons.findIndex((b) => b === document.activeElement);
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        buttons[(curIdx + 1 + buttons.length) % buttons.length].focus();
-      } else if (e.key === "ArrowUp") {
-        e.preventDefault();
-        buttons[(curIdx - 1 + buttons.length) % buttons.length].focus();
-      } else if (e.key === "Home") {
-        e.preventDefault();
-        buttons[0].focus();
-      } else if (e.key === "End") {
-        e.preventDefault();
-        buttons[buttons.length - 1].focus();
-      }
-    };
-    const onDismiss = () => closeMenu();
-
-    window.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("blur", onDismiss);
-    window.addEventListener("resize", onDismiss);
-    window.addEventListener("wheel", onDismiss, { passive: true });
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("blur", onDismiss);
-      window.removeEventListener("resize", onDismiss);
-      window.removeEventListener("wheel", onDismiss);
-    };
-  }, [menu, closeMenu]);
+    window.addEventListener("contextmenu", onWindowContextMenu);
+    return () => window.removeEventListener("contextmenu", onWindowContextMenu);
+  }, []);
 
   const groups = useMemo(
-    () => (menu ? groupItemsBySlot(menu.items, menu.slotOrder) : []),
-    [menu]
+    () => (activeMenu ? groupItemsBySlot(activeMenu.items, activeMenu.slotOrder) : []),
+    [activeMenu]
   );
 
-  const ctxValue = useMemo(() => ({ openMenu, closeMenu }), [openMenu, closeMenu]);
+  const ctxValue = useMemo(() => ({ registerMenu }), [registerMenu]);
 
   return (
     <ContextMenuContext.Provider value={ctxValue}>
-      {children}
+      <div
+        onContextMenuCapture={(e) => {
+          pendingMenuRef.current = null;
+          if (isNativeEditableTarget(e.target)) {
+            // Stop React propagation without preventDefault so native Cut/Copy/Paste opens cleanly.
+            e.stopPropagation();
+          }
+        }}
+        className="h-full w-full"
+      >
+        <ContextMenuPrimitive.Root modal={false}>
+          <ContextMenuPrimitive.Trigger
+            asChild
+            onContextMenu={(e) => {
+              if (document.querySelector('[role="dialog"], [role="alertdialog"]')) {
+                pendingMenuRef.current = null;
+                e.preventDefault();
+                return;
+              }
+              const pending = pendingMenuRef.current;
+              pendingMenuRef.current = null;
+              if (pending && pending.items.length > 0) {
+                setActiveMenu(pending);
+                return;
+              }
+              const defaults = getDefaultRef.current?.() ?? [];
+              if (defaults.length === 0) {
+                e.preventDefault();
+                return;
+              }
+              setActiveMenu({ items: defaults });
+            }}
+          >
+            <div className="h-full w-full">{children}</div>
+          </ContextMenuPrimitive.Trigger>
 
-      {menu?.open && (
-        <div
-          ref={popoverRef}
-          // Native Popover API for top-layer promotion above dialogs/overlays; manual mode keeps
-          // pointer/escape lifecycle deterministic with React state.
-          {...({ popover: "manual" } as Record<string, string>)}
-          role="menu"
-          aria-label={menu.title || "快捷操作菜单"}
-          onContextMenu={(e) => e.preventDefault()}
-          style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
-          className="hd2-context-popover fixed z-[100]"
-        >
-          <div className="min-w-[210px] max-w-[270px] overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface-elevated)]/96 p-1.5 shadow-[0_14px_38px_rgba(0,0,0,0.22)] backdrop-blur-2xl">
-            {menu.title && (
-              <div className="truncate px-2.5 pt-1 pb-1.5 text-[11px] font-semibold text-[var(--text-muted)] border-b border-[var(--border-hairline)] mb-1">
-                {menu.title}
-              </div>
-            )}
-
-            {groups.map((group, gIdx) => (
-              <div key={group.slot}>
-                {gIdx > 0 && (
-                  <div
-                    role="separator"
-                    className="my-1 h-px bg-[var(--border-hairline)]"
-                  />
+          <ContextMenuPrimitive.Portal>
+            {activeMenu && groups.length > 0 && (
+              <ContextMenuPrimitive.Content
+                aria-label={activeMenu.title || t("ctx.menuLabel")}
+                collisionPadding={8}
+                onContextMenu={(e) => e.preventDefault()}
+                className="z-[45] min-w-[210px] max-w-[270px] overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface-elevated)]/96 p-1.5 shadow-[0_14px_38px_rgba(0,0,0,0.22)] backdrop-blur-2xl outline-none"
+              >
+                {activeMenu.title && (
+                  <ContextMenuPrimitive.Label className="mb-1 truncate border-b border-[var(--border-hairline)] px-2.5 pt-1 pb-1.5 text-[11px] font-semibold text-[var(--text-muted)]">
+                    {activeMenu.title}
+                  </ContextMenuPrimitive.Label>
                 )}
-                <div className="space-y-0.5">
-                  {group.items.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      role="menuitem"
-                      disabled={item.disabled}
-                      onClick={() => {
-                        closeMenu();
-                        item.onSelect();
-                      }}
-                      className={cn(
-                        "flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[12.5px] transition-colors outline-none cursor-pointer disabled:pointer-events-none disabled:opacity-40",
-                        item.danger
-                          ? "text-rose-600 dark:text-rose-400 hover:bg-rose-500/12 focus-visible:bg-rose-500/12"
-                          : "text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] focus-visible:bg-[var(--surface-subtle)]"
-                      )}
-                    >
-                      {item.icon && (
-                        <span
+
+                {groups.map((group, gIdx) => (
+                  <ContextMenuPrimitive.Group key={group.slot}>
+                    {gIdx > 0 && (
+                      <ContextMenuPrimitive.Separator className="my-1 h-px bg-[var(--border-hairline)]" />
+                    )}
+                    <div className="space-y-0.5">
+                      {group.items.map((item) => (
+                        <ContextMenuPrimitive.Item
+                          key={item.id}
+                          disabled={item.disabled}
+                          onSelect={item.onSelect}
                           className={cn(
-                            "flex h-4 w-4 shrink-0 items-center justify-center",
-                            item.danger ? "text-rose-500" : "text-[var(--text-secondary)]"
+                            "flex h-8 w-full select-none items-center gap-2.5 rounded-lg px-2.5 text-left text-[12.5px] transition-colors outline-none cursor-pointer data-[disabled]:pointer-events-none data-[disabled]:opacity-40",
+                            item.danger
+                              ? "text-rose-600 dark:text-rose-400 data-[highlighted]:bg-rose-500/12"
+                              : "text-[var(--text-primary)] data-[highlighted]:bg-[var(--surface-subtle)]"
                           )}
                         >
-                          {item.icon}
-                        </span>
-                      )}
-                      <span className="min-w-0 flex-1 truncate">{item.label}</span>
-                      {item.shortcut && (
-                        <kbd className="shrink-0 font-mono-code text-[10px] text-[var(--text-muted)]">
-                          {item.shortcut}
-                        </kbd>
-                      )}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
+                          {item.icon && (
+                            <span
+                              className={cn(
+                                "flex h-4 w-4 shrink-0 items-center justify-center",
+                                item.danger ? "text-rose-500" : "text-[var(--text-secondary)]"
+                              )}
+                            >
+                              {item.icon}
+                            </span>
+                          )}
+                          <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                          {item.shortcut && (
+                            <kbd className="shrink-0 font-mono-code text-[10px] text-[var(--text-muted)]">
+                              {item.shortcut}
+                            </kbd>
+                          )}
+                        </ContextMenuPrimitive.Item>
+                      ))}
+                    </div>
+                  </ContextMenuPrimitive.Group>
+                ))}
+              </ContextMenuPrimitive.Content>
+            )}
+          </ContextMenuPrimitive.Portal>
+        </ContextMenuPrimitive.Root>
+      </div>
     </ContextMenuContext.Provider>
   );
 }

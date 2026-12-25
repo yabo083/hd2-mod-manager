@@ -93,7 +93,7 @@ export function DetailInspector({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
-      if (document.querySelector(".hd2-context-popover:popover-open")) return;
+      if (document.querySelector('[role="menu"][data-state="open"]')) return;
       e.preventDefault();
       onClose();
     };
