@@ -117,7 +117,7 @@ export function OptionTree({
                       name={`radio-${pathKey}-${group.id}`}
                       checked={choice.selected}
                       onChange={() => handleToggle(group, choice, true)}
-                      className="h-4 w-4 accent-[#18181b] dark:accent-[#f5c518] cursor-pointer shrink-0"
+                      className="h-4 w-4 accent-[var(--accent-solid)] cursor-pointer shrink-0"
                     />
                   ) : (
                     <Checkbox

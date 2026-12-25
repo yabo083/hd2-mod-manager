@@ -1,6 +1,8 @@
+import { useState } from "react";
 import {
   ArrowUpCircle,
   Bot,
+  Check,
   Copy,
   ExternalLink,
   FolderOpen,
@@ -10,15 +12,19 @@ import {
   Link2,
   LogOut,
   Palette,
+  Pipette,
   SlidersHorizontal,
+  Sparkles,
   Terminal,
   Trash2,
   UserCheck,
 } from "lucide-react";
 import type { AppSettings, AuthBundle, CacheStats, UpdateCheckResult } from "@/lib/api";
+import { cn } from "@/lib/cn";
 import { formatBytes } from "@/lib/format";
+import { ACCENT_PRESETS, DEFAULT_ACCENT_HEX, normalizeHexColor } from "@/lib/theme";
 import { PageHeaderTitle, PageShell, SectionGroup } from "@/components/layout/PageShell";
-import { Badge, Button, SegmentedControl, Select } from "@/components/ui/primitives";
+import { Badge, Button, SegmentedControl, Select, Slider } from "@/components/ui/primitives";
 
 function SettingRow({
   icon,
@@ -65,6 +71,7 @@ export function SettingsPage({
   onLogoutAyaka,
   onRegisterNxm,
   onThemeChange,
+  onAccentColorChange,
   onMaterialChange,
   onOpacityChange,
   onDeployModeChange,
@@ -89,6 +96,7 @@ export function SettingsPage({
   onLogoutAyaka: () => void;
   onRegisterNxm: () => void;
   onThemeChange: (theme: "system" | "dark" | "light") => void;
+  onAccentColorChange: (hex: string) => void;
   onMaterialChange: (material: "mica" | "mica_alt" | "acrylic" | "solid") => void;
   onOpacityChange: (opacity: number) => void;
   onDeployModeChange: (mode: "auto" | "hardlink" | "copy") => void;
@@ -104,6 +112,17 @@ export function SettingsPage({
 }) {
   const nexusLogged = auth.nexus.logged_in;
   const ayakaLogged = auth.ayaka.logged_in;
+  const activeAccent = normalizeHexColor(settings.accent_color) ?? DEFAULT_ACCENT_HEX;
+  const activePreset = ACCENT_PRESETS.find((p) => p.hex === activeAccent);
+  const [hexDraft, setHexDraft] = useState<string | null>(null);
+
+  const commitHexDraft = (raw: string) => {
+    const normalized = normalizeHexColor(raw.startsWith("#") ? raw : `#${raw}`);
+    if (normalized) {
+      onAccentColorChange(normalized);
+    }
+    setHexDraft(null);
+  };
 
   return (
     <PageShell headerLeft={<PageHeaderTitle title="账号授权与设置" />}>
@@ -182,7 +201,7 @@ export function SettingsPage({
             <SettingRow
               icon={<Palette className="h-4 w-4" />}
               title="界面主题"
-              description="曜石黑 / 象牙白单色极简 + 超级地球战术琥珀金，同步 Win11 Mica 材质"
+              description="曜石黑 / 象牙白单色极简基底，同步 Win11 Mica 材质与深浅色自适应"
               right={
                 <SegmentedControl
                   value={settings.theme}
@@ -194,6 +213,86 @@ export function SettingsPage({
                     { value: "dark", label: "深色" },
                   ]}
                 />
+              }
+            />
+            <SettingRow
+              icon={<Sparkles className="h-4 w-4" />}
+              title="主题强调色"
+              description={
+                activePreset
+                  ? `当前预设：${activePreset.name}（${activeAccent.toUpperCase()}）· 自动计算按钮高对比度前景色`
+                  : `自定义强调色：${activeAccent.toUpperCase()} · 自动适配浅色与深色可读性`
+              }
+              right={
+                <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5" role="radiogroup" aria-label="预设主题色">
+                    {ACCENT_PRESETS.map((preset) => {
+                      const selected = activeAccent === preset.hex;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          title={`${preset.name} (${preset.hex.toUpperCase()})`}
+                          onClick={() => onAccentColorChange(preset.hex)}
+                          className={cn(
+                            "relative flex h-6 w-6 items-center justify-center rounded-full transition-transform duration-150 hover:scale-110 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--surface-card)]",
+                            selected && "ring-2 ring-[var(--text-primary)] ring-offset-2 ring-offset-[var(--surface-card)] scale-105"
+                          )}
+                          style={{ backgroundColor: preset.hex }}
+                        >
+                          {selected && (
+                            <Check className="h-3 w-3 stroke-[3] accent-contrast-fg" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <span className="h-4 w-px bg-[var(--border-strong)]" />
+
+                  <div className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)]">
+                    <label
+                      title="点击打开自定义取色器"
+                      className="inline-flex items-center cursor-pointer text-[var(--accent)] hover:opacity-80"
+                    >
+                      <Pipette className="h-3.5 w-3.5" />
+                      <input
+                        type="color"
+                        aria-label="自定义主题色取色器"
+                        value={activeAccent}
+                        onChange={(e) => onAccentColorChange(e.target.value)}
+                        className="sr-only"
+                      />
+                    </label>
+                    <input
+                      type="text"
+                      aria-label="自定义十六进制色值"
+                      value={hexDraft ?? activeAccent.toUpperCase()}
+                      onFocus={() => setHexDraft(activeAccent.toUpperCase())}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setHexDraft(val);
+                        const valid = normalizeHexColor(val.startsWith("#") ? val : `#${val}`);
+                        if (valid) onAccentColorChange(valid);
+                      }}
+                      onBlur={(e) => commitHexDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          commitHexDraft((e.target as HTMLInputElement).value);
+                          (e.target as HTMLInputElement).blur();
+                        } else if (e.key === "Escape") {
+                          setHexDraft(null);
+                          (e.target as HTMLInputElement).blur();
+                        }
+                      }}
+                      maxLength={7}
+                      spellCheck={false}
+                      className="w-[62px] bg-transparent font-mono-code text-[11px] text-[var(--text-primary)] outline-none uppercase"
+                    />
+                  </div>
+                </div>
               }
             />
             <SettingRow
@@ -220,16 +319,22 @@ export function SettingsPage({
               description={`当前 ${settings.window_material === "solid" ? "100%（纯色模式）" : `${settings.surface_opacity}%`} · 调低可增强桌面壁纸与毛玻璃透光感`}
               right={
                 <div className="flex items-center gap-3">
-                  <input
-                    type="range"
-                    min={55}
-                    max={100}
-                    step={1}
-                    disabled={settings.window_material === "solid"}
-                    value={settings.surface_opacity}
-                    onChange={(e) => onOpacityChange(Number(e.target.value))}
-                    className="w-32 accent-[#18181b] dark:accent-[#f5c518] cursor-pointer disabled:opacity-40"
-                  />
+                  <div className="w-36 flex items-center">
+                    <Slider
+                      min={55}
+                      max={100}
+                      step={1}
+                      disabled={settings.window_material === "solid"}
+                      value={settings.window_material === "solid" ? 100 : settings.surface_opacity}
+                      onChange={onOpacityChange}
+                      aria-label="界面表面不透明度"
+                      valueText={
+                        settings.window_material === "solid"
+                          ? "100%"
+                          : `${settings.surface_opacity}%`
+                      }
+                    />
+                  </div>
                   <span className="w-10 text-right font-mono-code text-xs text-[var(--text-secondary)] tabular-nums">
                     {settings.window_material === "solid" ? "100%" : `${settings.surface_opacity}%`}
                   </span>

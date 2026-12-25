@@ -18,7 +18,7 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
       primary:
         "bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-fg)] border border-transparent shadow-xs font-medium",
       accent:
-        "bg-[#f5c518] hover:bg-[#e5b50d] text-[#111215] border border-transparent shadow-xs font-semibold",
+        "bg-[var(--accent-solid)] hover:bg-[var(--accent-hover)] accent-contrast-fg border border-transparent shadow-xs font-semibold",
       secondary:
         "bg-[var(--surface-card)] hover:bg-[var(--surface-subtle)] text-[var(--text-primary)] border border-[var(--border-strong)] shadow-[0_1px_2px_rgba(0,0,0,0.03)]",
       ghost:
@@ -186,14 +186,14 @@ export const Switch = React.forwardRef<
     ref={ref}
     className={cn(
       "peer inline-flex h-[19px] w-[34px] shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] disabled:cursor-not-allowed disabled:opacity-50",
-      "data-[state=checked]:bg-[#18181b] dark:data-[state=checked]:bg-[#f5c518] data-[state=unchecked]:bg-zinc-300 dark:data-[state=unchecked]:bg-zinc-700",
+      "data-[state=checked]:bg-[var(--accent-solid)] data-[state=unchecked]:bg-zinc-300 dark:data-[state=unchecked]:bg-zinc-700",
       className
     )}
     {...props}
   >
     <SwitchPrimitive.Thumb
       className={cn(
-        "pointer-events-none block h-[15px] w-[15px] rounded-full bg-white dark:data-[state=checked]:bg-[#111215] shadow-sm transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+        "pointer-events-none block h-[15px] w-[15px] rounded-full bg-white data-[state=checked]:bg-[var(--accent-fg)] shadow-sm transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
         "data-[state=checked]:translate-x-[16px] data-[state=unchecked]:translate-x-[1px]"
       )}
     />
@@ -253,6 +253,55 @@ export const Textarea = React.forwardRef<
   />
 ));
 Textarea.displayName = "Textarea";
+
+/**
+ * Brand-consistent native `<input type="range">` slider preserving full keyboard, pointer,
+ * touch, and screen-reader semantics while styling track, fill, and thumb via `.hd2-slider`.
+ */
+export function Slider({
+  value,
+  min = 0,
+  max = 100,
+  step = 1,
+  disabled = false,
+  onChange,
+  valueText,
+  className,
+  "aria-label": ariaLabel,
+}: {
+  value: number;
+  min?: number;
+  max?: number;
+  step?: number;
+  disabled?: boolean;
+  onChange: (nextValue: number) => void;
+  valueText?: string;
+  className?: string;
+  "aria-label"?: string;
+}) {
+  const clamped = Math.max(min, Math.min(max, value));
+  const style = {
+    "--attr-min": String(min),
+    "--attr-max": String(max),
+    "--control-value": String(clamped),
+  } as React.CSSProperties;
+
+  return (
+    <input
+      type="range"
+      min={min}
+      max={max}
+      step={step}
+      value={clamped}
+      disabled={disabled}
+      aria-label={ariaLabel}
+      aria-valuetext={valueText}
+      style={style}
+      onChange={(e) => onChange(Number(e.target.value))}
+      className={cn("hd2-slider", className)}
+    />
+  );
+}
 
 export function Modal({
   open,

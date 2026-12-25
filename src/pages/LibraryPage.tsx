@@ -1,7 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowDownToLine,
+  ArrowUpToLine,
   Bookmark,
   Bug,
+  Copy,
+  ExternalLink,
+  FolderOpen,
   FolderPlus,
   GripVertical,
   HardDrive,
@@ -9,17 +14,21 @@ import {
   LayoutGrid,
   List,
   Lock,
+  Power,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Unlock,
 } from "lucide-react";
 import { AnimatePresence, Reorder, motion, useDragControls } from "motion/react";
+import { toast } from "sonner";
 import type { ArchiveConflict, DeployStatusSummary, ModMeta, OptionGroup } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { formatBytes, formatDateShort, toAssetUrl } from "@/lib/format";
 import { EmptyState, PageShell } from "@/components/layout/PageShell";
+import { useContextMenu, type ContextMenuItem } from "@/components/ContextMenu";
 import {
   Badge,
   Button,
@@ -39,6 +48,7 @@ function ModListRow({
   isActive,
   isChecked,
   onSelect,
+  onContextMenu,
   onToggleEnabled,
   onToggleChecked,
   onDragEndPersist,
@@ -48,6 +58,7 @@ function ModListRow({
   isActive: boolean;
   isChecked: boolean;
   onSelect: () => void;
+  onContextMenu: (e: React.MouseEvent) => void;
   onToggleEnabled: (enabled: boolean) => void;
   onToggleChecked: (checked: boolean) => void;
   onDragEndPersist: () => void;
@@ -59,6 +70,7 @@ function ModListRow({
     <div
       data-mod-row={mod.id}
       onClick={onSelect}
+      onContextMenu={onContextMenu}
       className={cn(
         "group relative flex items-center gap-3 rounded-xl px-3 py-2.5 transition-colors duration-150 cursor-pointer",
         isActive ? "bg-[var(--surface-selected)]" : "hover:bg-[var(--surface-card-hover)]"
@@ -246,6 +258,7 @@ export function LibraryPage({
   const [orderedMods, setOrderedMods] = useState<ModMeta[]>(mods);
   const dirtyOrderRef = useRef(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const { openMenu } = useContextMenu();
   /**
    * Mirror of the live drag order. `handleDragEndPersist` runs in the same render that the
    * final `onReorder` fired, so reading React state there would persist an order one frame
@@ -345,6 +358,118 @@ export function LibraryPage({
     const ids = orderedMods.map((m) => m.id).filter((id) => id !== modId);
     const next = edge === "top" ? [modId, ...ids] : [...ids, modId];
     onReorderMods(next);
+  };
+
+  const openModContextMenu = (e: React.MouseEvent, mod: ModMeta) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const batchTargets =
+      selectedIds.has(mod.id) && selectedIds.size >= 2 ? Array.from(selectedIds) : null;
+
+    const items: ContextMenuItem[] = [
+      {
+        id: "mod:toggle",
+        slot: "primary",
+        label: mod.enabled ? "禁用此 Mod" : "启用此 Mod",
+        icon: <Power className="h-3.5 w-3.5" />,
+        onSelect: () => onToggleMod(mod.id, !mod.enabled),
+      },
+      {
+        id: "mod:inspect",
+        slot: "primary",
+        label: "查看详情与差分选项",
+        icon: <SlidersHorizontal className="h-3.5 w-3.5" />,
+        onSelect: () => onSelectMod(mod.id),
+      },
+      {
+        id: "mod:deploy",
+        slot: "primary",
+        label: status.is_dirty ? "立即应用变更到游戏" : "同步到游戏目录",
+        icon: <RefreshCw className="h-3.5 w-3.5" />,
+        disabled: busy,
+        onSelect: onDeploy,
+      },
+      {
+        id: "mod:top",
+        slot: "secondary",
+        label: "移至加载顺序最顶",
+        icon: <ArrowUpToLine className="h-3.5 w-3.5" />,
+        onSelect: () => handleMoveEdge(mod.id, "top"),
+      },
+      {
+        id: "mod:bottom",
+        slot: "secondary",
+        label: "移至加载顺序最底（最高优先）",
+        icon: <ArrowDownToLine className="h-3.5 w-3.5" />,
+        onSelect: () => handleMoveEdge(mod.id, "bottom"),
+      },
+      ...(mod.is_locked
+        ? [
+            {
+              id: "mod:unlock",
+              slot: "secondary" as const,
+              label: "解除联动锁定",
+              icon: <Unlock className="h-3.5 w-3.5" />,
+              onSelect: () => onUnlockMods([mod.id]),
+            },
+          ]
+        : batchTargets
+          ? [
+              {
+                id: "mod:lock-batch",
+                slot: "secondary" as const,
+                label: `锁定已选 ${batchTargets.length} 个 Mod 联动`,
+                icon: <Lock className="h-3.5 w-3.5" />,
+                onSelect: () => onLockMods(batchTargets),
+              },
+            ]
+          : []),
+      {
+        id: "mod:open-dir",
+        slot: "navigation",
+        label: "打开 Mod 本地目录",
+        icon: <FolderOpen className="h-3.5 w-3.5" />,
+        onSelect: () => onOpenDir(mod.mod_dir),
+      },
+      ...(mod.link.trim().startsWith("https://")
+        ? [
+            {
+              id: "mod:open-link",
+              slot: "navigation" as const,
+              label: "在系统浏览器打开来源页",
+              icon: <ExternalLink className="h-3.5 w-3.5" />,
+              onSelect: () => onOpenLink(mod.link.trim()),
+            },
+          ]
+        : []),
+      {
+        id: "mod:copy-name",
+        slot: "navigation",
+        label: "复制 Mod 名称",
+        icon: <Copy className="h-3.5 w-3.5" />,
+        onSelect: () => {
+          void navigator.clipboard
+            .writeText(mod.name)
+            .then(() => toast.success("已复制 Mod 名称"))
+            .catch(() => {});
+        },
+      },
+      {
+        id: "mod:delete",
+        slot: "danger",
+        label: "从本地库删除此 Mod",
+        icon: <Trash2 className="h-3.5 w-3.5" />,
+        danger: true,
+        onSelect: () => onDeleteMod(mod),
+      },
+    ];
+
+    openMenu({
+      x: e.clientX,
+      y: e.clientY,
+      title: mod.name,
+      items,
+    });
   };
 
   const handleJumpToMod = (modId: string) => {
@@ -570,22 +695,6 @@ export function LibraryPage({
       }
     >
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        {/* Subtle Ambient Cover Glow when active mod has a preview */}
-        <AnimatePresence>
-          {activeMod?.preview_abs && (
-            <motion.img
-              key={activeMod.preview_abs}
-              src={toAssetUrl(activeMod.preview_abs) ?? ""}
-              alt=""
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.4 }}
-              className="pointer-events-none absolute -top-24 left-1/4 h-72 w-2/3 -translate-x-1/4 scale-125 object-cover opacity-[0.07] dark:opacity-[0.11] blur-3xl saturate-150"
-            />
-          )}
-        </AnimatePresence>
-
         <div className="relative z-10 flex min-w-0 flex-1 flex-col">
           <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2.5 pb-16">
             {filteredMods.length === 0 ? (
@@ -604,6 +713,7 @@ export function LibraryPage({
                       key={mod.id}
                       data-mod-row={mod.id}
                       onClick={() => onSelectMod(mod.id)}
+                      onContextMenu={(e) => openModContextMenu(e, mod)}
                       className={cn(
                         "group flex flex-col overflow-hidden rounded-xl border transition-all duration-150 cursor-pointer",
                         isActive
@@ -638,7 +748,7 @@ export function LibraryPage({
                             {mod.conflict_count > 0 && (
                               <Badge
                                 tone="warn"
-                                className="border-amber-500/35 bg-amber-50/92 text-amber-800 shadow-xs backdrop-blur-md dark:border-[#f5c518]/30 dark:bg-zinc-900/88 dark:text-[#f5c518]"
+                                className="border-[var(--accent-border)] bg-[var(--surface-elevated)]/90 text-[var(--accent)] shadow-xs backdrop-blur-md"
                               >
                                 <Layers className="h-2.5 w-2.5" />
                                 叠加 ×{mod.conflict_count}
@@ -696,6 +806,7 @@ export function LibraryPage({
                     isActive={mod.id === activeModId}
                     isChecked={selectedIds.has(mod.id)}
                     onSelect={() => onSelectMod(mod.id)}
+                    onContextMenu={(e) => openModContextMenu(e, mod)}
                     onToggleEnabled={(v) => onToggleMod(mod.id, v)}
                     onToggleChecked={(v) => toggleSelectOne(mod.id, v)}
                     onDragEndPersist={handleDragEndPersist}
@@ -712,6 +823,7 @@ export function LibraryPage({
                     isActive={mod.id === activeModId}
                     isChecked={selectedIds.has(mod.id)}
                     onSelect={() => onSelectMod(mod.id)}
+                    onContextMenu={(e) => openModContextMenu(e, mod)}
                     onToggleEnabled={(v) => onToggleMod(mod.id, v)}
                     onToggleChecked={(v) => toggleSelectOne(mod.id, v)}
                     onDragEndPersist={handleDragEndPersist}

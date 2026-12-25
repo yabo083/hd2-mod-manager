@@ -75,6 +75,8 @@ pub struct AppSettings {
     pub surface_opacity: u8,
     #[serde(default = "default_library_view")]
     pub library_view: String,
+    #[serde(default = "default_accent_color")]
+    pub accent_color: String,
     #[serde(default = "default_width")]
     pub window_width: u32,
     #[serde(default = "default_height")]
@@ -96,6 +98,9 @@ fn default_opacity() -> u8 {
 fn default_library_view() -> String {
     "list".to_string()
 }
+fn default_accent_color() -> String {
+    "#f5c518".to_string()
+}
 fn default_width() -> u32 {
     1340
 }
@@ -111,6 +116,7 @@ impl Default for AppSettings {
             window_material: default_material(),
             surface_opacity: default_opacity(),
             library_view: default_library_view(),
+            accent_color: default_accent_color(),
             window_width: default_width(),
             window_height: default_height(),
         }

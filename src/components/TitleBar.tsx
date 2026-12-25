@@ -23,7 +23,7 @@ export function TitleBar({
         data-tauri-drag-region
         className="flex min-w-0 items-center gap-2 justify-self-start pointer-events-none"
       >
-        <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-[#18181b] text-[9.5px] font-extrabold tracking-tight text-[#f5c518] ring-1 ring-inset ring-[#f5c518]/30">
+        <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-[var(--accent-solid)] text-[9.5px] font-extrabold tracking-tight accent-contrast-fg ring-1 ring-inset ring-[var(--accent-border)]">
           H2
         </div>
         <span className="text-xs font-semibold tracking-[-0.015em] text-[var(--text-primary)]">

@@ -152,7 +152,7 @@ export function ConflictTimeline({
                           className={cn(
                             "font-mono-code shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold",
                             isCurrent
-                              ? "bg-[#f5c518] text-[#111215]"
+                              ? "bg-[var(--accent-solid)] accent-contrast-fg"
                               : "bg-[var(--surface-subtle)] text-[var(--text-secondary)]"
                           )}
                         >

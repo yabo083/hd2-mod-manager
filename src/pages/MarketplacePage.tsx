@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Clock,
   Compass,
+  Copy,
   Download,
   ExternalLink,
   Heart,
@@ -26,6 +27,7 @@ import {
 import { cn } from "@/lib/cn";
 import { formatBytes, toAssetUrl } from "@/lib/format";
 import { EmptyState, PageShell } from "@/components/layout/PageShell";
+import { useContextMenu } from "@/components/ContextMenu";
 import {
   Badge,
   Button,
@@ -233,6 +235,7 @@ export function MarketplacePage({
   const [detailMod, setDetailMod] = useState<RemoteMod | null>(null);
   const [detailFiles, setDetailFiles] = useState<RemoteFile[]>([]);
   const [loadingFiles, setLoadingFiles] = useState(false);
+  const { openMenu } = useContextMenu();
 
   const reqSeqRef = useRef(0);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -919,6 +922,53 @@ export function MarketplacePage({
                 <div
                   key={`${mod.source}:${mod.remote_id}`}
                   onClick={() => void openDetail(mod)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    openMenu({
+                      x: e.clientX,
+                      y: e.clientY,
+                      title: mod.name,
+                      items: [
+                        {
+                          id: "mkt:files",
+                          slot: "primary",
+                          label: "查看详情与可下载文件",
+                          icon: <Download className="h-3.5 w-3.5" />,
+                          onSelect: () => void openDetail(mod),
+                        },
+                        {
+                          id: "mkt:fav",
+                          slot: "primary",
+                          label: isFav ? "取消收藏" : "加入收藏夹",
+                          icon: <Heart className="h-3.5 w-3.5" />,
+                          onSelect: () => onToggleFavorite(mod),
+                        },
+                        {
+                          id: "mkt:open-page",
+                          slot: "navigation",
+                          label: "在系统浏览器打开原页面",
+                          icon: <ExternalLink className="h-3.5 w-3.5" />,
+                          onSelect: () =>
+                            void api
+                              .openExternalUrl(mod.page_url)
+                              .catch((err) => toast.error(String(err))),
+                        },
+                        {
+                          id: "mkt:copy-name",
+                          slot: "navigation",
+                          label: "复制 Mod 名称",
+                          icon: <Copy className="h-3.5 w-3.5" />,
+                          onSelect: () => {
+                            void navigator.clipboard
+                              .writeText(mod.name)
+                              .then(() => toast.success("已复制 Mod 名称"))
+                              .catch(() => {});
+                          },
+                        },
+                      ],
+                    });
+                  }}
                   className="group flex flex-col overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-card)] transition-all duration-200 hover:-translate-y-0.5 hover:border-[var(--border-strong)] hover:shadow-lg cursor-pointer"
                 >
                   <div className="relative aspect-[16/9] w-full overflow-hidden bg-[var(--surface-subtle)]">
@@ -961,7 +1011,7 @@ export function MarketplacePage({
                       className={cn(
                         "absolute right-2.5 top-2.5 flex h-7 w-7 items-center justify-center rounded-full backdrop-blur-md transition-all active:scale-90 cursor-pointer",
                         isFav
-                          ? "bg-[#18181b]/85 text-[#f5c518]"
+                          ? "bg-[#18181b]/85 text-[var(--accent-solid)]"
                           : "bg-black/45 text-white/85 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-black/70"
                       )}
                     >

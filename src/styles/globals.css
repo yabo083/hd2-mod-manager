@@ -8,61 +8,67 @@
     --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
 
     --surface-alpha: 0.88;
-    --rail-alpha: calc(var(--surface-alpha) * 0.84);
+    --rail-alpha: calc(var(--surface-alpha) * 0.86);
 
-    /* 2026 Warm Alabaster + Obsidian Ink + Super Earth Gold */
+    /* 2026 Warm Alabaster + Obsidian Ink + Dynamic Tactical Accent */
     --surface-rail: rgb(244 244 242 / var(--rail-alpha));
     --surface-canvas: rgb(251 251 250 / var(--surface-alpha));
-    --surface-card: rgba(255, 255, 255, 0.92);
-    --surface-card-hover: rgba(24, 24, 27, 0.038);
-    --surface-elevated: rgba(255, 255, 255, 0.98);
-    --surface-subtle: rgba(24, 24, 27, 0.045);
-    --surface-selected: rgba(24, 24, 27, 0.065);
-    --border-hairline: rgba(24, 24, 27, 0.075);
-    --border-strong: rgba(24, 24, 27, 0.13);
+    --surface-card: rgba(255, 255, 255, 0.88);
+    --surface-card-hover: rgba(24, 24, 27, 0.042);
+    --surface-elevated: rgba(255, 255, 255, 0.96);
+    --surface-subtle: rgba(24, 24, 27, 0.052);
+    --surface-selected: rgb(245 197 24 / 0.10);
+    --border-hairline: rgba(24, 24, 27, 0.08);
+    --border-strong: rgba(24, 24, 27, 0.14);
 
     --text-primary: #111215;
     --text-secondary: #52525b;
-    --text-muted: #8b8b96;
+    --text-muted: #7e7e8a;
 
     /* Primary Monochrome Action */
     --cta-bg: #18181b;
     --cta-hover: #27272a;
     --cta-fg: #fafafa;
 
-    /* Super Earth Tactical Gold Accent */
+    /* Dynamic Accent Tokens (overridden at runtime via theme.ts) */
     --accent: #b88208;
-    --accent-bright: #eab308;
-    --accent-soft: rgba(202, 138, 4, 0.11);
-    --accent-border: rgba(202, 138, 4, 0.28);
+    --accent-solid: #f5c518;
+    --accent-hover: #e5b50d;
+    --accent-fg: #111215;
+    --accent-rgb: 245 197 24;
+    --accent-soft: rgb(245 197 24 / 0.11);
+    --accent-border: rgb(245 197 24 / 0.30);
   }
 
   .dark {
-    /* 2026 Deep Carbon Obsidian + Warm Ivory + Super Earth Gold */
+    /* 2026 Deep Carbon Obsidian + Warm Ivory + Dynamic Tactical Accent */
     --surface-rail: rgb(13 14 17 / var(--rail-alpha));
     --surface-canvas: rgb(18 19 23 / var(--surface-alpha));
-    --surface-card: rgba(26, 28, 34, 0.86);
-    --surface-card-hover: rgba(255, 255, 255, 0.045);
-    --surface-elevated: rgba(27, 29, 35, 0.98);
-    --surface-subtle: rgba(255, 255, 255, 0.055);
-    --surface-selected: rgba(245, 197, 24, 0.10);
-    --border-hairline: rgba(255, 255, 255, 0.075);
-    --border-strong: rgba(255, 255, 255, 0.13);
+    --surface-card: rgba(26, 28, 34, 0.84);
+    --surface-card-hover: rgba(255, 255, 255, 0.05);
+    --surface-elevated: rgba(27, 29, 35, 0.96);
+    --surface-subtle: rgba(255, 255, 255, 0.06);
+    --surface-selected: rgb(245 197 24 / 0.12);
+    --border-hairline: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.14);
 
     --text-primary: #f4f4f5;
     --text-secondary: #a1a1aa;
-    --text-muted: #6b6b76;
+    --text-muted: #767684;
 
     /* Primary Monochrome Action */
     --cta-bg: #f4f4f5;
     --cta-hover: #ffffff;
     --cta-fg: #09090b;
 
-    /* Super Earth Tactical Gold Accent */
+    /* Dynamic Accent Tokens */
     --accent: #f5c518;
-    --accent-bright: #facc15;
-    --accent-soft: rgba(245, 197, 24, 0.12);
-    --accent-border: rgba(245, 197, 24, 0.28);
+    --accent-solid: #f5c518;
+    --accent-hover: #e5b50d;
+    --accent-fg: #111215;
+    --accent-rgb: 245 197 24;
+    --accent-soft: rgb(245 197 24 / 0.14);
+    --accent-border: rgb(245 197 24 / 0.32);
   }
 
   @media (prefers-reduced-transparency: reduce) {
@@ -121,6 +127,153 @@
   ::-webkit-scrollbar-thumb:hover {
     background: rgba(130, 130, 140, 0.44);
   }
+}
+
+/* Progressive enhancement: CSS contrast-color() on dynamic accent surfaces (with JS WCAG fallback in --accent-fg) */
+.accent-contrast-fg {
+  color: var(--accent-fg);
+}
+@supports (color: contrast-color(red)) {
+  .accent-contrast-fg {
+    color: contrast-color(var(--accent-solid));
+  }
+}
+
+/* Full-window atmospheric ambient cover wash — soft radial edge feathering, zero box clipping */
+.ambient-cover-mask {
+  -webkit-mask-image: radial-gradient(
+    ellipse 88% 78% at 62% 24%,
+    rgba(0, 0, 0, 0.92) 0%,
+    rgba(0, 0, 0, 0.48) 48%,
+    rgba(0, 0, 0, 0) 82%
+  );
+  mask-image: radial-gradient(
+    ellipse 88% 78% at 62% 24%,
+    rgba(0, 0, 0, 0.92) 0%,
+    rgba(0, 0, 0, 0.48) 48%,
+    rgba(0, 0, 0, 0) 82%
+  );
+}
+
+/* Brand-consistent native <input type="range"> slider (modern-web-guidance `slider` pattern) */
+input[type="range"].hd2-slider {
+  --slider-track-size: 6px;
+  --slider-thumb-size: 16px;
+  --slider-track-radius: 999px;
+  --slider-thumb-radius: 50%;
+  --slider-track-color: rgba(24, 24, 27, 0.14);
+  --slider-fill-color: var(--accent-solid);
+  --slider-thumb-bg: #ffffff;
+  --slider-thumb-ring: var(--accent-solid);
+  --slider-direction: to right;
+  --slider-progress: calc(
+    progress(var(--control-value), var(--attr-min), var(--attr-max)) * 100%
+  );
+
+  appearance: none;
+  -webkit-appearance: none;
+  inline-size: 100%;
+  block-size: 28px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.dark input[type="range"].hd2-slider {
+  --slider-track-color: rgba(255, 255, 255, 0.16);
+  --slider-thumb-bg: #18191e;
+}
+
+@supports not (opacity: progress(1, 0, 100)) {
+  input[type="range"].hd2-slider {
+    --slider-progress: calc(
+      (var(--control-value) - var(--attr-min)) /
+      (var(--attr-max) - var(--attr-min)) * 100%
+    );
+  }
+}
+
+input[type="range"].hd2-slider:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* WebKit / Chromium (WebView2) */
+input[type="range"].hd2-slider::-webkit-slider-runnable-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  border-radius: var(--slider-track-radius);
+  background: linear-gradient(
+    var(--slider-direction),
+    var(--slider-fill-color) var(--slider-progress),
+    var(--slider-track-color) var(--slider-progress)
+  );
+}
+
+input[type="range"].hd2-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
+  border: 2.5px solid var(--slider-thumb-ring);
+  border-radius: var(--slider-thumb-radius);
+  background: var(--slider-thumb-bg);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24);
+  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 140ms ease;
+}
+
+input[type="range"].hd2-slider:not(:disabled):hover::-webkit-slider-thumb {
+  transform: scale(1.12);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3), 0 0 0 4px var(--accent-soft);
+}
+
+input[type="range"].hd2-slider:not(:disabled):active::-webkit-slider-thumb {
+  transform: scale(1.04);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25), 0 0 0 6px var(--accent-soft);
+}
+
+/* Firefox (separate rule blocks so unrecognized vendor pseudo-selectors never drop rules) */
+input[type="range"].hd2-slider::-moz-range-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  border-radius: var(--slider-track-radius);
+  background: var(--slider-track-color);
+}
+
+input[type="range"].hd2-slider::-moz-range-progress {
+  block-size: var(--slider-track-size);
+  border-radius: var(--slider-track-radius);
+  background: var(--slider-fill-color);
+}
+
+input[type="range"].hd2-slider::-moz-range-thumb {
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  border: 2.5px solid var(--slider-thumb-ring);
+  border-radius: var(--slider-thumb-radius);
+  background: var(--slider-thumb-bg);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24);
+}
+
+input[type="range"].hd2-slider:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+  border-radius: 6px;
+}
+
+/* Native top-layer Popover shell for custom ContextMenu */
+.hd2-context-popover[popover] {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  overflow: visible;
+  pointer-events: auto;
 }
 
 .font-mono-code {
