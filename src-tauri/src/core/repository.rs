@@ -9,6 +9,7 @@ use crate::core::models::ModMeta;
 use crate::core::options;
 use crate::core::paths::AppPaths;
 use crate::core::safety;
+use crate::core::store;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct ModYml {
@@ -103,14 +104,7 @@ pub fn save_meta(mod_meta: &ModMeta) -> Result<(), String> {
         preview: mod_meta.preview.clone(),
     };
     let text = serde_yaml::to_string(&yml).map_err(|e| e.to_string())?;
-    let target = mod_dir.join("mod.yml");
-    let tmp = mod_dir.join("mod.yml.tmp");
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    if std::fs::rename(&tmp, &target).is_err() {
-        let _ = std::fs::remove_file(&target);
-        std::fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    store::atomic_write_text(&mod_dir.join("mod.yml"), &text)
 }
 
 pub fn save_order(paths: &AppPaths, ordered_ids: &[String]) -> Result<(), String> {

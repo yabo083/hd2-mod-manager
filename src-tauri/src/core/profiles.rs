@@ -8,6 +8,7 @@ use crate::core::models::OptionGroup;
 use crate::core::options;
 use crate::core::paths::AppPaths;
 use crate::core::repository;
+use crate::core::store;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileModState {
@@ -142,16 +143,8 @@ fn load_profiles_strict(paths: &AppPaths) -> Result<Vec<ModProfile>, String> {
 }
 
 fn persist_profiles(paths: &AppPaths, profiles: &[ModProfile]) -> Result<(), String> {
-    std::fs::create_dir_all(&paths.base_dir).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(profiles).map_err(|e| e.to_string())?;
-    let target = paths.profiles_file();
-    let tmp = target.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    if std::fs::rename(&tmp, &target).is_err() {
-        let _ = std::fs::remove_file(&target);
-        std::fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    store::atomic_write_text(&paths.profiles_file(), &json)
 }
 
 pub fn save_profile(

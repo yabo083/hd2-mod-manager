@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use crate::core::models::OptionGroup;
 use crate::core::paths::AppPaths;
 use crate::core::safety;
+use crate::core::store;
 
 pub fn options_file(paths: &AppPaths, mod_id: &str) -> Result<PathBuf, String> {
     let valid_id = safety::validate_mod_id(mod_id)?;
@@ -55,7 +56,7 @@ pub fn save_groups(paths: &AppPaths, mod_id: &str, groups: &[OptionGroup]) -> Re
     }
     let path = mod_dir.join("options.yml");
     let yaml = serde_yaml::to_string(groups).map_err(|e| e.to_string())?;
-    std::fs::write(path, yaml).map_err(|e| e.to_string())
+    store::atomic_write_text(&path, &yaml)
 }
 
 pub fn selected_payload_roots(paths: &AppPaths, mod_id: &str) -> Vec<PathBuf> {

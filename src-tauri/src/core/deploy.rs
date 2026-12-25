@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
@@ -13,8 +14,18 @@ use crate::core::options;
 use crate::core::paths::AppPaths;
 use crate::core::repository;
 use crate::core::safety;
+use crate::core::store;
 
 const COMPANION_SUFFIXES: [&str; 3] = ["", ".gpu_resources", ".stream"];
+
+/// `archive_hash -> ((parent_dir, original patch number) -> Vec<(source file, companion suffix)>)`
+type PatchGroupMap = BTreeMap<String, BTreeMap<(String, usize), Vec<(PathBuf, String)>>>;
+
+/// Shared `*.patch_<N>[.<companion>]` matcher (compiled once, not per `build_plan` call).
+fn patch_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^(.+?)\.patch_(\d+)(\.\w+)?$").unwrap())
+}
 
 #[derive(Debug, Clone)]
 pub struct PlannedFile {
@@ -67,7 +78,7 @@ pub fn is_same_volume(path_a: &Path, path_b: &Path) -> bool {
     let prefix_b = b.components().next();
     match (prefix_a, prefix_b) {
         (Some(Component::Prefix(pa)), Some(Component::Prefix(pb))) => {
-            pa.as_os_str().to_ascii_lowercase() == pb.as_os_str().to_ascii_lowercase()
+            pa.as_os_str().eq_ignore_ascii_case(pb.as_os_str())
         }
         _ => true,
     }
@@ -97,7 +108,7 @@ pub fn build_plan(paths: &AppPaths, preloaded_mods: Option<&[ModMeta]>) -> Deplo
         }
     };
 
-    let patch_re = Regex::new(r"(?i)^(.+?)\.patch_(\d+)(\.\w+)?$").unwrap();
+    let patch_re = patch_regex();
     let mut archive_next_index: HashMap<String, usize> = HashMap::new();
     let mut archive_owners: BTreeMap<String, Vec<ArchiveConflictEntry>> = BTreeMap::new();
     let mut planned_files: Vec<PlannedFile> = Vec::new();
@@ -117,8 +128,7 @@ pub fn build_plan(paths: &AppPaths, preloaded_mods: Option<&[ModMeta]>) -> Deplo
                 continue;
             }
             // Group per (archive_hash -> (parent_dir_lower, orig_patch_num) -> Vec<(PathBuf, suffix)>)
-            let mut grouped: BTreeMap<String, BTreeMap<(String, usize), Vec<(PathBuf, String)>>> =
-                BTreeMap::new();
+            let mut grouped: PatchGroupMap = BTreeMap::new();
 
             let mut candidates: Vec<PathBuf> = if root.is_file() {
                 if std::fs::symlink_metadata(&root)
@@ -158,7 +168,12 @@ pub fn build_plan(paths: &AppPaths, preloaded_mods: Option<&[ModMeta]>) -> Deplo
                 let Some(caps) = patch_re.captures(fname) else {
                     continue;
                 };
-                let archive_hash = caps[1].to_string();
+                // Normalize to lowercase: on case-insensitive filesystems (NTFS) `9BA6...`
+                // and `9ba6...` resolve to the SAME deployed target file, so they must also
+                // share one grouping / conflict / output key. Otherwise two mods shipping
+                // case-differing archive hashes would bypass conflict detection and
+                // silently overwrite each other in the game `data` directory.
+                let archive_hash = caps[1].to_ascii_lowercase();
                 let Ok(orig_num) = caps[2].parse::<usize>() else {
                     continue;
                 };
@@ -285,9 +300,6 @@ pub fn is_dirty(
         return true;
     }
 
-    let prefer_hardlink =
-        matches!(deploy_mode, "auto" | "hardlink") && can_hardlink(paths, Some(dir));
-
     for pf in &plan.files {
         let dst = dir.join(&pf.target_name);
         if !dst.is_file() {
@@ -304,12 +316,29 @@ pub fn is_dirty(
         if prev.size != pf.size || prev.mtime_ns != pf.mtime_ns {
             return true;
         }
-        if prefer_hardlink && prev.mode != "hardlink" {
+        // Must match the mode `deploy()` would actually produce for THIS file, so that
+        // switching `auto`/`hardlink` -> `copy` (or vice versa, or crossing a volume)
+        // is always reported as dirty and therefore re-synced.
+        let expected_mode = expected_mode_for(pf, dir, deploy_mode);
+        if prev.mode != expected_mode {
             return true;
         }
     }
 
     false
+}
+
+/// The deploy mode `deploy()` must produce for one planned file.
+///
+/// `hardlink` requires both an explicit hardlink request (`auto`/`hardlink`) *and* the
+/// payload living on the same volume as the game `data` directory; everything else is a copy.
+fn expected_mode_for(pf: &PlannedFile, install_dir: &Path, deploy_mode: &str) -> &'static str {
+    let same_vol = is_same_volume(&pf.source_path, install_dir);
+    if matches!(deploy_mode, "auto" | "hardlink") && same_vol {
+        "hardlink"
+    } else {
+        "copy"
+    }
 }
 
 pub fn deploy(
@@ -325,9 +354,29 @@ pub fn deploy(
     let plan = build_plan(paths, None);
     let desired_names: HashSet<&str> = plan.files.iter().map(|f| f.target_name.as_str()).collect();
 
-    let prev_state = load_deploy_state(paths).unwrap_or_default();
-    let mut prev_managed: HashSet<String> = prev_state.files.keys().cloned().collect();
-    prev_managed.extend(collect_legacy_managed_targets(paths));
+    let loaded_state = load_deploy_state(paths);
+    let has_state = loaded_state.is_some();
+    let prev_state = loaded_state.unwrap_or_default();
+
+    // Stale-file cleanup is only safe against the directory the previous deploy actually
+    // wrote into: a stale `patch_0` recorded for game dir A must never be deleted from a
+    // freshly selected game dir B (those files were never ours).
+    let canon_install = std::fs::canonicalize(install_dir).unwrap_or_else(|_| install_dir.to_path_buf());
+    let prev_canon_install = std::fs::canonicalize(&prev_state.install_dir)
+        .unwrap_or_else(|_| PathBuf::from(&prev_state.install_dir));
+    let same_install_dir = !prev_state.install_dir.is_empty() && canon_install == prev_canon_install;
+
+    let mut prev_managed: HashSet<String> = if same_install_dir {
+        prev_state.files.keys().cloned().collect()
+    } else {
+        HashSet::new()
+    };
+    // Legacy `mods/mod_name.json` + `mods/mod_list.json` are the pre-`deploy_state.json`
+    // manifest format and are not tied to a directory. They stay in scope for backward
+    // compatibility, but only when there is no deploy_state pointing at a *different* dir.
+    if same_install_dir || !has_state {
+        prev_managed.extend(collect_legacy_managed_targets(paths));
+    }
 
     let mut removed_count = 0usize;
     for old_name in prev_managed {
@@ -349,35 +398,55 @@ pub fn deploy(
     let mut upgraded_count = 0usize;
     let mut written_bytes = 0u64;
     let mut used_modes: HashSet<&str> = HashSet::new();
+
+    // Seed the new state with the entries we just left in place so a later hard failure
+    // can still persist an accurate manifest (files already written are never orphaned).
     let mut new_state_files: HashMap<String, DeployStateEntry> = HashMap::new();
+    if same_install_dir {
+        for (name, entry) in &prev_state.files {
+            if desired_names.contains(name.as_str()) {
+                new_state_files.insert(name.clone(), entry.clone());
+            }
+        }
+    }
 
     for pf in &plan.files {
         let dst = install_dir.join(&pf.target_name);
-        let same_vol = is_same_volume(&pf.source_path, install_dir);
-        let want_hardlink = deploy_mode == "hardlink" || (deploy_mode == "auto" && same_vol);
+        let expected_mode = expected_mode_for(pf, install_dir, deploy_mode);
+        // Drop any seeded (previous-deploy) entry for this target: it is rewritten below only
+        // once the file is actually in place, so a mid-loop failure leaves an exact manifest.
+        new_state_files.remove(&pf.target_name);
 
-        let mode_for_file = if want_hardlink && same_vol {
-            if dst.exists() {
-                if same_file::is_same_file(&pf.source_path, &dst).unwrap_or(false) {
-                    kept_count += 1;
-                } else {
+        let mode_for_file = if expected_mode == "hardlink" {
+            let already_linked =
+                dst.exists() && same_file::is_same_file(&pf.source_path, &dst).unwrap_or(false);
+            if already_linked {
+                kept_count += 1;
+            } else {
+                let was_copy = dst.is_file() && {
                     let (dst_size, dst_mtime) = file_mtime_ns(&dst);
-                    let was_copy = dst_size == pf.size && (dst_mtime - pf.mtime_ns).abs() < 10_000_000;
-                    let _ = std::fs::remove_file(&dst);
-                    std::fs::hard_link(&pf.source_path, &dst).map_err(|e| {
-                        format!("创建硬链接失败 ({} -> {}): {e}", pf.source_path.display(), dst.display())
-                    })?;
-                    if was_copy {
-                        upgraded_count += 1;
-                    } else {
-                        linked_count += 1;
+                    dst_size == pf.size && (dst_mtime - pf.mtime_ns).abs() < 10_000_000
+                };
+                if dst.exists() || dst.is_symlink() {
+                    if let Err(e) = std::fs::remove_file(&dst) {
+                        let _ = save_deploy_state(paths, install_dir, new_state_files);
+                        return Err(format!("清理旧文件失败 ({}): {e}", dst.display()));
                     }
                 }
-            } else {
-                std::fs::hard_link(&pf.source_path, &dst).map_err(|e| {
-                    format!("创建硬链接失败 ({} -> {}): {e}", pf.source_path.display(), dst.display())
-                })?;
-                linked_count += 1;
+                if let Err(e) = std::fs::hard_link(&pf.source_path, &dst) {
+                    // Persist everything written so far BEFORE bailing out.
+                    let _ = save_deploy_state(paths, install_dir, new_state_files);
+                    return Err(format!(
+                        "创建硬链接失败 ({} -> {}): {e}",
+                        pf.source_path.display(),
+                        dst.display()
+                    ));
+                }
+                if was_copy {
+                    upgraded_count += 1;
+                } else {
+                    linked_count += 1;
+                }
             }
             "hardlink"
         } else {
@@ -387,17 +456,32 @@ pub fn deploy(
                     .get(&pf.target_name)
                     .map(|p| {
                         let (dst_size, _) = file_mtime_ns(&dst);
-                        p.size == pf.size && p.mtime_ns == pf.mtime_ns && dst_size == pf.size
+                        p.size == pf.size
+                            && p.mtime_ns == pf.mtime_ns
+                            && dst_size == pf.size
                             && p.source == pf.source_path.to_string_lossy()
+                            && p.mode == "copy"
                     })
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                // A leftover hardlink must be replaced by an independent physical copy.
+                && !same_file::is_same_file(&pf.source_path, &dst).unwrap_or(false);
             if already_valid {
                 kept_count += 1;
             } else {
-                let _ = std::fs::remove_file(&dst);
-                std::fs::copy(&pf.source_path, &dst).map_err(|e| {
-                    format!("复制文件失败 ({} -> {}): {e}", pf.source_path.display(), dst.display())
-                })?;
+                if dst.exists() || dst.is_symlink() {
+                    if let Err(e) = std::fs::remove_file(&dst) {
+                        let _ = save_deploy_state(paths, install_dir, new_state_files);
+                        return Err(format!("清理旧文件失败 ({}): {e}", dst.display()));
+                    }
+                }
+                if let Err(e) = std::fs::copy(&pf.source_path, &dst) {
+                    let _ = save_deploy_state(paths, install_dir, new_state_files);
+                    return Err(format!(
+                        "复制文件失败 ({} -> {}): {e}",
+                        pf.source_path.display(),
+                        dst.display()
+                    ));
+                }
                 copied_count += 1;
                 written_bytes += pf.size;
             }
@@ -496,7 +580,7 @@ fn save_deploy_state(
         files,
     };
     let text = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
-    std::fs::write(paths.deploy_state_file(), text).map_err(|e| e.to_string())
+    store::atomic_write_text(&paths.deploy_state_file(), &text)
 }
 
 fn collect_legacy_managed_targets(paths: &AppPaths) -> HashSet<String> {
@@ -535,15 +619,13 @@ fn save_legacy_manifests(paths: &AppPaths, plan: &DeployPlan) -> Result<(), Stri
         names.insert(key.clone(), pf.archive_hash.clone());
         nums.insert(key, pf.patch_number);
     }
-    std::fs::write(
-        paths.legacy_mod_name_file(),
-        serde_json::to_string_pretty(&names).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    std::fs::write(
-        paths.legacy_mod_list_file(),
-        serde_json::to_string_pretty(&nums).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    store::atomic_write_text(
+        &paths.legacy_mod_name_file(),
+        &serde_json::to_string_pretty(&names).map_err(|e| e.to_string())?,
+    )?;
+    store::atomic_write_text(
+        &paths.legacy_mod_list_file(),
+        &serde_json::to_string_pretty(&nums).map_err(|e| e.to_string())?,
+    )?;
     Ok(())
 }

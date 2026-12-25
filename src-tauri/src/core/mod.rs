@@ -14,5 +14,6 @@ pub mod paths;
 pub mod profiles;
 pub mod repository;
 pub mod safety;
+pub mod store;
 pub mod updater;
 pub mod war_api;

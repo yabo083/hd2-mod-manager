@@ -9,6 +9,7 @@ use image::ImageReader;
 use sha2::{Digest, Sha256};
 
 use crate::core::models::CacheStats;
+use crate::core::store;
 
 pub const DEFAULT_MAX_BYTES: u64 = 120 * 1024 * 1024;
 pub const DEFAULT_TTL_DAYS: u64 = 14;
@@ -101,17 +102,23 @@ impl ImageCacheService {
 
         let hash = Self::key_hash(url);
         let final_path = self.cache_dir.join(format!("{hash}.jpg"));
-        let tmp_path = self.cache_dir.join(format!("{hash}.{}.tmp", std::process::id()));
 
         let rgb = resized.to_rgb8();
         let mut out_buf = Vec::new();
         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out_buf, 82);
         enc.encode_image(&rgb).map_err(|e| e.to_string())?;
 
-        std::fs::write(&tmp_path, &out_buf).map_err(|e| e.to_string())?;
-        if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
-            let _ = std::fs::remove_file(&final_path);
-            std::fs::rename(&tmp_path, &final_path).map_err(|_| e.to_string())?;
+        // Unique temp name (`{hash}.{uuid}.tmp`) inside `atomic_write_bytes`, so concurrent
+        // `put_bytes` for the same URL never collide or delete each other's temp file.
+        store::atomic_write_bytes(&final_path, &out_buf)?;
+
+        // `get_cached_path` probes webp -> jpg -> png in that order, so stale siblings at
+        // other extensions must go once a fresh `.jpg` exists.
+        for stale_ext in ["webp", "png"] {
+            let stale = self.cache_dir.join(format!("{hash}.{stale_ext}"));
+            if stale.is_file() {
+                let _ = std::fs::remove_file(&stale);
+            }
         }
 
         if self.write_counter.fetch_add(1, Ordering::Relaxed) % 16 == 15 {

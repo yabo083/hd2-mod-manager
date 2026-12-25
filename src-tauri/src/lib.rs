@@ -26,12 +26,51 @@ use crate::core::options;
 use crate::core::paths::{AppPaths, STEAM_APP_ID};
 use crate::core::profiles::{self, LoadoutImportReport, ModProfile};
 use crate::core::repository;
+use crate::core::store;
 use crate::core::updater::{self, UpdateCheckResult};
 use crate::core::war_api;
 
 pub struct AppState {
     pub paths: AppPaths,
     pub image_cache: Arc<ImageCacheService>,
+    /// In-process serialization for every mutating workspace operation. Combined with the
+    /// cross-process `hd2mm.lock` OS lock (see [`store::acquire_write_lock`]) this makes
+    /// threads inside this process queue cheaply while `--cli` / `--mcp` / a second GUI
+    /// instance are serialized by the OS file lock.
+    pub op_lock: Arc<std::sync::Mutex<()>>,
+}
+
+/// Run a mutating closure while holding BOTH the in-process `op_lock` and the cross-process
+/// HD2MM workspace lock. Never use for code that awaits network I/O.
+fn with_write_lock<T, F>(state: &AppState, f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    let guard =
+        store::acquire_write_lock(&state.op_lock, &state.paths, store::WORKSPACE_LOCK_TIMEOUT)?;
+    let out = f();
+    drop(guard);
+    out
+}
+
+/// Async flavour for commands that must keep the lock off the async runtime thread
+/// (deploy / purge / import / bisect). The guard is acquired and released entirely inside
+/// the blocking task, so it is never held across an `.await`.
+async fn with_write_lock_blocking<T, F>(state: &State<'_, AppState>, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(AppPaths) -> Result<T, String> + Send + 'static,
+{
+    let op_lock = Arc::clone(&state.op_lock);
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        let guard = store::acquire_write_lock(&op_lock, &paths, store::WORKSPACE_LOCK_TIMEOUT)?;
+        let out = f(paths);
+        drop(guard);
+        out
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -125,7 +164,9 @@ fn save_mod_options(
     mod_id: String,
     groups: Vec<OptionGroup>,
 ) -> Result<LibrarySnapshot, String> {
-    options::save_groups(&state.paths, &mod_id, &groups)?;
+    with_write_lock(&state, || {
+        options::save_groups(&state.paths, &mod_id, &groups)
+    })?;
     Ok(build_library_snapshot(&state))
 }
 
@@ -135,21 +176,24 @@ fn toggle_mods(
     mod_ids: Vec<String>,
     enabled: bool,
 ) -> Result<LibrarySnapshot, String> {
-    let expanded = locks::expand_ids(&state.paths, &mod_ids);
-    for id in expanded {
-        if let Some(mut m) = repository::get_mod(&state.paths, &id) {
-            if m.enabled != enabled {
-                m.enabled = enabled;
-                repository::save_meta(&m)?;
+    with_write_lock(&state, || {
+        let expanded = locks::expand_ids(&state.paths, &mod_ids);
+        for id in expanded {
+            if let Some(mut m) = repository::get_mod(&state.paths, &id) {
+                if m.enabled != enabled {
+                    m.enabled = enabled;
+                    repository::save_meta(&m)?;
+                }
             }
         }
-    }
+        Ok(())
+    })?;
     Ok(build_library_snapshot(&state))
 }
 
 #[tauri::command]
 fn lock_mods(state: State<'_, AppState>, mod_ids: Vec<String>) -> Result<LibrarySnapshot, String> {
-    locks::lock_ids(&state.paths, &mod_ids)?;
+    with_write_lock(&state, || locks::lock_ids(&state.paths, &mod_ids))?;
     Ok(build_library_snapshot(&state))
 }
 
@@ -158,7 +202,7 @@ fn unlock_mods(
     state: State<'_, AppState>,
     mod_ids: Vec<String>,
 ) -> Result<LibrarySnapshot, String> {
-    locks::unlock_ids(&state.paths, &mod_ids)?;
+    with_write_lock(&state, || locks::unlock_ids(&state.paths, &mod_ids))?;
     Ok(build_library_snapshot(&state))
 }
 
@@ -167,7 +211,9 @@ fn reorder_mods(
     state: State<'_, AppState>,
     ordered_ids: Vec<String>,
 ) -> Result<LibrarySnapshot, String> {
-    repository::save_order(&state.paths, &ordered_ids)?;
+    with_write_lock(&state, || {
+        repository::save_order(&state.paths, &ordered_ids)
+    })?;
     Ok(build_library_snapshot(&state))
 }
 
@@ -186,54 +232,57 @@ fn update_mod_meta(
     state: State<'_, AppState>,
     payload: UpdateModMetaPayload,
 ) -> Result<LibrarySnapshot, String> {
-    let mut meta = repository::get_mod(&state.paths, &payload.id)
-        .ok_or_else(|| "Mod 不存在".to_string())?;
-    meta.name = if payload.name.trim().is_empty() {
-        meta.id.clone()
-    } else {
-        payload.name.trim().chars().take(256).collect()
-    };
-    meta.author = payload.author.trim().chars().take(128).collect();
-    meta.link = payload.link.trim().chars().take(2048).collect();
-    meta.category = payload.category.trim().chars().take(64).collect();
-    meta.description = payload.description.trim().chars().take(16_384).collect();
-    repository::save_meta(&meta)?;
+    with_write_lock(&state, || {
+        let mut meta = repository::get_mod(&state.paths, &payload.id)
+            .ok_or_else(|| "Mod 不存在".to_string())?;
+        meta.name = if payload.name.trim().is_empty() {
+            meta.id.clone()
+        } else {
+            payload.name.trim().chars().take(256).collect()
+        };
+        meta.author = payload.author.trim().chars().take(128).collect();
+        meta.link = payload.link.trim().chars().take(2048).collect();
+        meta.category = payload.category.trim().chars().take(64).collect();
+        meta.description = payload.description.trim().chars().take(16_384).collect();
+        repository::save_meta(&meta)
+    })?;
     Ok(build_library_snapshot(&state))
 }
 
 #[tauri::command]
 fn delete_mod(state: State<'_, AppState>, mod_id: String) -> Result<LibrarySnapshot, String> {
-    repository::delete_mod(&state.paths, &mod_id)?;
-    let valid: std::collections::HashSet<String> = repository::list_mods(&state.paths)
-        .into_iter()
-        .map(|m| m.id)
-        .collect();
-    locks::prune(&state.paths, &valid);
+    with_write_lock(&state, || {
+        repository::delete_mod(&state.paths, &mod_id)?;
+        let valid: std::collections::HashSet<String> = repository::list_mods(&state.paths)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        locks::prune(&state.paths, &valid);
+        Ok(())
+    })?;
     Ok(build_library_snapshot(&state))
 }
 
 #[tauri::command]
 async fn deploy_mods(state: State<'_, AppState>) -> Result<(DeployResult, LibrarySnapshot), String> {
-    let paths = state.paths.clone();
-    let settings = config::load_settings(&paths);
-    let install_dir = config::load_install_dir(&paths)
-        .ok_or_else(|| "请先在「账号与设置」中配置 Helldivers 2 的 data 目录".to_string())?;
-    let mode = settings.deploy_mode.clone();
-
-    let res = tokio::task::spawn_blocking(move || deploy::deploy(&paths, &install_dir, &mode))
-        .await
-        .map_err(|e| e.to_string())??;
+    let res = with_write_lock_blocking(&state, move |paths| {
+        let install_dir = config::load_install_dir(&paths)
+            .ok_or_else(|| "请先在「账号与设置」中配置 Helldivers 2 的 data 目录".to_string())?;
+        let mode = config::load_settings(&paths).deploy_mode;
+        deploy::deploy(&paths, &install_dir, &mode)
+    })
+    .await?;
     Ok((res, build_library_snapshot(&state)))
 }
 
 #[tauri::command]
 async fn purge_mods(state: State<'_, AppState>) -> Result<(PurgeResult, LibrarySnapshot), String> {
-    let paths = state.paths.clone();
-    let install_dir = config::load_install_dir(&paths)
-        .ok_or_else(|| "请先配置游戏 data 目录".to_string())?;
-    let res = tokio::task::spawn_blocking(move || deploy::purge_all(&paths, &install_dir))
-        .await
-        .map_err(|e| e.to_string())??;
+    let res = with_write_lock_blocking(&state, move |paths| {
+        let install_dir = config::load_install_dir(&paths)
+            .ok_or_else(|| "请先配置游戏 data 目录".to_string())?;
+        deploy::purge_all(&paths, &install_dir)
+    })
+    .await?;
     Ok((res, build_library_snapshot(&state)))
 }
 
@@ -242,16 +291,14 @@ async fn import_local_mods(
     state: State<'_, AppState>,
     source_paths: Vec<String>,
 ) -> Result<(Vec<ImportResult>, LibrarySnapshot), String> {
-    let paths = state.paths.clone();
-    let results = tokio::task::spawn_blocking(move || {
+    let results = with_write_lock_blocking(&state, move |paths| {
         let mut out = Vec::new();
         for sp in source_paths {
             out.push(importer::import_mod(&paths, &PathBuf::from(sp), "")?);
         }
-        Ok::<Vec<ImportResult>, String>(out)
+        Ok(out)
     })
-    .await
-    .map_err(|e| e.to_string())??;
+    .await?;
     Ok((results, build_library_snapshot(&state)))
 }
 
@@ -276,7 +323,7 @@ fn set_install_dir(state: State<'_, AppState>, dir: String) -> Result<LibrarySna
     if canon.parent().is_none() {
         return Err("安全拦截：不能将磁盘根目录设为游戏 data 目录".to_string());
     }
-    config::save_install_dir(&state.paths, &p).map_err(|e| e.to_string())?;
+    with_write_lock(&state, || config::save_install_dir(&state.paths, &p))?;
     Ok(build_library_snapshot(&state))
 }
 
@@ -290,43 +337,51 @@ fn update_settings(
     surface_opacity: Option<u8>,
     library_view: Option<String>,
 ) -> Result<LibrarySnapshot, String> {
-    let mut settings = config::load_settings(&state.paths);
-    if let Some(t) = theme {
-        if matches!(t.as_str(), "system" | "dark" | "light") {
-            settings.theme = t.clone();
-            if let Some(win) = app.get_webview_window("main") {
-                let tauri_theme = match t.as_str() {
-                    "dark" => Some(tauri::Theme::Dark),
-                    "light" => Some(tauri::Theme::Light),
-                    _ => None,
-                };
-                let _ = win.set_theme(tauri_theme);
-                apply_window_material(&win, &settings.window_material);
-            }
+    let valid_theme = theme.filter(|t| matches!(t.as_str(), "system" | "dark" | "light"));
+    let valid_deploy_mode =
+        deploy_mode.filter(|dm| matches!(dm.as_str(), "auto" | "hardlink" | "copy"));
+    let valid_material =
+        window_material.filter(|mat| matches!(mat.as_str(), "mica" | "mica_alt" | "acrylic" | "solid"));
+    let valid_opacity = surface_opacity.map(|op| op.clamp(55, 100));
+    let valid_library_view = library_view.filter(|lv| matches!(lv.as_str(), "list" | "grid"));
+
+    let saved = with_write_lock(&state, || {
+        // Apply ONLY the requested partial fields onto fresh disk state so concurrent partial
+        // updates (e.g. debounced opacity + theme toggle) never clobber each other.
+        let mut fresh = config::load_settings(&state.paths);
+        if let Some(ref t) = valid_theme {
+            fresh.theme = t.clone();
+        }
+        if let Some(ref dm) = valid_deploy_mode {
+            fresh.deploy_mode = dm.clone();
+        }
+        if let Some(ref mat) = valid_material {
+            fresh.window_material = mat.clone();
+        }
+        if let Some(op) = valid_opacity {
+            fresh.surface_opacity = op;
+        }
+        if let Some(ref lv) = valid_library_view {
+            fresh.library_view = lv.clone();
+        }
+        config::save_settings(&state.paths, &fresh)?;
+        Ok(fresh)
+    })?;
+
+    if let Some(win) = app.get_webview_window("main") {
+        if let Some(ref t) = valid_theme {
+            let tauri_theme = match t.as_str() {
+                "dark" => Some(tauri::Theme::Dark),
+                "light" => Some(tauri::Theme::Light),
+                _ => None,
+            };
+            let _ = win.set_theme(tauri_theme);
+            apply_window_material(&win, &saved.window_material);
+        } else if let Some(ref mat) = valid_material {
+            apply_window_material(&win, mat);
         }
     }
-    if let Some(dm) = deploy_mode {
-        if matches!(dm.as_str(), "auto" | "hardlink" | "copy") {
-            settings.deploy_mode = dm;
-        }
-    }
-    if let Some(mat) = window_material {
-        if matches!(mat.as_str(), "mica" | "mica_alt" | "acrylic" | "solid") {
-            settings.window_material = mat.clone();
-            if let Some(win) = app.get_webview_window("main") {
-                apply_window_material(&win, &mat);
-            }
-        }
-    }
-    if let Some(op) = surface_opacity {
-        settings.surface_opacity = op.clamp(55, 100);
-    }
-    if let Some(lv) = library_view {
-        if matches!(lv.as_str(), "list" | "grid") {
-            settings.library_view = lv;
-        }
-    }
-    config::save_settings(&state.paths, &settings)?;
+
     Ok(build_library_snapshot(&state))
 }
 
@@ -405,17 +460,21 @@ async fn validate_nexus_auth(
     api_key: String,
 ) -> Result<LibrarySnapshot, String> {
     let validated = marketplace::validate_nexus_key(&api_key).await?;
-    let mut bundle = auth::load_auth(&state.paths);
-    bundle.nexus = validated;
-    auth::save_auth(&state.paths, &bundle)?;
+    with_write_lock(&state, || {
+        let mut bundle = auth::load_auth(&state.paths);
+        bundle.nexus = validated;
+        auth::save_auth(&state.paths, &bundle)
+    })?;
     Ok(build_library_snapshot(&state))
 }
 
 #[tauri::command]
 fn logout_nexus(state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
-    let mut bundle = auth::load_auth(&state.paths);
-    bundle.nexus = NexusAuth::default();
-    auth::save_auth(&state.paths, &bundle)?;
+    with_write_lock(&state, || {
+        let mut bundle = auth::load_auth(&state.paths);
+        bundle.nexus = NexusAuth::default();
+        auth::save_auth(&state.paths, &bundle)
+    })?;
     Ok(build_library_snapshot(&state))
 }
 
@@ -426,17 +485,21 @@ async fn validate_ayaka_auth(
     cookie: String,
 ) -> Result<LibrarySnapshot, String> {
     let validated = marketplace::validate_ayaka_auth(&api_key, &cookie).await?;
-    let mut bundle = auth::load_auth(&state.paths);
-    bundle.ayaka = validated;
-    auth::save_auth(&state.paths, &bundle)?;
+    with_write_lock(&state, || {
+        let mut bundle = auth::load_auth(&state.paths);
+        bundle.ayaka = validated;
+        auth::save_auth(&state.paths, &bundle)
+    })?;
     Ok(build_library_snapshot(&state))
 }
 
 #[tauri::command]
 fn logout_ayaka(state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
-    let mut bundle = auth::load_auth(&state.paths);
-    bundle.ayaka = AyakaAuth::default();
-    auth::save_auth(&state.paths, &bundle)?;
+    with_write_lock(&state, || {
+        let mut bundle = auth::load_auth(&state.paths);
+        bundle.ayaka = AyakaAuth::default();
+        auth::save_auth(&state.paths, &bundle)
+    })?;
     Ok(build_library_snapshot(&state))
 }
 
@@ -494,7 +557,9 @@ fn toggle_favorite(
     state: State<'_, AppState>,
     mod_item: RemoteMod,
 ) -> Result<(bool, Vec<RemoteMod>), String> {
-    favorites::toggle_favorite(&state.paths, mod_item)
+    with_write_lock(&state, || {
+        favorites::toggle_favorite(&state.paths, mod_item)
+    })
 }
 
 #[tauri::command]
@@ -503,7 +568,9 @@ fn save_profile(
     name: String,
     existing_id: Option<String>,
 ) -> Result<(ModProfile, LibrarySnapshot), String> {
-    let prof = profiles::save_profile(&state.paths, &name, existing_id.as_deref())?;
+    let prof = with_write_lock(&state, || {
+        profiles::save_profile(&state.paths, &name, existing_id.as_deref())
+    })?;
     Ok((prof, build_library_snapshot(&state)))
 }
 
@@ -512,7 +579,9 @@ fn switch_profile(
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<(ModProfile, LibrarySnapshot), String> {
-    let prof = profiles::switch_profile(&state.paths, &profile_id)?;
+    let prof = with_write_lock(&state, || {
+        profiles::switch_profile(&state.paths, &profile_id)
+    })?;
     Ok((prof, build_library_snapshot(&state)))
 }
 
@@ -521,7 +590,9 @@ fn delete_profile(
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<LibrarySnapshot, String> {
-    profiles::delete_profile(&state.paths, &profile_id)?;
+    with_write_lock(&state, || {
+        profiles::delete_profile(&state.paths, &profile_id)
+    })?;
     Ok(build_library_snapshot(&state))
 }
 
@@ -530,14 +601,12 @@ async fn bisect_deploy_subset(
     state: State<'_, AppState>,
     enabled_ids: Vec<String>,
 ) -> Result<(DeployResult, LibrarySnapshot), String> {
-    let paths = state.paths.clone();
-    let settings = config::load_settings(&paths);
-    let install_dir = config::load_install_dir(&paths)
+    let install_dir = config::load_install_dir(&state.paths)
         .filter(|p| p.is_dir())
         .ok_or_else(|| "请先在「账号与设置」中配置有效的 Helldivers 2 data 目录".to_string())?;
-    let mode = settings.deploy_mode.clone();
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = with_write_lock_blocking(&state, move |paths| {
+        let mode = config::load_settings(&paths).deploy_mode;
         // Snapshot previous enabled IDs so any deploy failure cleanly rolls back `mod.yml`
         let prev_enabled: Vec<String> = repository::list_mods(&paths)
             .into_iter()
@@ -554,8 +623,7 @@ async fn bisect_deploy_subset(
             }
         }
     })
-    .await
-    .map_err(|e| e.to_string())??;
+    .await?;
 
     Ok((res, build_library_snapshot(&state)))
 }
@@ -570,7 +638,9 @@ fn import_loadout_json(
     state: State<'_, AppState>,
     raw_json: String,
 ) -> Result<(LoadoutImportReport, LibrarySnapshot), String> {
-    let rep = profiles::import_loadout_json(&state.paths, &raw_json)?;
+    let rep = with_write_lock(&state, || {
+        profiles::import_loadout_json(&state.paths, &raw_json)
+    })?;
     Ok((rep, build_library_snapshot(&state)))
 }
 
@@ -633,7 +703,9 @@ async fn start_remote_download(
 
     let app_clone = app.clone();
     let tid = task_id.clone();
-    let res = marketplace::download_and_import(
+    // Phase 1 (streaming download) runs WITHOUT the workspace write lock: the archive only
+    // lands in `temp/downloads/<uuid>_<name>`, so no workspace state is mutated.
+    let download_res = marketplace::download_archive_to_temp(
         &state.paths,
         &dl_url,
         &mod_item,
@@ -653,6 +725,50 @@ async fn start_remote_download(
         },
     )
     .await;
+
+    // Phase 2 (extract + import + metadata merge) mutates the workspace, so it takes the
+    // write lock — and the guard is released inside the blocking task, never across an await.
+    let res = match download_res {
+        Ok((archive_path, _filename)) => {
+            let _ = app.emit(
+                "download-progress",
+                DownloadProgressEvent {
+                    task_id: task_id.clone(),
+                    current: 1,
+                    total: 1,
+                    message: "正在解压并复制到本地 Mod 库...".to_string(),
+                    status: "running".to_string(),
+                },
+            );
+            let import_mod_item = mod_item.clone();
+            let cleanup_archive = archive_path.clone();
+            let imported = with_write_lock_blocking(&state, move |paths| {
+                marketplace::import_downloaded_archive(&paths, &archive_path, &import_mod_item)
+            })
+            .await;
+            if imported.is_err() {
+                let _ = std::fs::remove_file(&cleanup_archive);
+            }
+
+            match imported {
+                // Phase 3a (cover download) stays outside the lock; phase 3b applies it under it.
+                Ok(imp) if !mod_item.picture_url.is_empty() => {
+                    if let Ok((ext, bytes)) =
+                        marketplace::download_cover_bytes(&mod_item.picture_url).await
+                    {
+                        let mod_id = imp.mod_id.clone();
+                        let _ = with_write_lock_blocking(&state, move |paths| {
+                            marketplace::apply_remote_cover(&paths, &mod_id, &ext, &bytes)
+                        })
+                        .await;
+                    }
+                    Ok(imp)
+                }
+                other => other,
+            }
+        }
+        Err(err) => Err(err),
+    };
 
     match res {
         Ok(imp) => {
@@ -756,7 +872,11 @@ pub fn run() {
                 let _ = app.emit("nxm-link", nxm_arg.clone());
             }
         }))
-        .manage(AppState { paths, image_cache })
+        .manage(AppState {
+            paths,
+            image_cache,
+            op_lock: Arc::new(std::sync::Mutex::new(())),
+        })
         .setup(move |app| {
             let state = app.state::<AppState>();
             let settings = config::load_settings(&state.paths);
@@ -1249,5 +1369,363 @@ mod tests {
         }
         let err = importer::import_mod_with_limits(&paths, &bomb_zip, "", 100, 1024, 1024);
         assert!(err.is_err(), "archive exceeding byte budget must be rejected");
+    }
+
+    /// Issue #21: two mods shipping case-differing archive hashes (`9BA6...` vs `9ba6...`) must
+    /// be detected as a conflict and assigned distinct `patch_N` targets, because NTFS would
+    /// otherwise resolve both to the same deployed file and silently overwrite one another.
+    #[test]
+    fn test_archive_hash_case_insensitive_conflict_detection() {
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        let game_data = tmp.path().join("Game").join("data");
+        std::fs::create_dir_all(&game_data).unwrap();
+        paths.ensure_runtime_dirs().unwrap();
+
+        for (id, order, hash, content) in [
+            ("mod_upper", 0, "9BA626AFA44A3AA3", b"UPPER".as_slice()),
+            ("mod_lower", 1, "9ba626afa44a3aa3", b"LOWER".as_slice()),
+        ] {
+            let mdir = paths.mods_dir().join(id);
+            let pdir = mdir.join("payloads").join("default");
+            std::fs::create_dir_all(&pdir).unwrap();
+            std::fs::write(pdir.join(format!("{hash}.patch_0")), content).unwrap();
+            let meta = ModMeta {
+                id: id.to_string(),
+                guid: String::new(),
+                name: id.to_string(),
+                author: String::new(),
+                link: String::new(),
+                order,
+                enabled: true,
+                description: String::new(),
+                category: String::new(),
+                preview: None,
+                mod_dir: mdir.to_string_lossy().to_string(),
+                preview_abs: None,
+                payload_mtime: 0.0,
+                total_bytes: 0,
+                is_locked: false,
+                conflict_count: 0,
+                option_count: 1,
+            };
+            repository::save_meta(&meta).unwrap();
+            options::save_groups(
+                &paths,
+                id,
+                &[OptionGroup {
+                    id: "g".into(),
+                    name: "默认".into(),
+                    description: String::new(),
+                    image: None,
+                    multiple: false,
+                    choices: vec![OptionChoice {
+                        id: "c".into(),
+                        name: "默认".into(),
+                        description: String::new(),
+                        image: None,
+                        payload: Some(r"payloads\default".into()),
+                        selected: true,
+                        children: vec![],
+                    }],
+                }],
+            )
+            .unwrap();
+        }
+
+        let plan = deploy::build_plan(&paths, None);
+        // Both case variants collapse onto ONE normalized archive hash.
+        assert_eq!(plan.files.len(), 2);
+        assert_eq!(plan.files[0].archive_hash, "9ba626afa44a3aa3");
+        assert_eq!(plan.files[1].archive_hash, "9ba626afa44a3aa3");
+        assert_eq!(plan.files[0].patch_number, 0);
+        assert_eq!(plan.files[1].patch_number, 1);
+        assert_ne!(plan.files[0].target_name, plan.files[1].target_name);
+
+        // And it is reported as a real conflict between the two mods.
+        assert_eq!(plan.conflicts.len(), 1);
+        assert_eq!(plan.conflicts[0].archive_hash, "9ba626afa44a3aa3");
+        let distinct: std::collections::HashSet<&str> = plan.conflicts[0]
+            .entries
+            .iter()
+            .map(|e| e.mod_id.as_str())
+            .collect();
+        assert_eq!(distinct.len(), 2);
+
+        // Deploying writes both files; neither overwrites the other.
+        let res = deploy::deploy(&paths, &game_data, "auto").unwrap();
+        assert_eq!(res.total_files, 2);
+        assert_eq!(
+            std::fs::read(game_data.join("9ba626afa44a3aa3.patch_0")).unwrap(),
+            b"UPPER"
+        );
+        assert_eq!(
+            std::fs::read(game_data.join("9ba626afa44a3aa3.patch_1")).unwrap(),
+            b"LOWER"
+        );
+        assert!(!deploy::is_dirty(
+            &paths,
+            Some(&game_data),
+            "auto",
+            &deploy::build_plan(&paths, None)
+        ));
+    }
+
+    /// Issue #21: switching from `hardlink` to `copy` must be detected as dirty and must
+    /// replace the hardlink with an independent physical copy.
+    #[test]
+    fn test_hardlink_to_copy_mode_switch_replaces_link() {
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        let game_data = tmp.path().join("Game").join("data");
+        std::fs::create_dir_all(&game_data).unwrap();
+        paths.ensure_runtime_dirs().unwrap();
+
+        let mdir = paths.mods_dir().join("mod_hl");
+        let pdir = mdir.join("payloads").join("default");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("9ba626afa44a3aa3.patch_0"), b"PAYLOAD").unwrap();
+        let meta = ModMeta {
+            id: "mod_hl".to_string(),
+            guid: String::new(),
+            name: "mod_hl".to_string(),
+            author: String::new(),
+            link: String::new(),
+            order: 0,
+            enabled: true,
+            description: String::new(),
+            category: String::new(),
+            preview: None,
+            mod_dir: mdir.to_string_lossy().to_string(),
+            preview_abs: None,
+            payload_mtime: 0.0,
+            total_bytes: 0,
+            is_locked: false,
+            conflict_count: 0,
+            option_count: 1,
+        };
+        repository::save_meta(&meta).unwrap();
+        options::save_groups(
+            &paths,
+            "mod_hl",
+            &[OptionGroup {
+                id: "g".into(),
+                name: "默认".into(),
+                description: String::new(),
+                image: None,
+                multiple: false,
+                choices: vec![OptionChoice {
+                    id: "c".into(),
+                    name: "默认".into(),
+                    description: String::new(),
+                    image: None,
+                    payload: Some(r"payloads\default".into()),
+                    selected: true,
+                    children: vec![],
+                }],
+            }],
+        )
+        .unwrap();
+
+        // Hardlink deploy on the same volume.
+        let res = deploy::deploy(&paths, &game_data, "hardlink").unwrap();
+        assert_eq!(res.linked_count, 1, "expected hardlink mode, got {:?}", res.mode_used);
+        let dst = game_data.join("9ba626afa44a3aa3.patch_0");
+        let src = pdir.join("9ba626afa44a3aa3.patch_0");
+        assert!(
+            same_file::is_same_file(&src, &dst).unwrap_or(false),
+            "payload and deployed target must share one inode after hardlink deploy"
+        );
+        assert!(!deploy::is_dirty(
+            &paths,
+            Some(&game_data),
+            "hardlink",
+            &deploy::build_plan(&paths, None)
+        ));
+
+        // Switching to `copy` must be reported dirty even though sizes/mtimes are identical.
+        assert!(
+            deploy::is_dirty(
+                &paths,
+                Some(&game_data),
+                "copy",
+                &deploy::build_plan(&paths, None)
+            ),
+            "hardlink -> copy switch must be dirty"
+        );
+
+        let res2 = deploy::deploy(&paths, &game_data, "copy").unwrap();
+        assert_eq!(res2.copied_count, 1, "expected copy mode, got {:?}", res2.mode_used);
+        assert!(
+            !same_file::is_same_file(&src, &dst).unwrap_or(false),
+            "copy deploy must replace the hardlink with an independent physical file"
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), b"PAYLOAD");
+        // Overwriting the copy must not touch the mod payload.
+        std::fs::write(&dst, b"MUTATED").unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(), b"PAYLOAD");
+        assert!(!deploy::is_dirty(
+            &paths,
+            Some(&game_data),
+            "copy",
+            &deploy::build_plan(&paths, None)
+        ));
+    }
+
+    /// Issue #21: atomic writes never truncate/lose data, and the workspace lock actually
+    /// serializes writers (including inside one process).
+    #[test]
+    fn test_atomic_write_overwrite_and_workspace_lock_contention() {
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        paths.ensure_runtime_dirs().unwrap();
+
+        let target = paths.base_dir.join("config.yml");
+        store::atomic_write_text(&target, "first\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "first\n");
+        store::atomic_write_text(&target, "second-value\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "second-value\n");
+
+        // No temp files left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(&paths.base_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "atomic write must clean up its temp file: {leftovers:?}"
+        );
+
+        // Lock contention: while held, a second acquisition with a short timeout fails friendly.
+        let guard = store::acquire_workspace_lock(&paths, std::time::Duration::from_secs(5)).unwrap();
+        let err = store::acquire_workspace_lock(&paths, std::time::Duration::from_millis(120))
+            .expect_err("second lock attempt must time out while the first is held");
+        assert_eq!(err, store::LOCK_BUSY_MESSAGE);
+        assert!(err.contains("另一个 HD2MM 实例"));
+        drop(guard);
+
+        // And it succeeds again once released.
+        let guard2 = store::acquire_workspace_lock(&paths, std::time::Duration::from_secs(5)).unwrap();
+        drop(guard2);
+    }
+
+    /// Issue #21: writing a fresh `.jpg` cover must remove stale `.webp` / `.png` siblings,
+    /// otherwise `get_cached_path` (which probes webp -> jpg -> png) would keep serving the
+    /// stale image.
+    #[test]
+    fn test_image_cache_clears_stale_extension_siblings() {
+        let tmp = tempdir().unwrap();
+        let cache = ImageCacheService::new(tmp.path().join("covers"), 1024 * 1024, 14);
+
+        let mut img = image::RgbImage::new(4, 4);
+        img.put_pixel(0, 0, image::Rgb([59, 130, 246]));
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+
+        let url = "https://example.com/cover.png";
+        // Seed a stale `.webp` sibling for that URL.
+        let hash_hex = {
+            use sha2::Digest;
+            let mut h = sha2::Sha256::new();
+            h.update(url.as_bytes());
+            hex::encode(h.finalize())
+        };
+        let stale_webp = cache.cache_dir().join(format!("{hash_hex}.webp"));
+        std::fs::write(&stale_webp, b"STALE_WEBP").unwrap();
+        assert!(stale_webp.is_file());
+
+        let saved = cache.put_bytes(url, &buf).unwrap();
+        assert!(saved.is_file());
+        assert!(saved.to_string_lossy().ends_with(".jpg"));
+        assert!(
+            !stale_webp.exists(),
+            "stale .webp sibling must be removed after writing .jpg"
+        );
+        assert_eq!(
+            cache.get_cached_path(url).unwrap(),
+            saved,
+            "cache lookup must resolve to the fresh .jpg"
+        );
+    }
+
+    /// Issue #21: partial deploy failure must still persist the files already written so they
+    /// are never orphaned (owned by nobody, so never cleaned up later).
+    #[test]
+    fn test_partial_deploy_failure_persists_written_entries() {
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        let game_data = tmp.path().join("Game").join("data");
+        std::fs::create_dir_all(&game_data).unwrap();
+        paths.ensure_runtime_dirs().unwrap();
+
+        // A mod with two payload files, one of which we sabotage mid-deploy.
+        let mdir = paths.mods_dir().join("mod_partial");
+        let pdir = mdir.join("payloads").join("default");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("9ba626afa44a3aa3.patch_0"), b"GOOD").unwrap();
+        std::fs::write(pdir.join("aaaa1111bbbb2222.patch_0"), b"ALSO_GOOD").unwrap();
+        let meta = ModMeta {
+            id: "mod_partial".to_string(),
+            guid: String::new(),
+            name: "mod_partial".to_string(),
+            author: String::new(),
+            link: String::new(),
+            order: 0,
+            enabled: true,
+            description: String::new(),
+            category: String::new(),
+            preview: None,
+            mod_dir: mdir.to_string_lossy().to_string(),
+            preview_abs: None,
+            payload_mtime: 0.0,
+            total_bytes: 0,
+            is_locked: false,
+            conflict_count: 0,
+            option_count: 1,
+        };
+        repository::save_meta(&meta).unwrap();
+        options::save_groups(
+            &paths,
+            "mod_partial",
+            &[OptionGroup {
+                id: "g".into(),
+                name: "默认".into(),
+                description: String::new(),
+                image: None,
+                multiple: false,
+                choices: vec![OptionChoice {
+                    id: "c".into(),
+                    name: "默认".into(),
+                    description: String::new(),
+                    image: None,
+                    payload: Some(r"payloads\default".into()),
+                    selected: true,
+                    children: vec![],
+                }],
+            }],
+        )
+        .unwrap();
+
+        // Block the SECOND target with a directory so `std::fs::copy` fails on it.
+        let plan = deploy::build_plan(&paths, None);
+        assert_eq!(plan.files.len(), 2);
+        let second = plan.files[1].target_name.clone();
+        std::fs::create_dir_all(game_data.join(&second)).unwrap();
+
+        let err = deploy::deploy(&paths, &game_data, "copy");
+        assert!(err.is_err(), "deploy must fail when a target path is a directory");
+
+        // The first file was written, and its manifest entry MUST already be on disk.
+        let first = plan.files[0].target_name.clone();
+        assert!(game_data.join(&first).is_file());
+        let state_raw = std::fs::read_to_string(paths.deploy_state_file()).unwrap();
+        let state_json: serde_json::Value = serde_json::from_str(&state_raw).unwrap();
+        assert!(
+            state_json["files"].get(&first).is_some(),
+            "partially deployed file must be recorded in deploy_state.json: {state_raw}"
+        );
     }
 }
