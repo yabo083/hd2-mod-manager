@@ -362,7 +362,7 @@ export function MarketplacePage({
 
   return (
     <PageShell
-      header={
+      headerLeft={
         <>
           <SegmentedControl
             value={memory.source}
@@ -375,6 +375,7 @@ export function MarketplacePage({
               }))
             }
             layoutId="market-source-seg"
+            className="w-[272px] shrink-0 tabular-nums"
             options={[
               { value: "nexus", label: "Nexus Mods" },
               { value: "ayaka", label: "AyakaMods" },
@@ -385,7 +386,7 @@ export function MarketplacePage({
             ]}
           />
 
-          <div className="relative flex-1 max-w-sm">
+          <div className="relative w-64 min-w-[120px] shrink">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
             <Input
               value={memory.query}
@@ -415,12 +416,12 @@ export function MarketplacePage({
                 { value: "downloads", label: "最多下载" },
                 { value: "endorsements", label: "热门推荐" },
               ]}
-              className="w-28"
+              className="w-28 shrink-0"
             />
           )}
 
           {memory.source === "nexus" && (
-            <label className="inline-flex items-center gap-1.5 text-xs text-[var(--text-secondary)] cursor-pointer select-none px-1">
+            <label className="inline-flex shrink-0 items-center gap-1.5 text-xs text-[var(--text-secondary)] cursor-pointer select-none px-1">
               <Checkbox
                 checked={memory.includeAdult}
                 onCheckedChange={(v) =>
@@ -434,27 +435,32 @@ export function MarketplacePage({
               <span>NSFW</span>
             </label>
           )}
-
-          <div className="flex-1" />
-
-          {memory.source !== "favorites" && (
-            <Button variant="secondary" onClick={() => onOpenAuth(activeSiteForAuth)}>
-              {isLoggedIn ? (
-                <>
-                  <UserCheck className="h-3.5 w-3.5 text-emerald-500" />
+        </>
+      }
+      headerRight={
+        memory.source !== "favorites" ? (
+          <Button
+            variant="secondary"
+            className="max-w-[210px]"
+            onClick={() => onOpenAuth(activeSiteForAuth)}
+          >
+            {isLoggedIn ? (
+              <>
+                <UserCheck className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                <span className="truncate">
                   {activeSiteForAuth === "nexus"
                     ? `${auth.nexus.username || "Nexus"} · ${auth.nexus.is_premium ? "Premium" : "Free"}`
                     : auth.ayaka.username || "AyakaMods"}
-                </>
-              ) : (
-                <>
-                  <UserX className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                  {activeSiteForAuth === "nexus" ? "登录 N 网" : "登录 A 网"}
-                </>
-              )}
-            </Button>
-          )}
-        </>
+                </span>
+              </>
+            ) : (
+              <>
+                <UserX className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                <span>{activeSiteForAuth === "nexus" ? "登录 N 网" : "登录 A 网"}</span>
+              </>
+            )}
+          </Button>
+        ) : undefined
       }
       subbar={
         memory.source !== "favorites" ? (
@@ -521,7 +527,7 @@ export function MarketplacePage({
                 <ChevronLeft className="h-3.5 w-3.5" />
                 上一页
               </Button>
-              <span className="px-2 text-xs text-[var(--text-secondary)] tabular-nums">
+              <span className="min-w-[68px] px-2 text-center text-xs text-[var(--text-secondary)] tabular-nums">
                 第 {memory.page} 页
               </span>
               <Button
@@ -749,6 +755,7 @@ export function MarketplacePage({
                   <Button
                     variant="secondary"
                     size="sm"
+                    className="min-w-[80px]"
                     onClick={() => onToggleFavorite(detailMod)}
                   >
                     <Heart

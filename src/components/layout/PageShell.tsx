@@ -8,21 +8,35 @@ import { cn } from "@/lib/cn";
  */
 export function PageShell({
   header,
+  headerLeft,
+  headerRight,
   subbar,
   footer,
   children,
   className,
 }: {
-  header: React.ReactNode;
+  header?: React.ReactNode;
+  headerLeft?: React.ReactNode;
+  headerRight?: React.ReactNode;
   subbar?: React.ReactNode;
   footer?: React.ReactNode;
   children: React.ReactNode;
   className?: string;
 }) {
+  const usesZones = headerLeft !== undefined || headerRight !== undefined;
   return (
     <div className={cn("flex h-full min-h-0 flex-1 flex-col", className)}>
-      <header className="flex h-[52px] shrink-0 items-center gap-2.5 border-b border-[var(--border-hairline)] px-5">
-        {header}
+      <header className="flex h-[52px] shrink-0 items-center justify-between gap-4 border-b border-[var(--border-hairline)] px-5">
+        {usesZones ? (
+          <>
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">{headerLeft}</div>
+            {headerRight !== undefined && (
+              <div className="flex shrink-0 items-center gap-2">{headerRight}</div>
+            )}
+          </>
+        ) : (
+          header
+        )}
       </header>
       {subbar && (
         <div className="flex min-h-[40px] shrink-0 items-center gap-2.5 border-b border-[var(--border-hairline)] px-5">

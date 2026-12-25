@@ -100,7 +100,7 @@ export function SettingsPage({
   const ayakaLogged = Boolean(auth.ayaka.api_key || auth.ayaka.cookie);
 
   return (
-    <PageShell header={<PageHeaderTitle title="账号授权与设置" />}>
+    <PageShell headerLeft={<PageHeaderTitle title="账号授权与设置" />}>
       <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
         <div className="mx-auto max-w-3xl space-y-6">
           <SectionGroup title="Nexus Mods（N 网）">
@@ -320,6 +320,7 @@ export function SettingsPage({
                     variant="secondary"
                     disabled={checkingUpdate}
                     onClick={onCheckUpdate}
+                    className="min-w-[86px]"
                   >
                     {checkingUpdate ? "检查中..." : "检查更新"}
                   </Button>

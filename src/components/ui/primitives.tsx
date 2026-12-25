@@ -295,8 +295,8 @@ export function Modal({
                 )}
               >
                 <div className="mb-4 flex items-start justify-between gap-4">
-                  <div>
-                    <DialogPrimitive.Title className="text-[15.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+                  <div className="min-w-0 flex-1">
+                    <DialogPrimitive.Title className="truncate text-[15.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
                       {title}
                     </DialogPrimitive.Title>
                     {description && (
@@ -306,7 +306,7 @@ export function Modal({
                     )}
                   </div>
                   <DialogPrimitive.Close asChild>
-                    <Button variant="ghost" size="icon" aria-label="关闭">
+                    <Button variant="ghost" size="icon" className="shrink-0" aria-label="关闭">
                       <X className="h-4 w-4" />
                     </Button>
                   </DialogPrimitive.Close>
