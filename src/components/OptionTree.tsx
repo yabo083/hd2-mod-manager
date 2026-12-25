@@ -75,11 +75,11 @@ export function OptionTree({
     onChange(next);
   };
 
-  const renderGroup = (group: OptionGroup, depth = 0) => {
+  const renderGroup = (group: OptionGroup, depth = 0, pathKey = "root") => {
     const useRadio = !group.multiple && group.choices.length > 1;
     return (
       <div
-        key={`${depth}:${group.id}`}
+        key={`${pathKey}:${depth}:${group.id}`}
         className={cn(
           "rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-card)] p-3",
           depth > 0 && "mt-2 bg-[var(--surface-subtle)]"
@@ -112,7 +112,9 @@ export function OptionTree({
                   {useRadio ? (
                     <input
                       type="radio"
-                      name={`radio-${depth}-${group.id}`}
+                      // Scoped by the full tree path so sibling nested single-select groups
+                      // with the same group id never share a radio group name.
+                      name={`radio-${pathKey}-${group.id}`}
                       checked={choice.selected}
                       onChange={() => handleToggle(group, choice, true)}
                       className="h-4 w-4 accent-[#18181b] dark:accent-[#f5c518] cursor-pointer shrink-0"
@@ -146,7 +148,9 @@ export function OptionTree({
 
                 {choice.selected && choice.children.length > 0 && (
                   <div className="pl-4">
-                    {choice.children.map((sub) => renderGroup(sub, depth + 1))}
+                    {choice.children.map((sub) =>
+                      renderGroup(sub, depth + 1, `${pathKey}/${group.id}/${choice.id}`)
+                    )}
                   </div>
                 )}
               </div>
@@ -157,5 +161,5 @@ export function OptionTree({
     );
   };
 
-  return <div className="space-y-2.5">{groups.map((g) => renderGroup(g))}</div>;
+  return <div className="space-y-2.5">{groups.map((g) => renderGroup(g, 0, "root"))}</div>;
 }

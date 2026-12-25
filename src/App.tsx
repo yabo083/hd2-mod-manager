@@ -73,6 +73,18 @@ export function App() {
   );
   const opacitySaveTimerRef = useRef<number | null>(null);
   const activeOptReqRef = useRef(0);
+  // Highest `snapshot_seq` applied so far. Any snapshot minted earlier than this is stale
+  // (e.g. a slow disk walk that lost a race with a mutation) and MUST be dropped.
+  const lastSnapSeqRef = useRef(0);
+  // Mirrors `activeModId` so async callbacks can read the current selection without
+  // re-subscribing or closing over a stale value.
+  const activeModIdRef = useRef<string | null>(null);
+  activeModIdRef.current = activeModId;
+  // Debounce timer for `onCacheUpdated` so cover hydration batches never storm get_snapshot.
+  const cacheUpdatedTimerRef = useRef<number | null>(null);
+  // Always points at the newest `drainPendingNxm` so the mount-only event listeners never
+  // close over a stale snapshot. Assigned at the end of each render.
+  const latestDrainNxmRef = useRef<() => void>(() => {});
   const [confirmState, setConfirmState] = useState<{
     title: string;
     description: string;
@@ -92,36 +104,109 @@ export function App() {
     []
   );
 
+  /** Single funnel for every snapshot update: drops stale/out-of-order responses. */
+  const applyMonotonicSnapshot = useCallback((next: LibrarySnapshot): boolean => {
+    if (next.snapshot_seq < lastSnapSeqRef.current) return false;
+    lastSnapSeqRef.current = next.snapshot_seq;
+    setSnap((prev) => {
+      // While the debounced opacity write is still in flight, keep the value the user is
+      // actively dragging instead of letting an older persisted value snap the slider back.
+      if (prev && opacitySaveTimerRef.current !== null) {
+        return {
+          ...next,
+          settings: { ...next.settings, surface_opacity: prev.settings.surface_opacity },
+        };
+      }
+      return next;
+    });
+    return true;
+  }, []);
+
   const refreshActiveGroups = useCallback(async (modId: string) => {
     const seq = ++activeOptReqRef.current;
     try {
       const groups = await api.getModOptions(modId);
-      if (seq === activeOptReqRef.current) setActiveGroups(groups);
+      if (seq === activeOptReqRef.current && activeModIdRef.current === modId) {
+        setActiveGroups(groups);
+      }
     } catch {
-      if (seq === activeOptReqRef.current) setActiveGroups([]);
+      if (seq === activeOptReqRef.current && activeModIdRef.current === modId) {
+        setActiveGroups([]);
+      }
     }
   }, []);
 
   const applySnapshotAndRefresh = useCallback(
     (next: LibrarySnapshot) => {
-      setSnap(next);
-      if (activeModId && next.mods.some((m) => m.id === activeModId)) {
-        void refreshActiveGroups(activeModId);
+      applyMonotonicSnapshot(next);
+      const currentModId = activeModIdRef.current;
+      if (currentModId && next.mods.some((m) => m.id === currentModId)) {
+        void refreshActiveGroups(currentModId);
       }
     },
-    [activeModId, refreshActiveGroups]
+    [applyMonotonicSnapshot, refreshActiveGroups]
   );
 
   const loadSnapshot = useCallback(async () => {
     const s = await api.getSnapshot();
-    setSnap(s);
+    if (!applyMonotonicSnapshot(s)) return;
     applyVisualSettings(
       s.settings.theme,
       s.settings.window_material,
       s.settings.surface_opacity,
       systemDark
     );
-  }, [applyVisualSettings, systemDark]);
+  }, [applyMonotonicSnapshot, applyVisualSettings, systemDark]);
+
+  const markTaskFailed = useCallback((taskId: string, message: string) => {
+    setTasks((prev) =>
+      prev.map((t) => (t.id === taskId ? { ...t, status: "error", message } : t))
+    );
+  }, []);
+
+  const handleNxmUri = useCallback(
+    (uri: string) => {
+      const taskId = `nxm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      setTasks((prev) => [
+        {
+          id: taskId,
+          title: uri,
+          source: "Nexus nxm://",
+          current: 0,
+          total: 0,
+          message: "正在通过 nxm:// 解析并开始应用内下载...",
+          status: "running",
+        },
+        ...prev,
+      ]);
+      setPage("downloads");
+      return api
+        .handleNxmUri(uri, taskId)
+        .then(([imp, nextSnap]) => {
+          applyMonotonicSnapshot(nextSnap);
+          toast.success(`已自动下载并导入：${imp.mod_name}`);
+        })
+        .catch((err) => {
+          // Never leave the task stuck in "running": surface the failure on the task itself.
+          const message = String(err);
+          markTaskFailed(taskId, message);
+          toast.error(`nxm:// 下载失败：${message}`);
+        });
+    },
+    [applyMonotonicSnapshot, markTaskFailed]
+  );
+
+  /** Pull every queued `nxm://` URI out of the backend and start them all. */
+  const drainPendingNxm = useCallback(async () => {
+    try {
+      const uris = await api.takePendingNxm();
+      for (const uri of uris) {
+        void handleNxmUri(uri);
+      }
+    } catch {
+      // Transient IPC failure; the next `nxm-link-pending` wake-up will retry the drain.
+    }
+  }, [handleNxmUri]);
 
   // Global Ctrl+K Command Palette shortcut (respects IME, modifiers & open Radix modals!)
   useEffect(() => {
@@ -151,6 +236,18 @@ export function App() {
       .checkForUpdates()
       .then((res) => setUpdateInfo(res))
       .catch(() => {});
+
+    // Cleanup the debounced cache-refresh + opacity timers on unmount.
+    return () => {
+      if (cacheUpdatedTimerRef.current !== null) {
+        window.clearTimeout(cacheUpdatedTimerRef.current);
+        cacheUpdatedTimerRef.current = null;
+      }
+      if (opacitySaveTimerRef.current !== null) {
+        window.clearTimeout(opacitySaveTimerRef.current);
+        opacitySaveTimerRef.current = null;
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -183,31 +280,10 @@ export function App() {
       );
     });
 
-    const unlistenNxm = listen<string>("nxm-link", (ev) => {
-      const uri = ev.payload;
-      const taskId = `nxm_${Date.now()}`;
-      setTasks((prev) => [
-        {
-          id: taskId,
-          title: uri,
-          source: "Nexus nxm://",
-          current: 0,
-          total: 0,
-          message: "正在通过 nxm:// 解析并开始应用内下载...",
-          status: "running",
-        },
-        ...prev,
-      ]);
-      setPage("downloads");
-      void api
-        .handleNxmUri(uri, taskId)
-        .then(([imp, nextSnap]) => {
-          setSnap(nextSnap);
-          toast.success(`已自动下载并导入：${imp.mod_name}`);
-        })
-        .catch((err) => {
-          toast.error(`nxm:// 下载失败：${String(err)}`);
-        });
+    // Lossless `nxm://` handshake: the backend queues every URI (CLI startup + single-instance
+    // wake-up) and we drain the queue whenever it signals us. Nothing is emitted into the void.
+    const unlistenNxmPending = listen("nxm-link-pending", () => {
+      void latestDrainNxmRef.current();
     });
 
     const unlistenEnter = listen("tauri://drag-enter", () => setDragHovering(true));
@@ -222,9 +298,12 @@ export function App() {
       }
     });
 
+    // Drain anything that was queued before the webview booted (e.g. `nxm://` CLI arg).
+    void latestDrainNxmRef.current();
+
     return () => {
       void unlistenProgress.then((f) => f());
-      void unlistenNxm.then((f) => f());
+      void unlistenNxmPending.then((f) => f());
       void unlistenEnter.then((f) => f());
       void unlistenLeave.then((f) => f());
       void unlistenDrop.then((f) => f());
@@ -232,15 +311,25 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleSelectMod = async (modId: string) => {
+  /**
+   * Change the inspected Mod. The ref is updated eagerly (not just in the render body) so that
+   * `refreshActiveGroups`'s staleness guard compares against the new id even though React has
+   * not re-rendered yet.
+   */
+  const selectMod = useCallback((modId: string | null) => {
+    activeModIdRef.current = modId;
     setActiveModId(modId);
+  }, []);
+
+  const handleSelectMod = async (modId: string) => {
+    selectMod(modId);
     await refreshActiveGroups(modId);
   };
 
   const handleToggleMod = async (modId: string, enabled: boolean) => {
     try {
       const next = await api.toggleMods([modId], enabled);
-      setSnap(next);
+      applyMonotonicSnapshot(next);
     } catch (e) {
       toast.error(`切换失败：${String(e)}`);
     }
@@ -249,7 +338,7 @@ export function App() {
   const handleBatchToggle = async (modIds: string[], enabled: boolean) => {
     try {
       const next = await api.toggleMods(modIds, enabled);
-      setSnap(next);
+      applyMonotonicSnapshot(next);
       toast.success(`已${enabled ? "启用" : "禁用"}选中的 Mod`);
     } catch (e) {
       toast.error(String(e));
@@ -259,7 +348,7 @@ export function App() {
   const handleLockMods = async (modIds: string[]) => {
     try {
       const next = await api.lockMods(modIds);
-      setSnap(next);
+      applyMonotonicSnapshot(next);
       toast.success(`已锁定 ${modIds.length} 个 Mod 为联动分组`);
     } catch (e) {
       toast.error(String(e));
@@ -269,7 +358,7 @@ export function App() {
   const handleUnlockMods = async (modIds: string[]) => {
     try {
       const next = await api.unlockMods(modIds);
-      setSnap(next);
+      applyMonotonicSnapshot(next);
       toast.success("已解除选中 Mod 的锁定分组");
     } catch (e) {
       toast.error(String(e));
@@ -279,7 +368,7 @@ export function App() {
   const handleReorderMods = async (orderedIds: string[]) => {
     try {
       const next = await api.reorderMods(orderedIds);
-      setSnap(next);
+      applyMonotonicSnapshot(next);
     } catch (e) {
       toast.error(String(e));
     }
@@ -294,16 +383,24 @@ export function App() {
     description: string;
   }) => {
     const next = await api.updateModMeta(payload);
-    setSnap(next);
+    applyMonotonicSnapshot(next);
     toast.success(`已保存「${payload.name}」元数据`);
   };
 
   const handleSaveModOptions = async (modId: string, groups: OptionGroup[]) => {
-    setActiveGroups(groups);
+    const prevGroups = activeGroups;
+    const seq = ++activeOptReqRef.current;
+    // Optimistic paint, but only if the inspector is still showing this Mod.
+    if (activeModIdRef.current === modId) setActiveGroups(groups);
     try {
       const next = await api.saveModOptions(modId, groups);
-      setSnap(next);
+      applyMonotonicSnapshot(next);
     } catch (e) {
+      // Roll back the optimistic paint — unless a newer edit superseded it or the user
+      // switched to another Mod in the meantime.
+      if (activeModIdRef.current === modId && seq === activeOptReqRef.current) {
+        setActiveGroups(prevGroups);
+      }
       toast.error(`保存选项失败：${String(e)}`);
     }
   };
@@ -317,8 +414,8 @@ export function App() {
       onConfirm: async () => {
         try {
           const next = await api.deleteMod(mod.id);
-          setSnap(next);
-          if (activeModId === mod.id) setActiveModId(null);
+          applyMonotonicSnapshot(next);
+          if (activeModIdRef.current === mod.id) selectMod(null);
           toast.success(`已删除「${mod.name}」`);
         } catch (e) {
           toast.error(String(e));
@@ -327,16 +424,20 @@ export function App() {
     });
   };
 
-  const handleDeploy = async () => {
+  /**
+   * Deploy the current Mod set. Returns `true` only when the sync actually landed on disk, so
+   * callers (e.g. launch-game, profile quick-switch) can abort instead of launching a broken game.
+   */
+  const handleDeploy = async (): Promise<boolean> => {
     if (!snap?.status.install_dir) {
       toast.warning("请先在「账号与设置」中配置 Helldivers 2 的 data 目录");
       setPage("settings");
-      return;
+      return false;
     }
     setBusy(true);
     try {
       const [res, next] = await api.deployMods();
-      setSnap(next);
+      applyMonotonicSnapshot(next);
       const modeZh =
         res.mode_used === "hardlink"
           ? "硬链接零写入"
@@ -346,8 +447,10 @@ export function App() {
       toast.success(
         `已同步 ${res.total_files} 个 patch（${modeZh} · 跳过 ${res.kept_count} · 新增 ${res.linked_count + res.copied_count} · 升级 ${res.upgraded_count} · 耗时 ${res.elapsed_ms.toFixed(0)} ms）`
       );
+      return true;
     } catch (e) {
       toast.error(`部署失败：${String(e)}`);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -363,7 +466,7 @@ export function App() {
         setBusy(true);
         try {
           const [res, next] = await api.purgeMods();
-          setSnap(next);
+          applyMonotonicSnapshot(next);
           toast.success(`已清除 ${res.removed_count} 个 patch 文件（${res.elapsed_ms.toFixed(0)} ms）`);
         } catch (e) {
           toast.error(`清除失败：${String(e)}`);
@@ -378,7 +481,7 @@ export function App() {
     setBusy(true);
     try {
       const [results, next] = await api.importLocalMods(paths);
-      setSnap(next);
+      applyMonotonicSnapshot(next);
       if (results.length === 1) {
         toast.success(`已复制到本地 Mod 库：${results[0].mod_name}（${results[0].option_count} 个选项）`);
       } else {
@@ -411,9 +514,13 @@ export function App() {
   const handleSelectGameDir = async () => {
     const selected = await openDialog({ directory: true, multiple: false });
     if (typeof selected === "string" && selected) {
-      const next = await api.setInstallDir(selected);
-      setSnap(next);
-      toast.success(`游戏目录已更新为：${next.status.install_dir}`);
+      try {
+        const next = await api.setInstallDir(selected);
+        applyMonotonicSnapshot(next);
+        toast.success(`游戏目录已更新为：${next.status.install_dir}`);
+      } catch (e) {
+        toast.error(`设置游戏目录失败：${String(e)}`);
+      }
     }
   };
 
@@ -428,7 +535,7 @@ export function App() {
     }
     try {
       const next = await api.updateSettings({ theme });
-      setSnap(next);
+      applyMonotonicSnapshot(next);
     } catch (e) {
       toast.error(`保存主题失败：${String(e)}`);
     }
@@ -447,18 +554,28 @@ export function App() {
     }
     try {
       const next = await api.updateSettings({ windowMaterial });
-      setSnap(next);
+      applyMonotonicSnapshot(next);
     } catch (e) {
       toast.error(`切换窗口材质失败：${String(e)}`);
     }
   };
 
   const handleOpacityChange = (surfaceOpacity: number) => {
-    // Immediate 60/120fps visual update; debounce YAML disk persistence (260ms)
+    // Immediate 60/120fps visual update; debounce YAML disk persistence (260ms).
+    // Functional updater so rapid slider drags never clobber other settings fields.
     if (snap) {
-      applyVisualSettings(snap.settings.theme, snap.settings.window_material, surfaceOpacity, systemDark);
-      setSnap({ ...snap, settings: { ...snap.settings, surface_opacity: surfaceOpacity } });
+      applyVisualSettings(
+        snap.settings.theme,
+        snap.settings.window_material,
+        surfaceOpacity,
+        systemDark
+      );
     }
+    setSnap((prev) =>
+      prev
+        ? { ...prev, settings: { ...prev.settings, surface_opacity: surfaceOpacity } }
+        : prev
+    );
     if (opacitySaveTimerRef.current !== null) {
       window.clearTimeout(opacitySaveTimerRef.current);
     }
@@ -466,26 +583,30 @@ export function App() {
       opacitySaveTimerRef.current = null;
       void api
         .updateSettings({ surfaceOpacity })
-        .then((next) => setSnap(next))
-        .catch(() => {});
+        .then((next) => applyMonotonicSnapshot(next))
+        .catch((e) => toast.error(`保存不透明度失败：${String(e)}`));
     }, 260);
   };
 
   const handleLibraryViewChange = async (libraryView: "list" | "grid") => {
-    if (snap) {
-      setSnap({ ...snap, settings: { ...snap.settings, library_view: libraryView } });
-    }
+    setSnap((prev) =>
+      prev ? { ...prev, settings: { ...prev.settings, library_view: libraryView } } : prev
+    );
     try {
       const next = await api.updateSettings({ libraryView });
-      setSnap(next);
+      applyMonotonicSnapshot(next);
     } catch (e) {
       toast.error(`保存视图失败：${String(e)}`);
     }
   };
 
   const handleDeployModeChange = async (deployMode: "auto" | "hardlink" | "copy") => {
-    const next = await api.updateSettings({ deployMode });
-    setSnap(next);
+    try {
+      const next = await api.updateSettings({ deployMode });
+      applyMonotonicSnapshot(next);
+    } catch (e) {
+      toast.error(`保存部署方式失败：${String(e)}`);
+    }
   };
 
   const handleToggleFavorite = async (mod: RemoteMod) => {
@@ -510,7 +631,7 @@ export function App() {
         if (!snap.nxm_registered) {
           try {
             const updated = await api.registerNxm();
-            setSnap(updated);
+            applyMonotonicSnapshot(updated);
           } catch {
             // ignore
           }
@@ -530,7 +651,7 @@ export function App() {
       return;
     }
 
-    const taskId = `dl_${Date.now()}`;
+    const taskId = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     setTasks((prev) => [
       {
         id: taskId,
@@ -551,10 +672,13 @@ export function App() {
         modItem: mod,
         file,
       });
-      setSnap(nextSnap);
+      applyMonotonicSnapshot(nextSnap);
       toast.success(`下载并入库完成：${imp.mod_name}`);
     } catch (e) {
-      toast.error(`下载失败：${String(e)}`);
+      // Never leave the task stuck in "running" — mark the failure on the task row itself.
+      const message = String(e);
+      markTaskFailed(taskId, message);
+      toast.error(`下载失败：${message}`);
     }
   };
 
@@ -566,7 +690,8 @@ export function App() {
         confirmLabel: "同步并启动游戏",
         variant: "accent",
         onConfirm: async () => {
-          await handleDeploy();
+          const ok = await handleDeploy();
+          if (!ok) return;
           await api.launchGame();
         },
       });
@@ -608,6 +733,11 @@ export function App() {
     try {
       const cs = await api.clearImageCache();
       setSnap((prev) => (prev ? { ...prev, cache_stats: cs } : prev));
+      // Keep the debounced cache-update refresh from firing on a cleared cache.
+      if (cacheUpdatedTimerRef.current !== null) {
+        window.clearTimeout(cacheUpdatedTimerRef.current);
+        cacheUpdatedTimerRef.current = null;
+      }
       setMarketMemory((prev) => {
         const nextPages = Object.fromEntries(
           Object.entries(prev.pageCache).map(([k, entry]) => [
@@ -637,6 +767,23 @@ export function App() {
     snap?.settings.theme === "dark" ||
     ((snap?.settings.theme ?? "system") === "system" && systemDark);
 
+  // Keep the mount-only `nxm-link-pending` listener pointed at the newest drain closure.
+  latestDrainNxmRef.current = () => {
+    void drainPendingNxm();
+  };
+
+  /**
+   * Cover hydration touches every card, so batch the resulting snapshot refreshes instead of
+   * hammering `get_snapshot` once per cover.
+   */
+  const handleCacheUpdated = () => {
+    if (cacheUpdatedTimerRef.current !== null) return;
+    cacheUpdatedTimerRef.current = window.setTimeout(() => {
+      cacheUpdatedTimerRef.current = null;
+      void loadSnapshot().catch((e) => toast.error(`刷新本地库失败：${String(e)}`));
+    }, 1500);
+  };
+
   const navItems: Array<{
     id: NavPage;
     icon: typeof Layers;
@@ -662,7 +809,12 @@ export function App() {
   return (
     <MotionConfig reducedMotion="user">
       <div className="relative flex h-screen w-screen flex-col overflow-hidden">
-        <Toaster position="bottom-right" richColors closeButton />
+        <Toaster
+          position="bottom-right"
+          richColors
+          closeButton
+          theme={isCurrentlyDark ? "dark" : "light"}
+        />
 
         <TitleBar
           subtitle={`v${appVersion}`}
@@ -782,7 +934,7 @@ export function App() {
                 busy={busy}
                 onViewModeChange={(v) => void handleLibraryViewChange(v)}
                 onSelectMod={(id) => void handleSelectMod(id)}
-                onCloseDetail={() => setActiveModId(null)}
+                onCloseDetail={() => selectMod(null)}
                 onToggleMod={(id, en) => void handleToggleMod(id, en)}
                 onBatchToggle={(ids, en) => void handleBatchToggle(ids, en)}
                 onLockMods={(ids) => void handleLockMods(ids)}
@@ -810,7 +962,7 @@ export function App() {
                 onToggleFavorite={(m) => void handleToggleFavorite(m)}
                 onDownloadFile={(m, f) => void handleMarketplaceDownload(m, f)}
                 onOpenAuth={(site) => setAuthSite(site)}
-                onCacheUpdated={() => void loadSnapshot()}
+                onCacheUpdated={handleCacheUpdated}
               />
             ) : page === "downloads" ? (
               <DownloadsPage
@@ -830,24 +982,30 @@ export function App() {
                 cacheStats={snap.cache_stats}
                 onOpenAuth={(site) => setAuthSite(site)}
                 onLogoutNexus={() =>
-                  void api.logoutNexus().then((s) => {
-                    setSnap(s);
-                    setMarketMemory((prev) => ({ ...prev, fileCache: {} }));
-                    toast.success("已退出 Nexus Mods 账号");
-                  })
+                  void api
+                    .logoutNexus()
+                    .then((s) => {
+                      applyMonotonicSnapshot(s);
+                      setMarketMemory((prev) => ({ ...prev, fileCache: {} }));
+                      toast.success("已退出 Nexus Mods 账号");
+                    })
+                    .catch((e) => toast.error(String(e)))
                 }
                 onLogoutAyaka={() =>
-                  void api.logoutAyaka().then((s) => {
-                    setSnap(s);
-                    setMarketMemory((prev) => ({ ...prev, fileCache: {} }));
-                    toast.success("已退出 AyakaMods 账号");
-                  })
+                  void api
+                    .logoutAyaka()
+                    .then((s) => {
+                      applyMonotonicSnapshot(s);
+                      setMarketMemory((prev) => ({ ...prev, fileCache: {} }));
+                      toast.success("已退出 AyakaMods 账号");
+                    })
+                    .catch((e) => toast.error(String(e)))
                 }
                 onRegisterNxm={() =>
                   void api
                     .registerNxm()
                     .then((s) => {
-                      setSnap(s);
+                      applyMonotonicSnapshot(s);
                       toast.success("已精确绑定 nxm:// 协议到当前 HD2MM");
                     })
                     .catch((e) => toast.error(String(e)))
@@ -913,7 +1071,7 @@ export function App() {
           site={authSite}
           onClose={() => setAuthSite(null)}
           onSuccess={(nextSnap) => {
-            setSnap(nextSnap);
+            applyMonotonicSnapshot(nextSnap);
             setMarketMemory((prev) => ({ ...prev, fileCache: {} }));
           }}
         />

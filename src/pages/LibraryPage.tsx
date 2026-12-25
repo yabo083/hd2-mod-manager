@@ -116,6 +116,7 @@ function ModListRow({
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
           <span
+            title={mod.name}
             className={cn(
               "truncate text-[13.5px] font-medium tracking-[-0.01em]",
               mod.enabled ? "text-[var(--text-primary)]" : "text-[var(--text-secondary)]"
@@ -245,9 +246,16 @@ export function LibraryPage({
   const [orderedMods, setOrderedMods] = useState<ModMeta[]>(mods);
   const dirtyOrderRef = useRef(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  /**
+   * Mirror of the live drag order. `handleDragEndPersist` runs in the same render that the
+   * final `onReorder` fired, so reading React state there would persist an order one frame
+   * stale — the ref is already up to date.
+   */
+  const latestOrderRef = useRef<ModMeta[]>(mods);
 
   useEffect(() => {
     setOrderedMods(mods);
+    latestOrderRef.current = mods;
     dirtyOrderRef.current = false;
   }, [mods]);
 
@@ -322,6 +330,7 @@ export function LibraryPage({
   };
 
   const handleReorderLive = (nextOrder: ModMeta[]) => {
+    latestOrderRef.current = nextOrder;
     setOrderedMods(nextOrder);
     dirtyOrderRef.current = true;
   };
@@ -329,7 +338,7 @@ export function LibraryPage({
   const handleDragEndPersist = () => {
     if (!dirtyOrderRef.current) return;
     dirtyOrderRef.current = false;
-    onReorderMods(orderedMods.map((m) => m.id));
+    onReorderMods(latestOrderRef.current.map((m) => m.id));
   };
 
   const handleMoveEdge = (modId: string, edge: "top" | "bottom") => {

@@ -20,6 +20,9 @@ export function AuthSheet({
   const [ayakaKey, setAyakaKey] = useState("");
   const lastSeenRef = useRef<string>("");
 
+  // Hard ceiling on clipboard polling so a forgotten "watching" session can never run forever.
+  const WATCH_TIMEOUT_MS = 90_000;
+
   useEffect(() => {
     setWatching(false);
     setSubmitting(false);
@@ -29,7 +32,19 @@ export function AuthSheet({
     lastSeenRef.current = "";
   }, [site]);
 
-  // Automatic clipboard polling ONLY while user explicitly launched system browser login
+  // Auto-stop clipboard polling after 90s of no credentials detected.
+  useEffect(() => {
+    if (!site || !watching) return;
+    const timer = window.setTimeout(() => {
+      setWatching(false);
+      toast.info("已停止监听剪贴板：90 秒内未检测到登录凭据，可手动粘贴后点击「验证并登录」");
+    }, WATCH_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [site, watching]);
+
+  // Clipboard polling ONLY while the user explicitly started system-browser login.
+  // SECURITY: a detected credential is NEVER auto-transmitted — it is only pre-filled into the
+  // input so the user has to explicitly confirm with「验证并登录」before it leaves the machine.
   useEffect(() => {
     if (!site || !watching || submitting) return;
     const timer = window.setInterval(async () => {
@@ -40,11 +55,10 @@ export function AuthSheet({
         setWatching(false);
         if (site === "nexus") {
           setNexusKey(detected);
-          await submitNexus(detected);
         } else {
           setAyakaCookie(detected);
-          await submitAyaka("", detected);
         }
+        toast.info("已从剪贴板识别到凭据并自动填入，请确认后点击「验证并登录」");
       } catch {
         // Ignore clipboard transient errors
       }
@@ -62,8 +76,8 @@ export function AuthSheet({
     setWatching(true);
     toast.info(
       site === "nexus"
-        ? "已打开系统浏览器：登录后点击 Personal API Key 旁的复制按钮，程序将自动识别登录"
-        : "已打开系统浏览器：登录完成后复制 Cookie 或整段 Copy as cURL，程序将自动识别登录"
+        ? "已打开系统浏览器：登录后点击 Personal API Key 旁的复制按钮，程序会把凭据填入本窗口，需由你确认后验证"
+        : "已打开系统浏览器：登录完成后复制 Cookie 或整段 Copy as cURL，程序会把凭据填入本窗口，需由你确认后验证"
     );
   };
 
@@ -79,9 +93,12 @@ export function AuthSheet({
       toast.success(
         `Nexus Mods 登录成功：${snap.auth.nexus.username}（${snap.auth.nexus.is_premium ? "Premium" : "Free"}）`
       );
+      setWatching(false);
       onSuccess(snap);
       onClose();
     } catch (e) {
+      // On failure always leave watching mode so polling can never keep running silently.
+      setWatching(false);
       toast.error(`N 网验证失败：${String(e)}`);
     } finally {
       setSubmitting(false);
@@ -99,9 +116,12 @@ export function AuthSheet({
     try {
       const snap = await api.validateAyakaAuth(k, c);
       toast.success(`AyakaMods 登录成功：${snap.auth.ayaka.username}`);
+      setWatching(false);
       onSuccess(snap);
       onClose();
     } catch (e) {
+      // On failure always leave watching mode so polling can never keep running silently.
+      setWatching(false);
       toast.error(`A 网验证失败：${String(e)}`);
     } finally {
       setSubmitting(false);
@@ -112,10 +132,23 @@ export function AuthSheet({
 
   const isNexus = site === "nexus";
 
+  const handleClose = () => {
+    // Always kill clipboard polling and wipe any half-entered credential on close.
+    setWatching(false);
+    setSubmitting(false);
+    setNexusKey("");
+    setAyakaCookie("");
+    setAyakaKey("");
+    lastSeenRef.current = "";
+    onClose();
+  };
+
   return (
     <Modal
       open={!!site}
-      onOpenChange={(open) => !open && onClose()}
+      onOpenChange={(open) => {
+        if (!open) handleClose();
+      }}
       title={isNexus ? "使用系统浏览器登录 Nexus Mods" : "使用系统浏览器登录 AyakaMods"}
       description={
         isNexus
@@ -134,7 +167,7 @@ export function AuthSheet({
               {watching ? (
                 <span className="inline-flex items-center gap-1.5 text-[var(--accent)] font-medium">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  正在监听剪贴板，复制凭据后将自动验证并登录...
+                  正在监听剪贴板（最长 90 秒）：复制凭据后会自动填入下方输入框，需由你确认后验证
                 </span>
               ) : isNexus ? (
                 "点击右侧按钮直达 Nexus API Key 页面，滚到底部点一下 Copy 即可自动导入。"
@@ -143,10 +176,17 @@ export function AuthSheet({
               )}
             </div>
           </div>
-          <Button variant="primary" onClick={() => void openSystemBrowser()}>
-            <ExternalLink className="h-3.5 w-3.5" />
-            打开系统浏览器
-          </Button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {watching && (
+              <Button variant="ghost" size="sm" onClick={() => setWatching(false)}>
+                停止监听
+              </Button>
+            )}
+            <Button variant="primary" onClick={() => void openSystemBrowser()}>
+              <ExternalLink className="h-3.5 w-3.5" />
+              打开系统浏览器
+            </Button>
+          </div>
         </div>
 
         {/* Honest security transparency note for Ayaka */}
@@ -163,10 +203,12 @@ export function AuthSheet({
         {isNexus ? (
           <div className="space-y-2">
             <label className="block text-xs font-medium text-[var(--text-secondary)]">
-              Personal API Key（复制后会自动填入）
+              Personal API Key（从剪贴板识别后会自动填入，需你确认再验证）
             </label>
             <Input
               type="password"
+              autoComplete="off"
+              spellCheck={false}
               value={nexusKey}
               onChange={(e) => setNexusKey(e.target.value)}
               placeholder="粘贴 Nexus Mods Personal API Key..."
@@ -180,6 +222,8 @@ export function AuthSheet({
               </label>
               <Textarea
                 rows={3}
+                autoComplete="off"
+                spellCheck={false}
                 value={ayakaCookie}
                 onChange={(e) => setAyakaCookie(e.target.value)}
                 placeholder="直接粘贴整段 curl 'https://ayakamods.com/...' 或 xf_user=...; xf_session=..."
@@ -191,6 +235,8 @@ export function AuthSheet({
               </label>
               <Input
                 type="password"
+                autoComplete="off"
+                spellCheck={false}
                 value={ayakaKey}
                 onChange={(e) => setAyakaKey(e.target.value)}
                 placeholder="可选：AyakaMods 开发者 API Key"
@@ -200,7 +246,7 @@ export function AuthSheet({
         )}
 
         <div className="flex items-center justify-end gap-2 pt-1">
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" onClick={handleClose}>
             取消
           </Button>
           <Button

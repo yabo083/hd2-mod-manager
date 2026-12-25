@@ -23,7 +23,8 @@ export function ProfilesModal({
   onOpenChange: (open: boolean) => void;
   profiles: ModProfile[];
   onSnapshot: (snap: LibrarySnapshot) => void;
-  onDeployAfterSwitch: () => Promise<void>;
+  /** Deploy the freshly switched loadout; resolves `false` when the sync failed. */
+  onDeployAfterSwitch: () => Promise<boolean>;
 }) {
   const [newName, setNewName] = useState("");
   const [importText, setImportText] = useState("");
@@ -36,12 +37,19 @@ export function ProfilesModal({
       toast.error("请输入配装方案名称");
       return;
     }
+    // Re-use an identically named profile instead of piling up duplicate rows.
+    const key = trimmed.toLowerCase();
+    const existing = profiles.find((p) => p.name.trim().toLowerCase() === key);
     setBusy(true);
     try {
-      const [prof, snap] = await api.saveProfile(trimmed);
+      const [prof, snap] = await api.saveProfile(trimmed, existing?.id ?? null);
       onSnapshot(snap);
       setNewName("");
-      toast.success(`已保存配装方案「${prof.name}」（含 ${prof.enabled_count} 个已启用 Mod）`);
+      if (existing) {
+        toast.success(`已更新配装方案「${prof.name}」（含 ${prof.enabled_count} 个已启用 Mod）`);
+      } else {
+        toast.success(`已保存配装方案「${prof.name}」（含 ${prof.enabled_count} 个已启用 Mod）`);
+      }
     } catch (e) {
       toast.error(String(e));
     } finally {
@@ -55,7 +63,9 @@ export function ProfilesModal({
       const [, snap] = await api.switchProfile(prof.id);
       onSnapshot(snap);
       if (autoDeploy) {
-        await onDeployAfterSwitch();
+        const ok = await onDeployAfterSwitch();
+        // Only dismiss on success — on failure the user stays here to retry / diagnose.
+        if (!ok) return;
       } else {
         toast.success(`已切换至「${prof.name}」（待同步到游戏）`);
       }
@@ -68,12 +78,15 @@ export function ProfilesModal({
   };
 
   const handleDelete = async (prof: ModProfile) => {
+    setBusy(true);
     try {
       const snap = await api.deleteProfile(prof.id);
       onSnapshot(snap);
       toast.success(`已删除方案「${prof.name}」`);
     } catch (e) {
       toast.error(String(e));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -173,6 +186,7 @@ export function ProfilesModal({
                   <Button
                     variant="ghost"
                     size="icon"
+                    disabled={busy}
                     onClick={() => void handleDelete(p)}
                     title="删除方案"
                   >

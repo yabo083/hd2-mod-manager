@@ -39,7 +39,13 @@ function SettingRow({
         </div>
         <div className="min-w-0">
           <div className="text-[13.5px] font-medium text-[var(--text-primary)]">{title}</div>
-          <div className="mt-0.5 truncate text-xs text-[var(--text-secondary)]">{description}</div>
+          {/* Global `user-select: none` blocks copying paths — re-enable selection here. */}
+          <div
+            title={description}
+            className="mt-0.5 truncate text-xs text-[var(--text-secondary)] select-text cursor-text"
+          >
+            {description}
+          </div>
         </div>
       </div>
       <div className="flex shrink-0 items-center gap-2">{right}</div>
@@ -153,7 +159,7 @@ export function SettingsPage({
               description={
                 ayakaLogged
                   ? `已登录：${auth.ayaka.username}（支持应用内一键直下并自动入库，完全不经浏览器）`
-                  : "使用系统浏览器登录，支持自动识别剪贴板 Cookie / Copy as cURL"
+                  : "使用系统浏览器登录，支持从剪贴板提取 Cookie / Copy as cURL 并自动填入（需确认后验证）"
               }
               right={
                 <>
