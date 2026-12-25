@@ -2,6 +2,7 @@ pub mod agent;
 pub mod auth;
 pub mod config;
 pub mod deploy;
+pub mod exporter;
 pub mod favorites;
 pub mod image_cache;
 pub mod importer;

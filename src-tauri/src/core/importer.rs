@@ -162,14 +162,13 @@ pub fn import_mod(
     )
 }
 
-pub fn import_mod_with_limits(
+/// Import either a standard single Mod archive/folder OR an HD2MM batch bundle archive/folder
+/// containing `hd2mm_bundle.json` (importing every listed Mod subfolder in one shot).
+pub fn import_mods_or_bundle(
     paths: &AppPaths,
     source_path: &Path,
     category: &str,
-    max_entries: usize,
-    max_file_bytes: u64,
-    max_total_bytes: u64,
-) -> Result<ImportResult, String> {
+) -> Result<Vec<ImportResult>, String> {
     if !source_path.exists() {
         return Err(format!("导入源不存在：{}", source_path.display()));
     }
@@ -178,14 +177,84 @@ pub fn import_mod_with_limits(
     let (work_raw, _extract_guard) = prepare_source(
         paths,
         source_path,
-        max_entries,
-        max_file_bytes,
-        max_total_bytes,
+        MAX_ARCHIVE_ENTRIES,
+        MAX_ARCHIVE_FILE_BYTES,
+        MAX_ARCHIVE_TOTAL_BYTES,
     )?;
-
     let work_root = unwrap_single_folder(&work_raw);
-    let manifest_val = load_manifest(&work_root);
+    let bundle_path = work_root.join(crate::core::exporter::BUNDLE_MANIFEST_FILE);
 
+    if bundle_path.is_file() {
+        const MAX_BUNDLE_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+        const MAX_BUNDLE_MODS: usize = 256;
+
+        let mut f = File::open(&bundle_path)
+            .map_err(|e| format!("读取合集清单失败：{e}"))?;
+        let mut raw_bytes = Vec::new();
+        f.by_ref()
+            .take(MAX_BUNDLE_MANIFEST_BYTES + 1)
+            .read_to_end(&mut raw_bytes)
+            .map_err(|e| format!("读取合集清单失败：{e}"))?;
+        if raw_bytes.len() as u64 > MAX_BUNDLE_MANIFEST_BYTES {
+            return Err("安全拦截：合集清单体积超出安全上限（4 MB）".to_string());
+        }
+        let raw = String::from_utf8(raw_bytes)
+            .map_err(|e| format!("合集清单不是有效 UTF-8：{e}"))?;
+        let bundle: crate::core::exporter::BundleManifest =
+            serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+                .map_err(|e| format!("解析合集清单失败：{e}"))?;
+        if bundle.format != "hd2mm_bundle" || bundle.version != 1 || bundle.mods.is_empty() {
+            return Err("无效或不受支持的 HD2MM 合集压缩包清单".to_string());
+        }
+        if bundle.mods.len() > MAX_BUNDLE_MODS {
+            return Err(format!(
+                "安全拦截：合集内 Mod 数量 ({}) 超过安全上限 ({MAX_BUNDLE_MODS})",
+                bundle.mods.len()
+            ));
+        }
+
+        let mut seen_folders: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        let mut results = Vec::with_capacity(bundle.mods.len());
+        for entry in &bundle.mods {
+            let safe_folder = safety::safe_rel_path(&entry.folder)?;
+            let mod_src = safety::resolve_within(&work_root, &safe_folder.to_string_lossy())?;
+            if !mod_src.is_dir() {
+                return Err(format!("合集内缺少 Mod 目录：{}", entry.folder));
+            }
+            if !seen_folders.insert(mod_src.clone()) {
+                return Err(format!("安全拦截：合集清单包含重复引用的目录：{}", entry.folder));
+            }
+            let cat = if !category.is_empty() {
+                category
+            } else {
+                entry.category.as_str()
+            };
+            results.push(import_mod(paths, &mod_src, cat)?);
+        }
+        return Ok(results);
+    }
+
+    // Standard single Mod (reuse already-extracted `work_root` when archive, or `source_path`
+    // for original fallback filename stem).
+    if source_path.is_dir() {
+        Ok(vec![import_mod(paths, source_path, category)?])
+    } else {
+        Ok(vec![import_mod_from_extracted(
+            paths,
+            source_path,
+            &work_root,
+            category,
+        )?])
+    }
+}
+
+fn import_mod_from_extracted(
+    paths: &AppPaths,
+    source_path: &Path,
+    work_root: &Path,
+    category: &str,
+) -> Result<ImportResult, String> {
+    let manifest_val = load_manifest(work_root);
     let fallback_name = source_path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -231,8 +300,6 @@ pub fn import_mod_with_limits(
             )
         };
 
-    // Build all payloads, images, and options into an isolated staging dir first.
-    // On any failure, the existing mod directory remains completely untouched.
     let stage_path = paths
         .temp_dir()
         .join(format!("stage_{}", Uuid::new_v4().simple()));
@@ -248,7 +315,7 @@ pub fn import_mod_with_limits(
                     let safe_rel = safety::safe_rel_path(&rel_inc)?;
                     let raw_cand = work_root.join(&safe_rel);
                     if raw_cand.exists() || std::fs::symlink_metadata(&raw_cand).is_ok() {
-                        let src_inc = safety::resolve_within(&work_root, &rel_inc)?;
+                        let src_inc = safety::resolve_within(work_root, &rel_inc)?;
                         let dst_inc = stage_path.join("payloads").join(&cid);
                         copy_payload(&src_inc, &dst_inc)?;
                     }
@@ -257,25 +324,24 @@ pub fn import_mod_with_limits(
             }
             gs
         } else {
-            import_as_default_option(&stage_path, &work_root)?
+            import_as_default_option(&stage_path, work_root)?
         }
     } else {
-        let opt_dirs = find_option_directories(&work_root);
+        let opt_dirs = find_option_directories(work_root);
         if opt_dirs.len() >= 2 {
             import_directory_options(&stage_path, &opt_dirs)?
         } else {
-            import_as_default_option(&stage_path, &work_root)?
+            import_as_default_option(&stage_path, work_root)?
         }
     };
 
     if !old_groups.is_empty() {
         restore_option_selection(&mut groups, &old_groups);
     }
-    copy_option_images(&stage_path, &work_root, &mut groups);
-    let preview_rel = copy_preview(&stage_path, &work_root, &manifest_icon);
+    copy_option_images(&stage_path, work_root, &mut groups);
+    let preview_rel = copy_preview(&stage_path, work_root, &manifest_icon);
     let opt_count = options::count_choices(&groups);
 
-    // Commit staged contents into final mod_dir transactionally.
     let meta = ModMeta {
         id: mod_id.clone(),
         guid,
@@ -301,7 +367,6 @@ pub fn import_mod_with_limits(
         if std::fs::rename(&stage_path, &mod_dir).is_ok() {
             stage_guard.disarm();
         } else {
-            // Fallback across volumes/locks: copy staged tree into mod_dir
             std::fs::create_dir_all(&mod_dir).map_err(|e| e.to_string())?;
             copy_dir_tree(&stage_path, &mod_dir)?;
         }
@@ -333,8 +398,6 @@ pub fn import_mod_with_limits(
             copy_dir_tree(&stage_imgs, &mod_dir.join("images"))?;
         }
 
-        // Write options.yml & mod.yml BEFORE committing backup deletion; if either fails,
-        // SwapRollbackGuard::drop automatically restores the original payloads/ and images/.
         options::save_groups(paths, &mod_id, &groups)?;
         repository::save_meta(&meta)?;
 
@@ -348,6 +411,31 @@ pub fn import_mod_with_limits(
         updated_existing,
         option_count: opt_count,
     })
+}
+
+pub fn import_mod_with_limits(
+    paths: &AppPaths,
+    source_path: &Path,
+    category: &str,
+    max_entries: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<ImportResult, String> {
+    if !source_path.exists() {
+        return Err(format!("导入源不存在：{}", source_path.display()));
+    }
+    paths.ensure_runtime_dirs().map_err(|e| e.to_string())?;
+
+    let (work_raw, _extract_guard) = prepare_source(
+        paths,
+        source_path,
+        max_entries,
+        max_file_bytes,
+        max_total_bytes,
+    )?;
+
+    let work_root = unwrap_single_folder(&work_raw);
+    import_mod_from_extracted(paths, source_path, &work_root, category)
 }
 
 fn copy_dir_tree(src: &Path, dst: &Path) -> Result<(), String> {

@@ -13,6 +13,7 @@ use crate::core::agent;
 use crate::core::auth::{self, AuthStatusBundle, AyakaAuth, NexusAuth};
 use crate::core::config;
 use crate::core::deploy;
+use crate::core::exporter::{self, ExportOutputMode, ExportPayloadMode, ExportResult};
 use crate::core::favorites;
 use crate::core::image_cache::ImageCacheService;
 use crate::core::importer;
@@ -338,12 +339,34 @@ async fn import_local_mods(
     let results = with_write_lock_blocking(&state, move |paths| {
         let mut out = Vec::new();
         for sp in source_paths {
-            out.push(importer::import_mod(&paths, &PathBuf::from(sp), "")?);
+            let batch = importer::import_mods_or_bundle(&paths, &PathBuf::from(sp), "")?;
+            out.extend(batch);
         }
         Ok(out)
     })
     .await?;
     Ok((results, build_snapshot_async(&state).await?))
+}
+
+#[tauri::command]
+async fn export_mods(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mod_ids: Vec<String>,
+    dest_path: String,
+    output_mode: String,
+    payload_mode: String,
+) -> Result<ExportResult, String> {
+    let out_mode = ExportOutputMode::parse(&output_mode)?;
+    let pay_mode = ExportPayloadMode::parse(&payload_mode)?;
+    let dest = PathBuf::from(dest_path.trim());
+    let app_prog = app.clone();
+    with_write_lock_blocking(&state, move |paths| {
+        exporter::export_mods(&paths, &mod_ids, &dest, out_mode, pay_mode, move |ev| {
+            let _ = app_prog.emit("export-progress", ev);
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1158,6 +1181,7 @@ pub fn run() {
             deploy_mods,
             purge_mods,
             import_local_mods,
+            export_mods,
             set_install_dir,
             update_settings,
             refresh_war_status,
@@ -2325,5 +2349,297 @@ mod tests {
         assert!(updater::recover_relocated_exe(&exe_path, &[tmp.path().to_path_buf()]));
         assert_eq!(std::fs::read(&exe_path).unwrap(), b"ORIGINAL_BINARY");
         assert!(!relocated.exists());
+    }
+
+    #[test]
+    fn test_export_single_selected_separate_and_bundle_roundtrip() {
+        let tmp = tempdir().unwrap();
+        let src_paths = AppPaths::new(tmp.path().join("HD2MM_SRC"));
+        src_paths.ensure_runtime_dirs().unwrap();
+
+        // Create Mod A (multi-option with cover + option image) and Mod B (simple flat mod)
+        let mod_a_dir = src_paths.mods_dir().join("mod_a");
+        std::fs::create_dir_all(mod_a_dir.join("payloads").join("opt_2k")).unwrap();
+        std::fs::create_dir_all(mod_a_dir.join("payloads").join("opt_4k")).unwrap();
+        std::fs::create_dir_all(mod_a_dir.join("images")).unwrap();
+        std::fs::write(
+            mod_a_dir.join("payloads").join("opt_2k").join("9ba626afa44a3aa3.patch_0"),
+            b"PATCH_2K",
+        )
+        .unwrap();
+        std::fs::write(
+            mod_a_dir.join("payloads").join("opt_4k").join("9ba626afa44a3aa3.patch_0"),
+            b"PATCH_4K",
+        )
+        .unwrap();
+        std::fs::write(mod_a_dir.join("images").join("preview.png"), b"PNG_COVER").unwrap();
+        std::fs::write(mod_a_dir.join("images").join("opt2k.jpg"), b"JPG_OPT").unwrap();
+        repository::save_meta(&ModMeta {
+            id: "mod_a".into(),
+            guid: String::new(),
+            name: "Armor Pack: Ultra".into(),
+            author: "Tester".into(),
+            link: "https://example.com/mod-a".into(),
+            order: 0,
+            enabled: true,
+            description: "Multi-option armor mod".into(),
+            category: "Armor".into(),
+            preview: Some("images/preview.png".into()),
+            mod_dir: mod_a_dir.to_string_lossy().to_string(),
+            preview_abs: None,
+            payload_mtime: 0.0,
+            total_bytes: 0,
+            is_locked: false,
+            conflict_count: 0,
+            option_count: 2,
+        })
+        .unwrap();
+        options::save_groups(
+            &src_paths,
+            "mod_a",
+            &[OptionGroup {
+                id: "tex".into(),
+                name: "Texture Quality".into(),
+                description: "Choose resolution".into(),
+                image: None,
+                multiple: false,
+                choices: vec![
+                    OptionChoice {
+                        id: "opt_2k".into(),
+                        name: "2K".into(),
+                        description: "Balanced".into(),
+                        image: Some("images/opt2k.jpg".into()),
+                        payload: Some("payloads\\opt_2k".into()),
+                        selected: true,
+                        children: vec![],
+                    },
+                    OptionChoice {
+                        id: "opt_4k".into(),
+                        name: "4K".into(),
+                        description: "Sharp".into(),
+                        image: None,
+                        payload: Some("payloads\\opt_4k".into()),
+                        selected: false,
+                        children: vec![],
+                    },
+                ],
+            }],
+        )
+        .unwrap();
+
+        let mod_b_dir = src_paths.mods_dir().join("mod_b");
+        std::fs::create_dir_all(mod_b_dir.join("payloads").join("default")).unwrap();
+        std::fs::write(
+            mod_b_dir.join("payloads").join("default").join("aabbccddeeff0011.patch_0"),
+            b"VOICE_MOD",
+        )
+        .unwrap();
+        repository::save_meta(&ModMeta {
+            id: "mod_b".into(),
+            guid: "11111111-2222-4333-8444-555555555555".into(),
+            name: "Voice Pack".into(),
+            author: "Audio".into(),
+            link: String::new(),
+            order: 1,
+            enabled: true,
+            description: "Simple voice mod".into(),
+            category: "Audio".into(),
+            preview: None,
+            mod_dir: mod_b_dir.to_string_lossy().to_string(),
+            preview_abs: None,
+            payload_mtime: 0.0,
+            total_bytes: 0,
+            is_locked: false,
+            conflict_count: 0,
+            option_count: 1,
+        })
+        .unwrap();
+
+        // 1. Single Mod full `.zip` export -> manifest.json has valid RFC-4122 Guid, Version=1, Include array
+        let single_zip = tmp.path().join("mod_a_full.zip");
+        let res_full = exporter::export_mods(
+            &src_paths,
+            &["mod_a".into()],
+            &single_zip,
+            ExportOutputMode::Zip,
+            ExportPayloadMode::Full,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(res_full.exported_count, 1);
+        assert!(single_zip.is_file());
+
+        {
+            let mut za = zip::ZipArchive::new(std::fs::File::open(&single_zip).unwrap()).unwrap();
+            let mut mraw = String::new();
+            std::io::Read::read_to_string(&mut za.by_name("manifest.json").unwrap(), &mut mraw)
+                .unwrap();
+            let mv: serde_json::Value = serde_json::from_str(&mraw).unwrap();
+            assert_eq!(mv["Version"], 1);
+            assert!(uuid::Uuid::parse_str(mv["Guid"].as_str().unwrap()).is_ok());
+            assert_eq!(mv["Name"], "Armor Pack: Ultra");
+            assert_eq!(mv["IconPath"], "icon.png");
+            let subs = mv["Options"][0]["SubOptions"].as_array().unwrap();
+            assert_eq!(subs.len(), 2);
+            assert!(subs[0]["Include"].is_array());
+        }
+
+        // Round-trip into a fresh HD2MM workspace preserves metadata, cover & both options
+        let dst_paths = AppPaths::new(tmp.path().join("HD2MM_DST"));
+        dst_paths.ensure_runtime_dirs().unwrap();
+        let imp_a = importer::import_mod(&dst_paths, &single_zip, "Armor").unwrap();
+        assert_eq!(imp_a.mod_name, "Armor Pack: Ultra");
+        assert_eq!(imp_a.option_count, 2);
+        let imported_a = repository::get_mod(&dst_paths, &imp_a.mod_id).unwrap();
+        assert!(imported_a.preview_abs.is_some());
+
+        // 2. Single Mod `Selected` mode exports ONLY the active 2K patch flattened at root
+        let selected_zip = tmp.path().join("mod_a_selected.zip");
+        exporter::export_mods(
+            &src_paths,
+            &["mod_a".into()],
+            &selected_zip,
+            ExportOutputMode::Zip,
+            ExportPayloadMode::Selected,
+            |_| {},
+        )
+        .unwrap();
+        {
+            let mut za = zip::ZipArchive::new(std::fs::File::open(&selected_zip).unwrap()).unwrap();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(
+                &mut za.by_name("9ba626afa44a3aa3.patch_0").unwrap(),
+                &mut buf,
+            )
+            .unwrap();
+            assert_eq!(buf, b"PATCH_2K");
+        }
+
+        // 3. Batch `SeparateZips` exports two independent `.zip` archives into a directory
+        let sep_dir = tmp.path().join("separate_out");
+        let res_sep = exporter::export_mods(
+            &src_paths,
+            &["mod_a".into(), "mod_b".into()],
+            &sep_dir,
+            ExportOutputMode::SeparateZips,
+            ExportPayloadMode::Full,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(res_sep.exported_count, 2);
+        assert_eq!(res_sep.output_paths.len(), 2);
+        assert!(PathBuf::from(&res_sep.output_paths[0]).is_file());
+        assert!(PathBuf::from(&res_sep.output_paths[1]).is_file());
+
+        // 4. Batch `BundleZip` exports single archive with `hd2mm_bundle.json` and round-trips via `import_mods_or_bundle`
+        let bundle_zip = tmp.path().join("my_pack.zip");
+        let res_bundle = exporter::export_mods(
+            &src_paths,
+            &["mod_a".into(), "mod_b".into()],
+            &bundle_zip,
+            ExportOutputMode::BundleZip,
+            ExportPayloadMode::Full,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(res_bundle.exported_count, 2);
+        assert!(bundle_zip.is_file());
+
+        let dst_bundle = AppPaths::new(tmp.path().join("HD2MM_BUNDLE_DST"));
+        dst_bundle.ensure_runtime_dirs().unwrap();
+        let imported_all = importer::import_mods_or_bundle(&dst_bundle, &bundle_zip, "").unwrap();
+        assert_eq!(imported_all.len(), 2);
+        let listed = repository::list_mods(&dst_bundle);
+        assert_eq!(listed.len(), 2);
+
+        // 5. Direct file payload root (not directory) + canonical UUID normalization (`urn:uuid:...`)
+        let mod_c_dir = src_paths.mods_dir().join("mod_c");
+        std::fs::create_dir_all(mod_c_dir.join("payloads")).unwrap();
+        std::fs::write(
+            mod_c_dir.join("payloads").join("0123456789abcdef.patch_0"),
+            b"FILE_PAYLOAD",
+        )
+        .unwrap();
+        repository::save_meta(&ModMeta {
+            id: "mod_c".into(),
+            guid: "urn:uuid:11111111-2222-4333-8444-555555555555".into(),
+            name: "Single File Payload Mod".into(),
+            author: String::new(),
+            link: String::new(),
+            order: 2,
+            enabled: true,
+            description: String::new(),
+            category: String::new(),
+            preview: None,
+            mod_dir: mod_c_dir.to_string_lossy().to_string(),
+            preview_abs: None,
+            payload_mtime: 0.0,
+            total_bytes: 0,
+            is_locked: false,
+            conflict_count: 0,
+            option_count: 1,
+        })
+        .unwrap();
+        options::save_groups(
+            &src_paths,
+            "mod_c",
+            &[OptionGroup {
+                id: "default_group".into(),
+                name: "Default".into(),
+                description: String::new(),
+                image: None,
+                multiple: false,
+                choices: vec![OptionChoice {
+                    id: "default".into(),
+                    name: "Default".into(),
+                    description: String::new(),
+                    image: None,
+                    payload: Some("payloads\\0123456789abcdef.patch_0".into()),
+                    selected: true,
+                    children: vec![],
+                }],
+            }],
+        )
+        .unwrap();
+        let file_zip = tmp.path().join("mod_c_file.zip");
+        exporter::export_mods(
+            &src_paths,
+            &["mod_c".into()],
+            &file_zip,
+            ExportOutputMode::Zip,
+            ExportPayloadMode::Full,
+            |_| {},
+        )
+        .unwrap();
+        {
+            let mut za = zip::ZipArchive::new(std::fs::File::open(&file_zip).unwrap()).unwrap();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(
+                &mut za.by_name("0123456789abcdef.patch_0").unwrap(),
+                &mut buf,
+            )
+            .unwrap();
+            assert_eq!(buf, b"FILE_PAYLOAD");
+            let mut mraw = String::new();
+            std::io::Read::read_to_string(&mut za.by_name("manifest.json").unwrap(), &mut mraw)
+                .unwrap();
+            let mv: serde_json::Value = serde_json::from_str(&mraw).unwrap();
+            assert_eq!(mv["Guid"], "11111111-2222-4333-8444-555555555555");
+        }
+
+        // 6. Malicious bundle with duplicate folder amplification is rejected cleanly
+        let dup_bundle_dir = tmp.path().join("dup_bundle");
+        std::fs::create_dir_all(dup_bundle_dir.join("m1")).unwrap();
+        std::fs::write(
+            dup_bundle_dir.join("m1").join("9ba626afa44a3aa3.patch_0"),
+            b"X",
+        )
+        .unwrap();
+        std::fs::write(
+            dup_bundle_dir.join("hd2mm_bundle.json"),
+            r#"{"format":"hd2mm_bundle","version":1,"exported_at":"2026-01-01T00:00:00Z","payload_mode":"full","mods":[{"folder":"m1","name":"A","guid":"","category":"","enabled":true,"order":0},{"folder":"m1","name":"A2","guid":"","category":"","enabled":true,"order":1}]}"#,
+        )
+        .unwrap();
+        assert!(importer::import_mods_or_bundle(&dst_bundle, &dup_bundle_dir, "").is_err());
     }
 }

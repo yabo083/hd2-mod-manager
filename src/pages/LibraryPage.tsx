@@ -21,6 +21,7 @@ import {
   Sparkles,
   Trash2,
   Unlock,
+  Upload,
 } from "lucide-react";
 import { AnimatePresence, Reorder, motion, useDragControls } from "motion/react";
 import { toast } from "sonner";
@@ -228,6 +229,7 @@ export function LibraryPage({
   onPurge,
   onImportFiles,
   onImportFolder,
+  onExportMods,
   onOpenDir,
   onOpenLink,
   onOpenProfiles,
@@ -261,6 +263,7 @@ export function LibraryPage({
   onPurge: () => void;
   onImportFiles: () => void;
   onImportFolder: () => void;
+  onExportMods: (mods: ModMeta[]) => void;
   onOpenDir: (path: string) => void;
   onOpenLink: (url: string) => void;
   onOpenProfiles: () => void;
@@ -464,6 +467,23 @@ export function LibraryPage({
               },
             ]
           : []),
+      {
+        id: "mod:export",
+        slot: "secondary",
+        label: batchTargets
+          ? t("ctx.modExportBatch", { count: batchTargets.length })
+          : t("ctx.modExport"),
+        icon: <Upload className="h-3.5 w-3.5" />,
+        onSelect: () => {
+          if (batchTargets) {
+            const selectedSet = new Set(batchTargets);
+            const list = orderedMods.filter((m) => selectedSet.has(m.id));
+            if (list.length > 0) onExportMods(list);
+          } else {
+            onExportMods([mod]);
+          }
+        },
+      },
       {
         id: "mod:open-dir",
         slot: "navigation",
@@ -696,6 +716,17 @@ export function LibraryPage({
                   <Unlock className="h-3 w-3" />
                   {t("library.unlock")}
                 </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    const list = orderedMods.filter((m) => selectedIds.has(m.id));
+                    if (list.length > 0) onExportMods(list);
+                  }}
+                >
+                  <Upload className="h-3 w-3" />
+                  {t("library.export")}
+                </Button>
               </div>
             ) : (
               <>
@@ -914,6 +945,7 @@ export function LibraryPage({
           onSaveMeta={onSaveModMeta}
           onSaveOptions={onSaveModOptions}
           onDelete={onDeleteMod}
+          onExport={(m) => onExportMods([m])}
           onOpenDir={onOpenDir}
           onOpenLink={onOpenLink}
           onJumpToMod={handleJumpToMod}

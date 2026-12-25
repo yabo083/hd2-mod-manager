@@ -49,6 +49,7 @@ import { AuthSheet } from "@/components/AuthSheet";
 import { CommandPalette } from "@/components/CommandPalette";
 import { ProfilesModal } from "@/components/ProfilesModal";
 import { CrashBisectModal } from "@/components/CrashBisectModal";
+import { ExportModsModal } from "@/components/ExportModsModal";
 import { LibraryPage } from "@/pages/LibraryPage";
 import {
   MarketplacePage,
@@ -77,6 +78,7 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [profilesOpen, setProfilesOpen] = useState(false);
   const [bisectOpen, setBisectOpen] = useState(false);
+  const [exportModsTarget, setExportModsTarget] = useState<ModMeta[] | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -1201,6 +1203,7 @@ export function App() {
                 onPurge={() => void handlePurge()}
                 onImportFiles={() => void handleImportFiles()}
                 onImportFolder={() => void handleImportFolder()}
+                onExportMods={(targets) => setExportModsTarget(targets)}
                 onOpenDir={(p) => void api.openLocalDir(p).catch((e) => toast.error(String(e)))}
                 onOpenLink={(u) => void api.openExternalUrl(u).catch((e) => toast.error(String(e)))}
                 onOpenProfiles={() => setProfilesOpen(true)}
@@ -1529,6 +1532,11 @@ export function App() {
             </Button>
           </div>
         </Modal>
+
+        <ExportModsModal
+          mods={exportModsTarget}
+          onClose={() => setExportModsTarget(null)}
+        />
 
         <Modal
           open={warOpen}

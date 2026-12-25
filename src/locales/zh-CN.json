@@ -59,6 +59,7 @@
     "disable": "禁用",
     "lock": "锁定联动",
     "unlock": "解锁",
+    "export": "导出",
     "dirUnset": "未配置目录",
     "modeHardlink": "NTFS 硬链接",
     "modeCopy": "跨盘复制",
@@ -101,6 +102,7 @@
     "moveBottom": "置底",
     "moveBottomTitle": "移至加载顺序最底（最高覆盖优先级）",
     "openDir": "打开目录",
+    "exportMod": "导出",
     "deleteMod": "删除"
   },
   "ctx": {
@@ -123,6 +125,8 @@
     "modMoveBottom": "移至加载顺序最底（最高优先）",
     "modUnlock": "解除联动锁定",
     "modLockBatch": "锁定已选 {{count}} 个 Mod 联动",
+    "modExport": "导出 Mod...",
+    "modExportBatch": "批量导出选中 Mod ({{count}})...",
     "modOpenDir": "打开 Mod 本地目录",
     "modOpenLink": "在系统浏览器打开来源页",
     "modCopyName": "复制 Mod 名称",
@@ -223,5 +227,29 @@
   "drop": {
     "title": "松开即可导入 Mod",
     "desc": "支持 .zip / .7z / .rar 压缩包或文件夹，将自动复制到本地 Mod 库"
+  },
+  "export": {
+    "singleTitle": "导出 Mod",
+    "batchTitle": "批量导出 {{count}} 个 Mod",
+    "subtitle": "生成标准 manifest.json 格式，可直接用于 HD2MM、Arsenal 等同类加载器",
+    "summary": "已选 {{count}} 个 Mod · 约 {{size}}",
+    "outputModeLabel": "导出格式",
+    "modeZipTitle": "标准压缩包 (.zip)",
+    "modeZipDesc": "单个可直接分享或拖入同类加载器导入的 .zip 包",
+    "modeFolderTitle": "解压文件夹",
+    "modeFolderDesc": "在目标目录生成包含 manifest.json 与文件的独立文件夹",
+    "modeSeparateTitle": "批量独立压缩包 (.zip × {{count}})",
+    "modeSeparateDesc": "每个 Mod 生成一个独立 .zip，可直接给任意兼容加载器逐个导入",
+    "modeBundleTitle": "合集压缩包 (单个 .zip)",
+    "modeBundleDesc": "打包为单个合集 .zip：拖入 HD2MM 可一键全部导入，解压后各子文件夹亦可被其他加载器直接使用",
+    "payloadModeLabel": "包含内容",
+    "payloadFull": "完整包（全部选项与封面）",
+    "payloadSelected": "仅当前已选选项（轻量化）",
+    "actionStart": "选择位置并导出",
+    "exporting": "正在导出...",
+    "successSingle": "已导出「{{name}}」",
+    "successBatch": "已成功导出 {{count}} 个 Mod（{{files}} 个文件，{{size}}）",
+    "copyPath": "复制路径",
+    "pathCopied": "已复制导出路径"
   }
 }

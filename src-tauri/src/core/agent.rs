@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 use crate::core::config;
 use crate::core::deploy;
+use crate::core::exporter;
 use crate::core::locks;
 use crate::core::paths::AppPaths;
 use crate::core::profiles;
@@ -135,7 +136,7 @@ pub fn run_cli(paths: &AppPaths, args: &[String]) -> i32 {
 fn dispatch_cli(paths: &AppPaths, args: &[String]) -> Result<Value, String> {
     let Some(cmd) = args.first().map(String::as_str) else {
         return Err(
-            "用法: hd2mm --cli <status|list|conflicts|toggle|deploy|purge|profile|loadout>"
+            "用法: hd2mm --cli <status|list|conflicts|toggle|deploy|purge|profile|loadout|export>"
                 .to_string(),
         );
     };
@@ -203,6 +204,48 @@ fn dispatch_cli(paths: &AppPaths, args: &[String]) -> Result<Value, String> {
             }
             _ => Err("用法: hd2mm --cli loadout <export|import <path>>".into()),
         },
+        "export" => {
+            let mut dest = None;
+            let mut output_mode = "zip".to_string();
+            let mut payload_mode = "full".to_string();
+            let mut mod_ids: Vec<String> = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--dest" | "-o" => {
+                        i += 1;
+                        dest = args.get(i).cloned();
+                    }
+                    "--mode" => {
+                        i += 1;
+                        if let Some(m) = args.get(i) {
+                            output_mode = m.clone();
+                        }
+                    }
+                    "--payload" => {
+                        i += 1;
+                        if let Some(p) = args.get(i) {
+                            payload_mode = p.clone();
+                        }
+                    }
+                    other => mod_ids.push(other.to_string()),
+                }
+                i += 1;
+            }
+            let dest_path = dest.ok_or_else(|| {
+                "用法: hd2mm --cli export <mod_id...> --dest <path> [--mode zip|folder|separate_zips|bundle_zip] [--payload full|selected]".to_string()
+            })?;
+            call_tool(
+                paths,
+                "hd2mm_export_mods",
+                &json!({
+                    "mod_ids": mod_ids,
+                    "dest_path": dest_path,
+                    "output_mode": output_mode,
+                    "payload_mode": payload_mode
+                }),
+            )
+        }
         other => Err(format!("未知子命令：{other}")),
     }
 }
@@ -409,6 +452,7 @@ fn is_known_tool(name: &str) -> bool {
             | "hd2mm_list_profiles"
             | "hd2mm_switch_profile"
             | "hd2mm_export_loadout"
+            | "hd2mm_export_mods"
     )
 }
 
@@ -504,6 +548,21 @@ fn mcp_tool_definitions() -> Value {
             "name": "hd2mm_export_loadout",
             "description": "Export current enabled mod loadout (order, links, selected options) as a structured JSON document.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "hd2mm_export_mods",
+            "description": "Export one or more installed mods as standard HD2 mod loader packages (single zip, folder, batch separate zips, or a single bundle zip with manifest.json).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mod_ids": { "type": "array", "items": { "type": "string" } },
+                    "dest_path": { "type": "string", "description": "Target .zip file path (for zip/bundle_zip) or target directory path (for folder/separate_zips)." },
+                    "output_mode": { "type": "string", "enum": ["zip", "folder", "separate_zips", "bundle_zip"] },
+                    "payload_mode": { "type": "string", "enum": ["full", "selected"] }
+                },
+                "required": ["mod_ids", "dest_path", "output_mode"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -744,6 +803,49 @@ fn call_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Value, String
         "hd2mm_export_loadout" => {
             let raw = profiles::export_loadout_json(paths)?;
             serde_json::from_str(&raw).map_err(|e| e.to_string())
+        }
+        "hd2mm_export_mods" => {
+            let arr = args
+                .get("mod_ids")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "mod_ids 必须是非空字符串数组".to_string())?;
+            let mut ids = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "mod_ids 中包含非字符串或空项".to_string())?;
+                safety::validate_mod_id(s)?;
+                ids.push(s.to_string());
+            }
+            let dest = args
+                .get("dest_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "缺少 dest_path".to_string())?;
+            let out_mode = exporter::ExportOutputMode::parse(
+                args.get("output_mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("zip"),
+            )?;
+            let pay_mode = exporter::ExportPayloadMode::parse(
+                args.get("payload_mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("full"),
+            )?;
+            let res = with_agent_lock(paths, || {
+                exporter::export_mods(
+                    paths,
+                    &ids,
+                    std::path::Path::new(dest),
+                    out_mode,
+                    pay_mode,
+                    |_| {},
+                )
+            })?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
         }
         other => Err(format!("未知工具：{other}")),
     }
