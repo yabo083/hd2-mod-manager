@@ -2642,4 +2642,41 @@ mod tests {
         .unwrap();
         assert!(importer::import_mods_or_bundle(&dst_bundle, &dup_bundle_dir, "").is_err());
     }
+
+    #[test]
+    fn test_importer_rejects_empty_or_external_tool_archives() {
+        use std::io::Write;
+
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        paths.ensure_runtime_dirs().unwrap();
+
+        // 1. Archive containing an external tool (.exe) without any *.patch_* files
+        let tool_zip = tmp.path().join("HD2LobbyBrowser.zip");
+        {
+            let f = std::fs::File::create(&tool_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("HD2LobbyBrowser/HD2LobbyBrowser.exe", opts).unwrap();
+            zw.write_all(b"MZ_FAKE_TOOL").unwrap();
+            zw.finish().unwrap();
+        }
+        let err = importer::import_mod(&paths, &tool_zip, "").unwrap_err();
+        assert!(err.contains("HD2LobbyBrowser.exe"), "unexpected error: {err}");
+        assert!(repository::list_mods(&paths).is_empty(), "must not leave empty shell mod dir");
+
+        // 2. Archive containing only a README (no patches and no tools)
+        let empty_zip = tmp.path().join("readme_only.zip");
+        {
+            let f = std::fs::File::create(&empty_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("README.txt", opts).unwrap();
+            zw.write_all(b"hello").unwrap();
+            zw.finish().unwrap();
+        }
+        let err2 = importer::import_mod(&paths, &empty_zip, "").unwrap_err();
+        assert!(err2.contains("空壳"), "unexpected error: {err2}");
+        assert!(repository::list_mods(&paths).is_empty(), "must not leave empty shell mod dir");
+    }
 }
