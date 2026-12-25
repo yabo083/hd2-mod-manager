@@ -1,4 +1,6 @@
 import {
+  Bot,
+  Copy,
   ExternalLink,
   FolderOpen,
   HardDrive,
@@ -8,6 +10,7 @@ import {
   LogOut,
   Palette,
   SlidersHorizontal,
+  Terminal,
   Trash2,
   UserCheck,
 } from "lucide-react";
@@ -61,6 +64,7 @@ export function SettingsPage({
   onSelectGameDir,
   onOpenDataDir,
   onClearCache,
+  onCopyMcpConfig,
 }: {
   auth: AuthBundle;
   settings: AppSettings;
@@ -79,6 +83,7 @@ export function SettingsPage({
   onSelectGameDir: () => void;
   onOpenDataDir: () => void;
   onClearCache: () => void;
+  onCopyMcpConfig: () => void;
 }) {
   const nexusLogged = Boolean(auth.nexus.api_key);
   const ayakaLogged = Boolean(auth.ayaka.api_key || auth.ayaka.cookie);
@@ -250,6 +255,26 @@ export function SettingsPage({
                   打开目录
                 </Button>
               }
+            />
+          </SectionGroup>
+
+          <SectionGroup title="Agent-Native 接入（MCP / CLI）">
+            <SettingRow
+              icon={<Bot className="h-4 w-4" />}
+              title="内置 Stdio MCP Server（hd2mm --mcp）"
+              description="让 Claude / Gemini / OMP / Cursor 直接查询冲突、开关排序 Mod 并执行硬链接同步"
+              right={
+                <Button variant="primary" onClick={onCopyMcpConfig}>
+                  <Copy className="h-3.5 w-3.5" />
+                  复制 MCP 配置 JSON
+                </Button>
+              }
+            />
+            <SettingRow
+              icon={<Terminal className="h-4 w-4" />}
+              title="无头 JSON 命令行（hd2mm --cli）"
+              description="支持 status / list / conflicts / toggle / deploy / purge / profile / loadout 子命令"
+              right={<Badge tone="accent">JSON stdout</Badge>}
             />
           </SectionGroup>
 

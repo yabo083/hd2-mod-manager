@@ -251,6 +251,7 @@ export const api = {
     invoke<LibrarySnapshot>("validate_ayaka_auth", { apiKey, cookie }),
   logoutAyaka: () => invoke<LibrarySnapshot>("logout_ayaka"),
   registerNxm: () => invoke<LibrarySnapshot>("register_nxm"),
+  getMcpConfigSnippet: () => invoke<string>("get_mcp_config_snippet"),
 
   searchMarketplace: (params: {
     source: "nexus" | "ayaka";

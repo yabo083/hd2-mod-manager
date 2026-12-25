@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
+use crate::core::agent;
 use crate::core::auth::{self, AuthBundle, AyakaAuth, NexusAuth};
 use crate::core::config;
 use crate::core::deploy;
@@ -433,6 +434,11 @@ fn register_nxm(state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
     Ok(build_library_snapshot(&state))
 }
 
+#[tauri::command]
+fn get_mcp_config_snippet(state: State<'_, AppState>) -> String {
+    agent::build_mcp_config_snippet(&state.paths)
+}
+
 // ============================================================================
 // Marketplace & Cover Cache
 // ============================================================================
@@ -780,6 +786,7 @@ pub fn run() {
             validate_ayaka_auth,
             logout_ayaka,
             register_nxm,
+            get_mcp_config_snippet,
             search_marketplace,
             toggle_favorite,
             save_profile,
@@ -989,5 +996,39 @@ mod tests {
         // Switch back to prof_empty -> c1 MUST become false!
         profiles::switch_profile(&paths, &prof_empty.id).unwrap();
         assert!(!options::load_groups(&paths, "mod_1")[0].choices[0].selected);
+    }
+
+    #[test]
+    fn test_mcp_jsonrpc_handshake_and_tools() {
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        paths.ensure_runtime_dirs().unwrap();
+
+        let init_resp = agent::handle_mcp_request(
+            &paths,
+            &serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
+        )
+        .unwrap();
+        assert_eq!(init_resp["result"]["serverInfo"]["name"], "hd2mm");
+
+        let list_resp = agent::handle_mcp_request(
+            &paths,
+            &serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        )
+        .unwrap();
+        let tools = list_resp["result"]["tools"].as_array().unwrap();
+        assert!(tools.len() >= 9);
+
+        let status_resp = agent::handle_mcp_request(
+            &paths,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "hd2mm_get_status", "arguments": {} }
+            }),
+        )
+        .unwrap();
+        assert_eq!(status_resp["result"]["isError"], false);
     }
 }
