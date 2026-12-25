@@ -3,9 +3,11 @@ import {
   FolderOpen,
   HardDrive,
   Image as ImageIcon,
+  Layers,
   Link2,
   LogOut,
   Palette,
+  SlidersHorizontal,
   Trash2,
   UserCheck,
 } from "lucide-react";
@@ -53,6 +55,8 @@ export function SettingsPage({
   onLogoutAyaka,
   onRegisterNxm,
   onThemeChange,
+  onMaterialChange,
+  onOpacityChange,
   onDeployModeChange,
   onSelectGameDir,
   onOpenDataDir,
@@ -69,6 +73,8 @@ export function SettingsPage({
   onLogoutAyaka: () => void;
   onRegisterNxm: () => void;
   onThemeChange: (theme: "system" | "dark" | "light") => void;
+  onMaterialChange: (material: "mica" | "mica_alt" | "acrylic" | "solid") => void;
+  onOpacityChange: (opacity: number) => void;
   onDeployModeChange: (mode: "auto" | "hardlink" | "copy") => void;
   onSelectGameDir: () => void;
   onOpenDataDir: () => void;
@@ -166,6 +172,46 @@ export function SettingsPage({
                     { value: "dark", label: "深色" },
                   ]}
                 />
+              }
+            />
+            <SettingRow
+              icon={<Layers className="h-4 w-4" />}
+              title="Windows 11 窗口材质"
+              description="实时切换原生 Mica / Mica Alt / Acrylic 磨砂半透明或纯净实色底"
+              right={
+                <SegmentedControl
+                  value={settings.window_material}
+                  onChange={onMaterialChange}
+                  layoutId="settings-material-seg"
+                  options={[
+                    { value: "mica", label: "Mica" },
+                    { value: "mica_alt", label: "Mica Alt" },
+                    { value: "acrylic", label: "Acrylic" },
+                    { value: "solid", label: "纯色" },
+                  ]}
+                />
+              }
+            />
+            <SettingRow
+              icon={<SlidersHorizontal className="h-4 w-4" />}
+              title="界面表面不透明度"
+              description={`当前 ${settings.window_material === "solid" ? "100%（纯色模式）" : `${settings.surface_opacity}%`} · 调低可增强桌面壁纸与毛玻璃透光感`}
+              right={
+                <div className="flex items-center gap-3">
+                  <input
+                    type="range"
+                    min={55}
+                    max={100}
+                    step={1}
+                    disabled={settings.window_material === "solid"}
+                    value={settings.surface_opacity}
+                    onChange={(e) => onOpacityChange(Number(e.target.value))}
+                    className="w-32 accent-[#18181b] dark:accent-[#f5c518] cursor-pointer disabled:opacity-40"
+                  />
+                  <span className="w-10 text-right font-mono-code text-xs text-[var(--text-secondary)] tabular-nums">
+                    {settings.window_material === "solid" ? "100%" : `${settings.surface_opacity}%`}
+                  </span>
+                </div>
               }
             />
             <SettingRow

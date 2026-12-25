@@ -28,6 +28,7 @@ import { cn } from "@/lib/cn";
 import { Button, Modal } from "@/components/ui/primitives";
 import { TitleBar } from "@/components/TitleBar";
 import { AuthSheet } from "@/components/AuthSheet";
+import { CommandPalette } from "@/components/CommandPalette";
 import { LibraryPage } from "@/pages/LibraryPage";
 import {
   MarketplacePage,
@@ -52,6 +53,7 @@ export function App() {
   const [warLoading, setWarLoading] = useState(false);
   const [tasks, setTasks] = useState<DownloadTaskItem[]>([]);
   const [dragHovering, setDragHovering] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [confirmState, setConfirmState] = useState<{
     title: string;
     description: string;
@@ -60,17 +62,34 @@ export function App() {
     onConfirm: () => Promise<void> | void;
   } | null>(null);
 
-  const applyThemeClass = useCallback((theme: "system" | "dark" | "light") => {
-    const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-    const isDark = theme === "dark" || (theme === "system" && prefersDark);
-    document.documentElement.classList.toggle("dark", isDark);
-  }, []);
+  const applyVisualSettings = useCallback(
+    (theme: "system" | "dark" | "light", material: string, opacity: number) => {
+      const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+      const isDark = theme === "dark" || (theme === "system" && prefersDark);
+      document.documentElement.classList.toggle("dark", isDark);
+      const alpha = material === "solid" ? 1 : Math.max(0.55, Math.min(1, opacity / 100));
+      document.documentElement.style.setProperty("--surface-alpha", alpha.toFixed(2));
+    },
+    []
+  );
 
   const loadSnapshot = useCallback(async () => {
     const s = await api.getSnapshot();
     setSnap(s);
-    applyThemeClass(s.settings.theme);
-  }, [applyThemeClass]);
+    applyVisualSettings(s.settings.theme, s.settings.window_material, s.settings.surface_opacity);
+  }, [applyVisualSettings]);
+
+  // Global Ctrl+K Command Palette shortcut
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   useEffect(() => {
     void loadSnapshot();
@@ -83,11 +102,17 @@ export function App() {
   useEffect(() => {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const listener = () => {
-      if (snap?.settings.theme === "system") applyThemeClass("system");
+      if (snap?.settings.theme === "system") {
+        applyVisualSettings(
+          "system",
+          snap.settings.window_material,
+          snap.settings.surface_opacity
+        );
+      }
     };
     mq.addEventListener("change", listener);
     return () => mq.removeEventListener("change", listener);
-  }, [snap?.settings.theme, applyThemeClass]);
+  }, [snap?.settings.theme, snap?.settings.window_material, snap?.settings.surface_opacity, applyVisualSettings]);
 
   useEffect(() => {
     const unlistenProgress = listen<DownloadProgressEvent>("download-progress", (ev) => {
@@ -341,8 +366,37 @@ export function App() {
   };
 
   const handleThemeChange = async (theme: "system" | "dark" | "light") => {
-    applyThemeClass(theme);
+    if (snap) {
+      applyVisualSettings(theme, snap.settings.window_material, snap.settings.surface_opacity);
+    }
     const next = await api.updateSettings({ theme });
+    setSnap(next);
+  };
+
+  const handleMaterialChange = async (
+    windowMaterial: "mica" | "mica_alt" | "acrylic" | "solid"
+  ) => {
+    if (snap) {
+      applyVisualSettings(snap.settings.theme, windowMaterial, snap.settings.surface_opacity);
+    }
+    const next = await api.updateSettings({ windowMaterial });
+    setSnap(next);
+  };
+
+  const handleOpacityChange = async (surfaceOpacity: number) => {
+    if (snap) {
+      applyVisualSettings(snap.settings.theme, snap.settings.window_material, surfaceOpacity);
+      setSnap({ ...snap, settings: { ...snap.settings, surface_opacity: surfaceOpacity } });
+    }
+    const next = await api.updateSettings({ surfaceOpacity });
+    setSnap(next);
+  };
+
+  const handleLibraryViewChange = async (libraryView: "list" | "grid") => {
+    if (snap) {
+      setSnap({ ...snap, settings: { ...snap.settings, library_view: libraryView } });
+    }
+    const next = await api.updateSettings({ libraryView });
     setSnap(next);
   };
 
@@ -480,7 +534,10 @@ export function App() {
       <div className="relative flex h-screen w-screen flex-col overflow-hidden">
         <Toaster position="bottom-right" richColors closeButton />
 
-        <TitleBar subtitle="Helldivers 2 Mod Manager" />
+        <TitleBar
+          subtitle="Helldivers 2 Mod Manager"
+          onOpenPalette={() => setPaletteOpen(true)}
+        />
 
         <div className="flex min-h-0 flex-1 overflow-hidden">
           {/* Left Translucent Obsidian/Alabaster Navigation Rail */}
@@ -576,9 +633,11 @@ export function App() {
               <LibraryPage
                 mods={snap.mods}
                 status={snap.status}
+                viewMode={snap.settings.library_view}
                 activeModId={activeModId}
                 activeGroups={activeGroups}
                 busy={busy}
+                onViewModeChange={(v) => void handleLibraryViewChange(v)}
                 onSelectMod={(id) => void handleSelectMod(id)}
                 onCloseDetail={() => setActiveModId(null)}
                 onToggleMod={(id, en) => void handleToggleMod(id, en)}
@@ -647,6 +706,8 @@ export function App() {
                     .catch((e) => toast.error(String(e)))
                 }
                 onThemeChange={(t) => void handleThemeChange(t)}
+                onMaterialChange={(m) => void handleMaterialChange(m)}
+                onOpacityChange={(o) => void handleOpacityChange(o)}
                 onDeployModeChange={(m) => void handleDeployModeChange(m)}
                 onSelectGameDir={() => void handleSelectGameDir()}
                 onOpenDataDir={() => void api.openPath(snap.status.base_dir)}
@@ -694,6 +755,26 @@ export function App() {
           site={authSite}
           onClose={() => setAuthSite(null)}
           onSuccess={(nextSnap) => setSnap(nextSnap)}
+        />
+
+        <CommandPalette
+          open={paletteOpen}
+          onClose={() => setPaletteOpen(false)}
+          mods={snap?.mods ?? []}
+          isDark={isCurrentlyDark}
+          isDirty={snap?.status.is_dirty ?? false}
+          onNavigate={setPage}
+          onSelectMod={(id) => void handleSelectMod(id)}
+          onToggleMod={(id, en) => void handleToggleMod(id, en)}
+          onDeploy={() => void handleDeploy()}
+          onLaunchGame={() => void handleLaunchGame()}
+          onToggleTheme={() => void handleThemeChange(isCurrentlyDark ? "light" : "dark")}
+          onClearCache={() =>
+            void api.clearImageCache().then((cs) => {
+              setSnap((prev) => (prev ? { ...prev, cache_stats: cs } : prev));
+              toast.success("已清空全部封面缓存");
+            })
+          }
         />
 
         {/* Unified Animated Radix Confirmation Dialog (Zero ugly window.confirm!) */}

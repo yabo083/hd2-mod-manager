@@ -270,6 +270,9 @@ fn update_settings(
     state: State<'_, AppState>,
     theme: Option<String>,
     deploy_mode: Option<String>,
+    window_material: Option<String>,
+    surface_opacity: Option<u8>,
+    library_view: Option<String>,
 ) -> Result<LibrarySnapshot, String> {
     let mut settings = config::load_settings(&state.paths);
     if let Some(t) = theme {
@@ -282,6 +285,7 @@ fn update_settings(
                     _ => None,
                 };
                 let _ = win.set_theme(tauri_theme);
+                apply_window_material(&win, &settings.window_material);
             }
         }
     }
@@ -290,8 +294,35 @@ fn update_settings(
             settings.deploy_mode = dm;
         }
     }
+    if let Some(mat) = window_material {
+        if matches!(mat.as_str(), "mica" | "mica_alt" | "acrylic" | "solid") {
+            settings.window_material = mat.clone();
+            if let Some(win) = app.get_webview_window("main") {
+                apply_window_material(&win, &mat);
+            }
+        }
+    }
+    if let Some(op) = surface_opacity {
+        settings.surface_opacity = op.clamp(55, 100);
+    }
+    if let Some(lv) = library_view {
+        if matches!(lv.as_str(), "list" | "grid") {
+            settings.library_view = lv;
+        }
+    }
     config::save_settings(&state.paths, &settings)?;
     Ok(build_library_snapshot(&state))
+}
+
+fn apply_window_material(win: &tauri::WebviewWindow, material: &str) {
+    use tauri::window::{Effect, EffectsBuilder};
+    let effects = match material {
+        "mica" => EffectsBuilder::new().effect(Effect::Mica).build(),
+        "mica_alt" => EffectsBuilder::new().effect(Effect::Tabbed).build(),
+        "acrylic" => EffectsBuilder::new().effect(Effect::Acrylic).build(),
+        _ => EffectsBuilder::new().clear_effects().build(),
+    };
+    let _ = win.set_effects(effects);
 }
 
 #[tauri::command]
@@ -633,6 +664,7 @@ pub fn run() {
                     _ => None,
                 };
                 let _ = win.set_theme(tauri_theme);
+                apply_window_material(&win, &settings.window_material);
             }
             if let Some(uri) = initial_nxm.clone() {
                 let handle = app.handle().clone();

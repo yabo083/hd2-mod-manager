@@ -56,6 +56,16 @@ pub fn load_settings(paths: &AppPaths) -> AppSettings {
     if matches!(parsed.deploy_mode.as_str(), "auto" | "hardlink" | "copy") {
         settings.deploy_mode = parsed.deploy_mode;
     }
+    if matches!(
+        parsed.window_material.as_str(),
+        "mica" | "mica_alt" | "acrylic" | "solid"
+    ) {
+        settings.window_material = parsed.window_material;
+    }
+    settings.surface_opacity = parsed.surface_opacity.clamp(55, 100);
+    if matches!(parsed.library_view.as_str(), "list" | "grid") {
+        settings.library_view = parsed.library_view;
+    }
     if parsed.window_width >= 800 && parsed.window_height >= 520 {
         settings.window_width = parsed.window_width;
         settings.window_height = parsed.window_height;

@@ -42,6 +42,9 @@ export interface ModMeta {
 export interface AppSettings {
   theme: "system" | "dark" | "light";
   deploy_mode: "auto" | "hardlink" | "copy";
+  window_material: "mica" | "mica_alt" | "acrylic" | "solid";
+  surface_opacity: number;
+  library_view: "list" | "grid";
   window_width: number;
   window_height: number;
 }
@@ -200,10 +203,19 @@ export const api = {
   importLocalMods: (sourcePaths: string[]) =>
     invoke<[ImportResult[], LibrarySnapshot]>("import_local_mods", { sourcePaths }),
   setInstallDir: (dir: string) => invoke<LibrarySnapshot>("set_install_dir", { dir }),
-  updateSettings: (params: { theme?: string; deployMode?: string }) =>
+  updateSettings: (params: {
+    theme?: string;
+    deployMode?: string;
+    windowMaterial?: string;
+    surfaceOpacity?: number;
+    libraryView?: string;
+  }) =>
     invoke<LibrarySnapshot>("update_settings", {
       theme: params.theme,
       deployMode: params.deployMode,
+      windowMaterial: params.windowMaterial,
+      surfaceOpacity: params.surfaceOpacity,
+      libraryView: params.libraryView,
     }),
   refreshWarStatus: () => invoke<string>("refresh_war_status"),
   launchGame: () => invoke<void>("launch_game"),

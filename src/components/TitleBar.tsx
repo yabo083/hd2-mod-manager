@@ -1,7 +1,15 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Minus, Square, X } from "lucide-react";
+import { Minus, Search, Square, X } from "lucide-react";
 
-export function TitleBar({ subtitle }: { subtitle?: string }) {
+export function TitleBar({
+  subtitle,
+  onOpenPalette,
+  rightSlot,
+}: {
+  subtitle?: string;
+  onOpenPalette?: () => void;
+  rightSlot?: React.ReactNode;
+}) {
   const appWindow = getCurrentWindow();
 
   return (
@@ -10,7 +18,7 @@ export function TitleBar({ subtitle }: { subtitle?: string }) {
       onDoubleClick={() => void appWindow.toggleMaximize()}
       className="flex h-9 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--surface-rail)] pl-3.5 pr-1 select-none"
     >
-      {/* Obsidian + Super Earth Gold Tactical Brand Mark */}
+      {/* Left compact brand */}
       <div data-tauri-drag-region className="flex items-center gap-2 pointer-events-none">
         <div className="flex h-5 w-5 items-center justify-center rounded-md bg-[#18181b] text-[9.5px] font-extrabold tracking-tight text-[#f5c518] ring-1 ring-inset ring-[#f5c518]/30">
           H2
@@ -19,16 +27,34 @@ export function TitleBar({ subtitle }: { subtitle?: string }) {
           HD2MM
         </span>
         {subtitle && (
-          <span className="text-[11px] text-[var(--text-muted)]">· {subtitle}</span>
+          <span className="hidden text-[11px] text-[var(--text-muted)] sm:inline">
+            · {subtitle}
+          </span>
         )}
       </div>
 
-      {/* Minimalist Win11 Window Controls */}
-      <div className="flex h-full items-center">
+      {/* Center subtle Raycast-style Command Palette trigger */}
+      {onOpenPalette && (
+        <button
+          type="button"
+          onClick={onOpenPalette}
+          className="flex h-6.5 w-64 items-center justify-between rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-2.5 text-[11px] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] cursor-pointer"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <Search className="h-3 w-3" />
+            搜索 Mod 或运行命令...
+          </span>
+          <kbd className="font-mono-code text-[10px]">Ctrl K</kbd>
+        </button>
+      )}
+
+      {/* Right slot + Minimalist Win11 window controls */}
+      <div className="flex h-full items-center gap-1">
+        {rightSlot}
         <button
           type="button"
           onClick={() => void appWindow.minimize()}
-          className="flex h-7 w-10 items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
+          className="flex h-7 w-9 items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
           aria-label="最小化"
         >
           <Minus className="h-3.5 w-3.5" />
@@ -36,7 +62,7 @@ export function TitleBar({ subtitle }: { subtitle?: string }) {
         <button
           type="button"
           onClick={() => void appWindow.toggleMaximize()}
-          className="flex h-7 w-10 items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
+          className="flex h-7 w-9 items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
           aria-label="最大化"
         >
           <Square className="h-3 w-3" />
@@ -44,7 +70,7 @@ export function TitleBar({ subtitle }: { subtitle?: string }) {
         <button
           type="button"
           onClick={() => void appWindow.close()}
-          className="flex h-7 w-10 items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors hover:bg-rose-600 hover:text-white cursor-pointer"
+          className="flex h-7 w-9 items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors hover:bg-rose-600 hover:text-white cursor-pointer"
           aria-label="关闭"
         >
           <X className="h-3.5 w-3.5" />
