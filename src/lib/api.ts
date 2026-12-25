@@ -1,0 +1,245 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export interface OptionChoice {
+  id: string;
+  name: string;
+  description: string;
+  image: string | null;
+  payload: string | null;
+  selected: boolean;
+  children: OptionGroup[];
+}
+
+export interface OptionGroup {
+  id: string;
+  name: string;
+  description: string;
+  image: string | null;
+  multiple: boolean;
+  choices: OptionChoice[];
+}
+
+export interface ModMeta {
+  id: string;
+  guid: string;
+  name: string;
+  author: string;
+  link: string;
+  order: number;
+  enabled: boolean;
+  description: string;
+  category: string;
+  preview: string | null;
+  mod_dir: string;
+  preview_abs: string | null;
+  payload_mtime: number;
+  total_bytes: number;
+  is_locked: boolean;
+  conflict_count: number;
+  option_count: number;
+}
+
+export interface AppSettings {
+  theme: "system" | "dark" | "light";
+  deploy_mode: "auto" | "hardlink" | "copy";
+  window_width: number;
+  window_height: number;
+}
+
+export interface NexusAuth {
+  api_key: string;
+  username: string;
+  user_id: number;
+  is_premium: boolean;
+  avatar_url: string;
+}
+
+export interface AyakaAuth {
+  api_key: string;
+  cookie: string;
+  username: string;
+}
+
+export interface AuthBundle {
+  nexus: NexusAuth;
+  ayaka: AyakaAuth;
+}
+
+export interface ArchiveConflictEntry {
+  mod_id: string;
+  mod_name: string;
+  patch_number: number;
+  preview_abs: string | null;
+}
+
+export interface ArchiveConflict {
+  archive_hash: string;
+  entries: ArchiveConflictEntry[];
+}
+
+export interface DeployStatusSummary {
+  install_dir: string | null;
+  base_dir: string;
+  can_hardlink: boolean;
+  is_dirty: boolean;
+  enabled_mod_count: number;
+  total_mod_count: number;
+  total_patch_files: number;
+  total_bytes: number;
+  conflicts: ArchiveConflict[];
+}
+
+export interface CacheStats {
+  file_count: number;
+  total_bytes: number;
+  max_bytes: number;
+  ttl_days: number;
+}
+
+export interface LibrarySnapshot {
+  mods: ModMeta[];
+  status: DeployStatusSummary;
+  settings: AppSettings;
+  auth: AuthBundle;
+  nxm_registered: boolean;
+  war_text: string;
+  cache_stats: CacheStats;
+  favorites: RemoteMod[];
+}
+
+export interface DeployResult {
+  total_files: number;
+  linked_count: number;
+  copied_count: number;
+  kept_count: number;
+  upgraded_count: number;
+  removed_count: number;
+  total_bytes: number;
+  written_bytes: number;
+  mode_used: string;
+  elapsed_ms: number;
+  conflicts: ArchiveConflict[];
+}
+
+export interface PurgeResult {
+  removed_count: number;
+  elapsed_ms: number;
+}
+
+export interface ImportResult {
+  mod_id: string;
+  mod_name: string;
+  updated_existing: boolean;
+  option_count: number;
+}
+
+export interface RemoteFile {
+  file_id: string;
+  name: string;
+  version: string;
+  size_bytes: number;
+  category: string;
+  download_url: string;
+  description: string;
+}
+
+export interface RemoteMod {
+  source: "nexus" | "ayaka";
+  remote_id: string;
+  name: string;
+  author: string;
+  summary: string;
+  version: string;
+  picture_url: string;
+  cached_cover_path: string | null;
+  page_url: string;
+  downloads: number;
+  endorsements: number;
+  updated_at: string;
+  category: string;
+  adult_content: boolean;
+}
+
+export interface SearchPage {
+  source: "nexus" | "ayaka";
+  items: RemoteMod[];
+  page: number;
+  total_count: number;
+  has_next: boolean;
+}
+
+export interface DownloadProgressEvent {
+  task_id: string;
+  current: number;
+  total: number;
+  message: string;
+  status: "running" | "done" | "error";
+}
+
+export const api = {
+  getSnapshot: () => invoke<LibrarySnapshot>("get_snapshot"),
+  getModOptions: (modId: string) => invoke<OptionGroup[]>("get_mod_options", { modId }),
+  saveModOptions: (modId: string, groups: OptionGroup[]) =>
+    invoke<LibrarySnapshot>("save_mod_options", { modId, groups }),
+  toggleMods: (modIds: string[], enabled: boolean) =>
+    invoke<LibrarySnapshot>("toggle_mods", { modIds, enabled }),
+  lockMods: (modIds: string[]) => invoke<LibrarySnapshot>("lock_mods", { modIds }),
+  unlockMods: (modIds: string[]) => invoke<LibrarySnapshot>("unlock_mods", { modIds }),
+  reorderMods: (orderedIds: string[]) => invoke<LibrarySnapshot>("reorder_mods", { orderedIds }),
+  updateModMeta: (payload: {
+    id: string;
+    name: string;
+    author: string;
+    link: string;
+    category: string;
+    description: string;
+  }) => invoke<LibrarySnapshot>("update_mod_meta", { payload }),
+  deleteMod: (modId: string) => invoke<LibrarySnapshot>("delete_mod", { modId }),
+  deployMods: () => invoke<[DeployResult, LibrarySnapshot]>("deploy_mods"),
+  purgeMods: () => invoke<[PurgeResult, LibrarySnapshot]>("purge_mods"),
+  importLocalMods: (sourcePaths: string[]) =>
+    invoke<[ImportResult[], LibrarySnapshot]>("import_local_mods", { sourcePaths }),
+  setInstallDir: (dir: string) => invoke<LibrarySnapshot>("set_install_dir", { dir }),
+  updateSettings: (params: { theme?: string; deployMode?: string }) =>
+    invoke<LibrarySnapshot>("update_settings", {
+      theme: params.theme,
+      deployMode: params.deployMode,
+    }),
+  refreshWarStatus: () => invoke<string>("refresh_war_status"),
+  launchGame: () => invoke<void>("launch_game"),
+  openPath: (path: string) => invoke<void>("open_path", { path }),
+
+  checkClipboardForAuth: (site: "nexus" | "ayaka") =>
+    invoke<string | null>("check_clipboard_for_auth", { site }),
+  validateNexusAuth: (apiKey: string) =>
+    invoke<LibrarySnapshot>("validate_nexus_auth", { apiKey }),
+  logoutNexus: () => invoke<LibrarySnapshot>("logout_nexus"),
+  validateAyakaAuth: (apiKey: string, cookie: string) =>
+    invoke<LibrarySnapshot>("validate_ayaka_auth", { apiKey, cookie }),
+  logoutAyaka: () => invoke<LibrarySnapshot>("logout_ayaka"),
+  registerNxm: () => invoke<LibrarySnapshot>("register_nxm"),
+
+  searchMarketplace: (params: {
+    source: "nexus" | "ayaka";
+    query: string;
+    category: string;
+    sort: string;
+    page: number;
+    includeAdult: boolean;
+  }) => invoke<SearchPage>("search_marketplace", params),
+  toggleFavorite: (modItem: RemoteMod) =>
+    invoke<[boolean, RemoteMod[]]>("toggle_favorite", { modItem }),
+  getRemoteFiles: (modItem: RemoteMod) =>
+    invoke<RemoteFile[]>("get_remote_files", { modItem }),
+  cacheCoverImage: (url: string) => invoke<string>("cache_cover_image", { url }),
+  clearImageCache: () => invoke<CacheStats>("clear_image_cache"),
+  startRemoteDownload: (params: {
+    taskId: string;
+    modItem: RemoteMod;
+    file: RemoteFile;
+    nxmKey?: string | null;
+    nxmExpires?: string | null;
+  }) => invoke<[ImportResult, LibrarySnapshot]>("start_remote_download", params),
+  handleNxmUri: (uri: string, taskId: string) =>
+    invoke<[ImportResult, LibrarySnapshot]>("handle_nxm_uri", { uri, taskId }),
+};

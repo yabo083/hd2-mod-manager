@@ -1,0 +1,227 @@
+import {
+  ExternalLink,
+  FolderOpen,
+  HardDrive,
+  Image as ImageIcon,
+  Link2,
+  LogOut,
+  Palette,
+  Trash2,
+  UserCheck,
+} from "lucide-react";
+import type { AppSettings, AuthBundle, CacheStats } from "@/lib/api";
+import { formatBytes } from "@/lib/format";
+import { PageHeaderTitle, PageShell, SectionGroup } from "@/components/layout/PageShell";
+import { Badge, Button, SegmentedControl, Select } from "@/components/ui/primitives";
+
+function SettingRow({
+  icon,
+  title,
+  description,
+  right,
+}: {
+  icon: React.ReactNode;
+  title: string;
+  description: string;
+  right: React.ReactNode;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-card)] px-4 py-3.5">
+      <div className="flex min-w-0 items-center gap-3.5">
+        <div className="flex h-8.5 w-8.5 shrink-0 items-center justify-center rounded-lg bg-[var(--surface-subtle)] text-[var(--text-secondary)]">
+          {icon}
+        </div>
+        <div className="min-w-0">
+          <div className="text-[13.5px] font-medium text-[var(--text-primary)]">{title}</div>
+          <div className="mt-0.5 truncate text-xs text-[var(--text-secondary)]">{description}</div>
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-2">{right}</div>
+    </div>
+  );
+}
+
+export function SettingsPage({
+  auth,
+  settings,
+  installDir,
+  baseDir,
+  nxmRegistered,
+  cacheStats,
+  onOpenAuth,
+  onLogoutNexus,
+  onLogoutAyaka,
+  onRegisterNxm,
+  onThemeChange,
+  onDeployModeChange,
+  onSelectGameDir,
+  onOpenDataDir,
+  onClearCache,
+}: {
+  auth: AuthBundle;
+  settings: AppSettings;
+  installDir: string | null;
+  baseDir: string;
+  nxmRegistered: boolean;
+  cacheStats: CacheStats;
+  onOpenAuth: (site: "nexus" | "ayaka") => void;
+  onLogoutNexus: () => void;
+  onLogoutAyaka: () => void;
+  onRegisterNxm: () => void;
+  onThemeChange: (theme: "system" | "dark" | "light") => void;
+  onDeployModeChange: (mode: "auto" | "hardlink" | "copy") => void;
+  onSelectGameDir: () => void;
+  onOpenDataDir: () => void;
+  onClearCache: () => void;
+}) {
+  const nexusLogged = Boolean(auth.nexus.api_key);
+  const ayakaLogged = Boolean(auth.ayaka.api_key || auth.ayaka.cookie);
+
+  return (
+    <PageShell header={<PageHeaderTitle title="账号授权与设置" />}>
+      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+        <div className="mx-auto max-w-3xl space-y-6">
+          <SectionGroup title="Nexus Mods（N 网）">
+            <SettingRow
+              icon={<UserCheck className="h-4 w-4" />}
+              title="Nexus Mods 账号"
+              description={
+                nexusLogged
+                  ? `已登录：${auth.nexus.username}（${auth.nexus.is_premium ? "Premium 应用内一键直下" : "Free · 通过 nxm:// 自动接管应用内下载"}）`
+                  : "打开系统浏览器授权并自动识别 API Key，零内置卡顿网页"
+              }
+              right={
+                <>
+                  {nexusLogged && <Badge tone="ok">{auth.nexus.username}</Badge>}
+                  <Button variant="primary" onClick={() => onOpenAuth("nexus")}>
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    {nexusLogged ? "切换账号" : "系统浏览器登录"}
+                  </Button>
+                  {nexusLogged && (
+                    <Button variant="ghost" size="icon" onClick={onLogoutNexus} title="退出登录">
+                      <LogOut className="h-4 w-4" />
+                    </Button>
+                  )}
+                </>
+              }
+            />
+            <SettingRow
+              icon={<Link2 className="h-4 w-4" />}
+              title="nxm:// 协议接管"
+              description={
+                nxmRegistered
+                  ? "已精确绑定当前 hd2mm.exe：点 Slow Download 直接回传应用内下载，不被第三方下载器拦截"
+                  : "绑定后，N 网免费账号可由本应用直接接管下载并自动入库"
+              }
+              right={
+                <>
+                  {nxmRegistered && <Badge tone="ok">已精确绑定</Badge>}
+                  <Button variant="secondary" onClick={onRegisterNxm}>
+                    {nxmRegistered ? "重新绑定" : "一键绑定协议"}
+                  </Button>
+                </>
+              }
+            />
+          </SectionGroup>
+
+          <SectionGroup title="AyakaMods（A 网）">
+            <SettingRow
+              icon={<UserCheck className="h-4 w-4" />}
+              title="AyakaMods 账号"
+              description={
+                ayakaLogged
+                  ? `已登录：${auth.ayaka.username}（支持应用内一键直下并自动入库，完全不经浏览器）`
+                  : "使用系统浏览器登录，支持自动识别剪贴板 Cookie / Copy as cURL"
+              }
+              right={
+                <>
+                  {ayakaLogged && <Badge tone="ok">{auth.ayaka.username}</Badge>}
+                  <Button variant="primary" onClick={() => onOpenAuth("ayaka")}>
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    {ayakaLogged ? "切换账号" : "系统浏览器登录"}
+                  </Button>
+                  {ayakaLogged && (
+                    <Button variant="ghost" size="icon" onClick={onLogoutAyaka} title="退出登录">
+                      <LogOut className="h-4 w-4" />
+                    </Button>
+                  )}
+                </>
+              }
+            />
+          </SectionGroup>
+
+          <SectionGroup title="外观与部署">
+            <SettingRow
+              icon={<Palette className="h-4 w-4" />}
+              title="界面主题"
+              description="曜石黑 / 象牙白单色极简 + 超级地球战术琥珀金，同步 Win11 Mica 材质"
+              right={
+                <SegmentedControl
+                  value={settings.theme}
+                  onChange={onThemeChange}
+                  layoutId="settings-theme-seg"
+                  options={[
+                    { value: "system", label: "跟随系统" },
+                    { value: "light", label: "浅色" },
+                    { value: "dark", label: "深色" },
+                  ]}
+                />
+              }
+            />
+            <SettingRow
+              icon={<HardDrive className="h-4 w-4" />}
+              title="Mod 部署方式"
+              description="同盘自动使用 NTFS 硬链接（0 写入、0 额外空间），跨盘自动回退复制"
+              right={
+                <Select
+                  value={settings.deploy_mode}
+                  onValueChange={(v) => onDeployModeChange(v as "auto" | "hardlink" | "copy")}
+                  options={[
+                    { value: "auto", label: "自动（同盘 NTFS 硬链接）" },
+                    { value: "hardlink", label: "强制硬链接" },
+                    { value: "copy", label: "强制物理复制" },
+                  ]}
+                  className="w-52"
+                />
+              }
+            />
+            <SettingRow
+              icon={<FolderOpen className="h-4 w-4" />}
+              title="游戏 data 目录"
+              description={installDir || "未配置 Helldivers 2 data 目录"}
+              right={
+                <Button variant="secondary" onClick={onSelectGameDir}>
+                  更改目录
+                </Button>
+              }
+            />
+            <SettingRow
+              icon={<FolderOpen className="h-4 w-4" />}
+              title="本地 Mod 库目录"
+              description={baseDir}
+              right={
+                <Button variant="secondary" onClick={onOpenDataDir}>
+                  打开目录
+                </Button>
+              }
+            />
+          </SectionGroup>
+
+          <SectionGroup title="本地封面缓存（与 Mod 库隔离）">
+            <SettingRow
+              icon={<ImageIcon className="h-4 w-4" />}
+              title="市场封面缩略图缓存"
+              description={`已缓存 ${cacheStats.file_count} 张缩略图 · ${formatBytes(cacheStats.total_bytes)} / 上限 ${formatBytes(cacheStats.max_bytes)} · 自动淘汰 ${cacheStats.ttl_days} 天过期文件`}
+              right={
+                <Button variant="secondary" onClick={onClearCache}>
+                  <Trash2 className="h-3.5 w-3.5" />
+                  清空缓存
+                </Button>
+              }
+            />
+          </SectionGroup>
+        </div>
+      </div>
+    </PageShell>
+  );
+}

@@ -1,0 +1,109 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-sans: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+
+    /* 2026 Warm Alabaster + Obsidian Ink + Super Earth Gold */
+    --surface-rail: rgba(244, 244, 242, 0.78);
+    --surface-canvas: rgba(251, 251, 250, 0.92);
+    --surface-card: rgba(255, 255, 255, 0.96);
+    --surface-card-hover: rgba(24, 24, 27, 0.038);
+    --surface-elevated: rgba(255, 255, 255, 0.99);
+    --surface-subtle: rgba(24, 24, 27, 0.045);
+    --surface-selected: rgba(24, 24, 27, 0.065);
+    --border-hairline: rgba(24, 24, 27, 0.07);
+    --border-strong: rgba(24, 24, 27, 0.13);
+
+    --text-primary: #111215;
+    --text-secondary: #52525b;
+    --text-muted: #8b8b96;
+
+    /* Primary Monochrome Action */
+    --cta-bg: #18181b;
+    --cta-hover: #27272a;
+    --cta-fg: #fafafa;
+
+    /* Super Earth Tactical Gold Accent */
+    --accent: #b88208;
+    --accent-bright: #eab308;
+    --accent-soft: rgba(202, 138, 4, 0.11);
+    --accent-border: rgba(202, 138, 4, 0.28);
+  }
+
+  .dark {
+    /* 2026 Deep Carbon Obsidian + Warm Ivory + Super Earth Gold */
+    --surface-rail: rgba(13, 14, 17, 0.84);
+    --surface-canvas: rgba(18, 19, 23, 0.92);
+    --surface-card: rgba(25, 27, 32, 0.92);
+    --surface-card-hover: rgba(255, 255, 255, 0.042);
+    --surface-elevated: rgba(27, 29, 35, 0.99);
+    --surface-subtle: rgba(255, 255, 255, 0.055);
+    --surface-selected: rgba(245, 197, 24, 0.10);
+    --border-hairline: rgba(255, 255, 255, 0.07);
+    --border-strong: rgba(255, 255, 255, 0.13);
+
+    --text-primary: #f4f4f5;
+    --text-secondary: #a1a1aa;
+    --text-muted: #6b6b76;
+
+    /* Primary Monochrome Action */
+    --cta-bg: #f4f4f5;
+    --cta-hover: #ffffff;
+    --cta-fg: #09090b;
+
+    /* Super Earth Tactical Gold Accent */
+    --accent: #f5c518;
+    --accent-bright: #facc15;
+    --accent-soft: rgba(245, 197, 24, 0.12);
+    --accent-border: rgba(245, 197, 24, 0.28);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 13.5px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    user-select: none;
+    overflow: hidden;
+  }
+
+  input,
+  textarea {
+    user-select: text;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(130, 130, 140, 0.24);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(130, 130, 140, 0.44);
+  }
+}
+
+.font-mono-code {
+  font-family: var(--font-mono);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

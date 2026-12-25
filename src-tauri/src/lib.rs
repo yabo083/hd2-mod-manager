@@ -1,0 +1,789 @@
+pub mod core;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
+
+use crate::core::auth::{self, AuthBundle, AyakaAuth, NexusAuth};
+use crate::core::config;
+use crate::core::deploy;
+use crate::core::favorites;
+use crate::core::image_cache::ImageCacheService;
+use crate::core::importer;
+use crate::core::locks;
+use crate::core::marketplace::{self, RemoteFile, RemoteMod, SearchPage};
+use crate::core::models::{
+    AppSettings, CacheStats, DeployResult, DeployStatusSummary, ImportResult, ModMeta, OptionGroup,
+    PurgeResult,
+};
+use crate::core::nxm;
+use crate::core::options;
+use crate::core::paths::{AppPaths, STEAM_APP_ID};
+use crate::core::repository;
+use crate::core::war_api;
+
+pub struct AppState {
+    pub paths: AppPaths,
+    pub image_cache: Arc<ImageCacheService>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct LibrarySnapshot {
+    mods: Vec<ModMeta>,
+    status: DeployStatusSummary,
+    settings: AppSettings,
+    auth: AuthBundle,
+    nxm_registered: bool,
+    war_text: String,
+    cache_stats: CacheStats,
+    favorites: Vec<RemoteMod>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DownloadProgressEvent {
+    task_id: String,
+    current: u64,
+    total: u64,
+    message: String,
+    status: String, // "running" | "done" | "error"
+}
+
+fn build_library_snapshot(state: &AppState) -> LibrarySnapshot {
+    let settings = config::load_settings(&state.paths);
+    let install_dir = config::load_install_dir(&state.paths);
+    let auth = auth::load_auth(&state.paths);
+    let mut mods = repository::list_mods(&state.paths);
+
+    let plan = deploy::build_plan(&state.paths, Some(&mods));
+    let mut conflict_counts: HashMap<String, usize> = HashMap::new();
+    for c in &plan.conflicts {
+        let mut seen = std::collections::HashSet::new();
+        for e in &c.entries {
+            if seen.insert(&e.mod_id) {
+                *conflict_counts.entry(e.mod_id.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    for m in &mut mods {
+        m.conflict_count = *conflict_counts.get(&m.id).unwrap_or(&0);
+    }
+
+    let can_hl = deploy::can_hardlink(&state.paths, install_dir.as_deref());
+    let dirty = deploy::is_dirty(
+        &state.paths,
+        install_dir.as_deref(),
+        &settings.deploy_mode,
+        &plan,
+    );
+
+    let status = DeployStatusSummary {
+        install_dir: install_dir.map(|p| p.to_string_lossy().to_string()),
+        base_dir: state.paths.base_dir.to_string_lossy().to_string(),
+        can_hardlink: can_hl,
+        is_dirty: dirty,
+        enabled_mod_count: plan.enabled_mod_count,
+        total_mod_count: mods.len(),
+        total_patch_files: plan.files.len(),
+        total_bytes: plan.total_bytes,
+        conflicts: plan.conflicts,
+    };
+
+    LibrarySnapshot {
+        mods,
+        status,
+        settings,
+        auth,
+        nxm_registered: nxm::is_nxm_registered_to_self(),
+        war_text: war_api::load_cached_text(&state.paths),
+        cache_stats: state.image_cache.stats(),
+        favorites: favorites::load_favorites(&state.paths),
+    }
+}
+
+#[tauri::command]
+fn get_snapshot(state: State<'_, AppState>) -> LibrarySnapshot {
+    build_library_snapshot(&state)
+}
+
+#[tauri::command]
+fn get_mod_options(state: State<'_, AppState>, mod_id: String) -> Vec<OptionGroup> {
+    options::load_groups(&state.paths, &mod_id)
+}
+
+#[tauri::command]
+fn save_mod_options(
+    state: State<'_, AppState>,
+    mod_id: String,
+    groups: Vec<OptionGroup>,
+) -> Result<LibrarySnapshot, String> {
+    options::save_groups(&state.paths, &mod_id, &groups)?;
+    Ok(build_library_snapshot(&state))
+}
+
+#[tauri::command]
+fn toggle_mods(
+    state: State<'_, AppState>,
+    mod_ids: Vec<String>,
+    enabled: bool,
+) -> Result<LibrarySnapshot, String> {
+    let expanded = locks::expand_ids(&state.paths, &mod_ids);
+    for id in expanded {
+        if let Some(mut m) = repository::get_mod(&state.paths, &id) {
+            if m.enabled != enabled {
+                m.enabled = enabled;
+                repository::save_meta(&m)?;
+            }
+        }
+    }
+    Ok(build_library_snapshot(&state))
+}
+
+#[tauri::command]
+fn lock_mods(state: State<'_, AppState>, mod_ids: Vec<String>) -> Result<LibrarySnapshot, String> {
+    locks::lock_ids(&state.paths, &mod_ids)?;
+    Ok(build_library_snapshot(&state))
+}
+
+#[tauri::command]
+fn unlock_mods(
+    state: State<'_, AppState>,
+    mod_ids: Vec<String>,
+) -> Result<LibrarySnapshot, String> {
+    locks::unlock_ids(&state.paths, &mod_ids)?;
+    Ok(build_library_snapshot(&state))
+}
+
+#[tauri::command]
+fn reorder_mods(
+    state: State<'_, AppState>,
+    ordered_ids: Vec<String>,
+) -> Result<LibrarySnapshot, String> {
+    repository::save_order(&state.paths, &ordered_ids)?;
+    Ok(build_library_snapshot(&state))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateModMetaPayload {
+    id: String,
+    name: String,
+    author: String,
+    link: String,
+    category: String,
+    description: String,
+}
+
+#[tauri::command]
+fn update_mod_meta(
+    state: State<'_, AppState>,
+    payload: UpdateModMetaPayload,
+) -> Result<LibrarySnapshot, String> {
+    let mut meta = repository::get_mod(&state.paths, &payload.id)
+        .ok_or_else(|| "Mod 不存在".to_string())?;
+    meta.name = if payload.name.trim().is_empty() {
+        meta.id.clone()
+    } else {
+        payload.name.trim().to_string()
+    };
+    meta.author = payload.author.trim().to_string();
+    meta.link = payload.link.trim().to_string();
+    meta.category = payload.category.trim().to_string();
+    meta.description = payload.description.trim().to_string();
+    repository::save_meta(&meta)?;
+    Ok(build_library_snapshot(&state))
+}
+
+#[tauri::command]
+fn delete_mod(state: State<'_, AppState>, mod_id: String) -> Result<LibrarySnapshot, String> {
+    repository::delete_mod(&state.paths, &mod_id)?;
+    let valid: std::collections::HashSet<String> = repository::list_mods(&state.paths)
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    locks::prune(&state.paths, &valid);
+    Ok(build_library_snapshot(&state))
+}
+
+#[tauri::command]
+async fn deploy_mods(state: State<'_, AppState>) -> Result<(DeployResult, LibrarySnapshot), String> {
+    let paths = state.paths.clone();
+    let settings = config::load_settings(&paths);
+    let install_dir = config::load_install_dir(&paths)
+        .ok_or_else(|| "请先在「账号与设置」中配置 Helldivers 2 的 data 目录".to_string())?;
+    let mode = settings.deploy_mode.clone();
+
+    let res = tokio::task::spawn_blocking(move || deploy::deploy(&paths, &install_dir, &mode))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok((res, build_library_snapshot(&state)))
+}
+
+#[tauri::command]
+async fn purge_mods(state: State<'_, AppState>) -> Result<(PurgeResult, LibrarySnapshot), String> {
+    let paths = state.paths.clone();
+    let install_dir = config::load_install_dir(&paths)
+        .ok_or_else(|| "请先配置游戏 data 目录".to_string())?;
+    let res = tokio::task::spawn_blocking(move || deploy::purge_all(&paths, &install_dir))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok((res, build_library_snapshot(&state)))
+}
+
+#[tauri::command]
+async fn import_local_mods(
+    state: State<'_, AppState>,
+    source_paths: Vec<String>,
+) -> Result<(Vec<ImportResult>, LibrarySnapshot), String> {
+    let paths = state.paths.clone();
+    let results = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for sp in source_paths {
+            out.push(importer::import_mod(&paths, &PathBuf::from(sp), "")?);
+        }
+        Ok::<Vec<ImportResult>, String>(out)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok((results, build_library_snapshot(&state)))
+}
+
+#[tauri::command]
+fn set_install_dir(state: State<'_, AppState>, dir: String) -> Result<LibrarySnapshot, String> {
+    let mut p = PathBuf::from(dir.trim());
+    if p.join("data").is_dir()
+        && p.file_name()
+            .map(|n| !n.to_string_lossy().eq_ignore_ascii_case("data"))
+            .unwrap_or(true)
+    {
+        p = p.join("data");
+    }
+    config::save_install_dir(&state.paths, &p).map_err(|e| e.to_string())?;
+    Ok(build_library_snapshot(&state))
+}
+
+#[tauri::command]
+fn update_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    theme: Option<String>,
+    deploy_mode: Option<String>,
+) -> Result<LibrarySnapshot, String> {
+    let mut settings = config::load_settings(&state.paths);
+    if let Some(t) = theme {
+        if matches!(t.as_str(), "system" | "dark" | "light") {
+            settings.theme = t.clone();
+            if let Some(win) = app.get_webview_window("main") {
+                let tauri_theme = match t.as_str() {
+                    "dark" => Some(tauri::Theme::Dark),
+                    "light" => Some(tauri::Theme::Light),
+                    _ => None,
+                };
+                let _ = win.set_theme(tauri_theme);
+            }
+        }
+    }
+    if let Some(dm) = deploy_mode {
+        if matches!(dm.as_str(), "auto" | "hardlink" | "copy") {
+            settings.deploy_mode = dm;
+        }
+    }
+    config::save_settings(&state.paths, &settings)?;
+    Ok(build_library_snapshot(&state))
+}
+
+#[tauri::command]
+async fn refresh_war_status(state: State<'_, AppState>) -> Result<String, String> {
+    war_api::fetch_and_cache(&state.paths).await
+}
+
+#[tauri::command]
+fn launch_game(app: AppHandle) -> Result<(), String> {
+    app.opener()
+        .open_url(format!("steam://rungameid/{STEAM_APP_ID}"), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_path(app: AppHandle, path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("steam://")
+        || trimmed.starts_with("nxm://")
+    {
+        // Direct Win32 ShellExecuteW via tauri-plugin-opener — NEVER truncates `&` query params like cmd.exe!
+        app.opener()
+            .open_url(trimmed, None::<&str>)
+            .map_err(|e| e.to_string())
+    } else {
+        app.opener()
+            .open_path(trimmed, None::<&str>)
+            .map_err(|e| e.to_string())
+    }
+}
+
+// ============================================================================
+// Auth, Clipboard Smart-Detect & nxm://
+// ============================================================================
+
+#[tauri::command]
+fn read_clipboard_text() -> String {
+    arboard::Clipboard::new()
+        .ok()
+        .and_then(|mut cb| cb.get_text().ok())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn check_clipboard_for_auth(site: String) -> Option<String> {
+    let text = read_clipboard_text();
+    if site == "nexus" {
+        return auth::looks_like_nexus_api_key(&text);
+    }
+    if site == "ayaka" {
+        let extracted = auth::extract_cookie_smart(&text);
+        if extracted.contains("xf_user=") || extracted.contains("xf_session=") {
+            return Some(extracted);
+        }
+    }
+    None
+}
+
+#[tauri::command]
+async fn validate_nexus_auth(
+    state: State<'_, AppState>,
+    api_key: String,
+) -> Result<LibrarySnapshot, String> {
+    let validated = marketplace::validate_nexus_key(&api_key).await?;
+    let mut bundle = auth::load_auth(&state.paths);
+    bundle.nexus = validated;
+    auth::save_auth(&state.paths, &bundle)?;
+    Ok(build_library_snapshot(&state))
+}
+
+#[tauri::command]
+fn logout_nexus(state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
+    let mut bundle = auth::load_auth(&state.paths);
+    bundle.nexus = NexusAuth::default();
+    auth::save_auth(&state.paths, &bundle)?;
+    Ok(build_library_snapshot(&state))
+}
+
+#[tauri::command]
+async fn validate_ayaka_auth(
+    state: State<'_, AppState>,
+    api_key: String,
+    cookie: String,
+) -> Result<LibrarySnapshot, String> {
+    let validated = marketplace::validate_ayaka_auth(&api_key, &cookie).await?;
+    let mut bundle = auth::load_auth(&state.paths);
+    bundle.ayaka = validated;
+    auth::save_auth(&state.paths, &bundle)?;
+    Ok(build_library_snapshot(&state))
+}
+
+#[tauri::command]
+fn logout_ayaka(state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
+    let mut bundle = auth::load_auth(&state.paths);
+    bundle.ayaka = AyakaAuth::default();
+    auth::save_auth(&state.paths, &bundle)?;
+    Ok(build_library_snapshot(&state))
+}
+
+#[tauri::command]
+fn register_nxm(state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
+    nxm::register_nxm_protocol()?;
+    Ok(build_library_snapshot(&state))
+}
+
+// ============================================================================
+// Marketplace & Cover Cache
+// ============================================================================
+
+#[tauri::command]
+async fn search_marketplace(
+    state: State<'_, AppState>,
+    source: String,
+    query: String,
+    category: String,
+    sort: String,
+    page: usize,
+    include_adult: bool,
+) -> Result<SearchPage, String> {
+    let auth = auth::load_auth(&state.paths);
+    if source == "ayaka" {
+        marketplace::search_ayaka(&auth.ayaka, &state.image_cache, &query, &category, &sort, page)
+            .await
+    } else {
+        marketplace::search_nexus(
+            &auth.nexus,
+            &state.image_cache,
+            &query,
+            &category,
+            &sort,
+            page,
+            18,
+            include_adult,
+        )
+        .await
+    }
+}
+
+#[tauri::command]
+fn toggle_favorite(
+    state: State<'_, AppState>,
+    mod_item: RemoteMod,
+) -> Result<(bool, Vec<RemoteMod>), String> {
+    favorites::toggle_favorite(&state.paths, mod_item)
+}
+
+#[tauri::command]
+async fn get_remote_files(
+    state: State<'_, AppState>,
+    mod_item: RemoteMod,
+) -> Result<Vec<RemoteFile>, String> {
+    let auth = auth::load_auth(&state.paths);
+    if mod_item.source == "ayaka" {
+        marketplace::get_ayaka_mod_files(&auth.ayaka, &mod_item).await
+    } else {
+        marketplace::get_nexus_mod_files(&auth.nexus, &mod_item.remote_id).await
+    }
+}
+
+#[tauri::command]
+async fn cache_cover_image(state: State<'_, AppState>, url: String) -> Result<String, String> {
+    let path = marketplace::fetch_and_cache_cover(&state.image_cache, &url).await?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn clear_image_cache(state: State<'_, AppState>) -> CacheStats {
+    state.image_cache.clear();
+    state.image_cache.stats()
+}
+
+#[tauri::command]
+async fn start_remote_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+    mod_item: RemoteMod,
+    file: RemoteFile,
+    nxm_key: Option<String>,
+    nxm_expires: Option<String>,
+) -> Result<(ImportResult, LibrarySnapshot), String> {
+    let auth = auth::load_auth(&state.paths);
+    let (dl_url, cookie, api_key) = if mod_item.source == "nexus" {
+        let u = marketplace::resolve_nexus_download_url(
+            &auth.nexus,
+            &mod_item.remote_id,
+            &file.file_id,
+            nxm_key.as_deref(),
+            nxm_expires.as_deref(),
+        )
+        .await?;
+        (u, None, None)
+    } else {
+        if file.download_url.is_empty() {
+            return Err("未找到有效下载链接".to_string());
+        }
+        (
+            file.download_url.clone(),
+            Some(auth.ayaka.cookie.clone()),
+            Some(auth.ayaka.api_key.clone()),
+        )
+    };
+
+    let app_clone = app.clone();
+    let tid = task_id.clone();
+    let res = marketplace::download_and_import(
+        &state.paths,
+        &dl_url,
+        &mod_item,
+        cookie.as_deref(),
+        api_key.as_deref(),
+        move |cur, tot, msg| {
+            let _ = app_clone.emit(
+                "download-progress",
+                DownloadProgressEvent {
+                    task_id: tid.clone(),
+                    current: cur,
+                    total: tot,
+                    message: msg.to_string(),
+                    status: "running".to_string(),
+                },
+            );
+        },
+    )
+    .await;
+
+    match res {
+        Ok(imp) => {
+            let _ = app.emit(
+                "download-progress",
+                DownloadProgressEvent {
+                    task_id,
+                    current: 1,
+                    total: 1,
+                    message: format!("已自动复制到本地 Mod 库：{}", imp.mod_name),
+                    status: "done".to_string(),
+                },
+            );
+            Ok((imp, build_library_snapshot(&state)))
+        }
+        Err(err) => {
+            let _ = app.emit(
+                "download-progress",
+                DownloadProgressEvent {
+                    task_id,
+                    current: 0,
+                    total: 0,
+                    message: err.clone(),
+                    status: "error".to_string(),
+                },
+            );
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+async fn handle_nxm_uri(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    uri: String,
+    task_id: String,
+) -> Result<(ImportResult, LibrarySnapshot), String> {
+    let parsed = nxm::parse_nxm_uri(&uri).ok_or_else(|| format!("无效的 nxm 链接：{uri}"))?;
+    let auth = auth::load_auth(&state.paths);
+    let mod_item = marketplace::get_nexus_mod_info(&auth.nexus, &parsed.mod_id.to_string())
+        .await
+        .unwrap_or(RemoteMod {
+            source: "nexus".to_string(),
+            remote_id: parsed.mod_id.to_string(),
+            name: format!("Nexus Mod #{}", parsed.mod_id),
+            author: String::new(),
+            summary: String::new(),
+            version: String::new(),
+            picture_url: String::new(),
+            cached_cover_path: None,
+            page_url: format!(
+                "https://www.nexusmods.com/{}/mods/{}",
+                parsed.game_domain, parsed.mod_id
+            ),
+            downloads: 0,
+            endorsements: 0,
+            updated_at: String::new(),
+            category: String::new(),
+            adult_content: false,
+        });
+
+    let file = RemoteFile {
+        file_id: parsed.file_id.to_string(),
+        name: format!("file #{}", parsed.file_id),
+        version: String::new(),
+        size_bytes: 0,
+        category: "MAIN".to_string(),
+        download_url: String::new(),
+        description: String::new(),
+    };
+
+    start_remote_download(app, state, task_id, mod_item, file, parsed.key, parsed.expires).await
+}
+
+pub fn run() {
+    nxm::auto_repair_stale_hd2mm_nxm();
+    let paths = AppPaths::resolve_default();
+    let _ = paths.ensure_runtime_dirs();
+    let image_cache = Arc::new(ImageCacheService::default_at(paths.cover_cache_dir()));
+
+    // Startup background cache prune (keeps disk usage bounded <= 120MB & 14-day TTL)
+    let prune_cache = Arc::clone(&image_cache);
+    std::thread::spawn(move || {
+        prune_cache.prune();
+    });
+
+    let initial_nxm: Option<String> = std::env::args()
+        .skip(1)
+        .find(|a| a.to_lowercase().starts_with("nxm://"));
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+            }
+            if let Some(nxm_arg) = args.iter().find(|a| a.to_lowercase().starts_with("nxm://")) {
+                let _ = app.emit("nxm-link", nxm_arg.clone());
+            }
+        }))
+        .manage(AppState { paths, image_cache })
+        .setup(move |app| {
+            let state = app.state::<AppState>();
+            let settings = config::load_settings(&state.paths);
+            if let Some(win) = app.get_webview_window("main") {
+                let tauri_theme = match settings.theme.as_str() {
+                    "dark" => Some(tauri::Theme::Dark),
+                    "light" => Some(tauri::Theme::Light),
+                    _ => None,
+                };
+                let _ = win.set_theme(tauri_theme);
+            }
+            if let Some(uri) = initial_nxm.clone() {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(800));
+                    let _ = handle.emit("nxm-link", uri);
+                });
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_snapshot,
+            get_mod_options,
+            save_mod_options,
+            toggle_mods,
+            lock_mods,
+            unlock_mods,
+            reorder_mods,
+            update_mod_meta,
+            delete_mod,
+            deploy_mods,
+            purge_mods,
+            import_local_mods,
+            set_install_dir,
+            update_settings,
+            refresh_war_status,
+            launch_game,
+            open_path,
+            read_clipboard_text,
+            check_clipboard_for_auth,
+            validate_nexus_auth,
+            logout_nexus,
+            validate_ayaka_auth,
+            logout_ayaka,
+            register_nxm,
+            search_marketplace,
+            toggle_favorite,
+            get_remote_files,
+            cache_cover_image,
+            clear_image_cache,
+            start_remote_download,
+            handle_nxm_uri,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running HD2MM Tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::models::{OptionChoice, OptionGroup};
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_hardlink_deploy_and_conflicts() {
+        let tmp = tempdir().unwrap();
+        let app_root = tmp.path().join("HD2MM");
+        let game_data = tmp.path().join("Game").join("data");
+        std::fs::create_dir_all(&game_data).unwrap();
+        let paths = AppPaths::new(app_root.clone());
+        paths.ensure_runtime_dirs().unwrap();
+
+        for (id, order, content) in [("mod_a", 0, b"AAA"), ("mod_b", 1, b"BBB")] {
+            let mdir = paths.mods_dir().join(id);
+            let pdir = mdir.join("payloads").join("default");
+            std::fs::create_dir_all(&pdir).unwrap();
+            std::fs::write(pdir.join("9ba626afa44a3aa3.patch_0"), content).unwrap();
+            let meta = ModMeta {
+                id: id.to_string(),
+                guid: String::new(),
+                name: id.to_string(),
+                author: String::new(),
+                link: String::new(),
+                order,
+                enabled: true,
+                description: String::new(),
+                category: String::new(),
+                preview: None,
+                mod_dir: mdir.to_string_lossy().to_string(),
+                preview_abs: None,
+                payload_mtime: 0.0,
+                total_bytes: 0,
+                is_locked: false,
+                conflict_count: 0,
+                option_count: 1,
+            };
+            repository::save_meta(&meta).unwrap();
+            options::save_groups(
+                &paths,
+                id,
+                &[OptionGroup {
+                    id: "g".into(),
+                    name: "默认".into(),
+                    description: String::new(),
+                    image: None,
+                    multiple: false,
+                    choices: vec![OptionChoice {
+                        id: "c".into(),
+                        name: "默认".into(),
+                        description: String::new(),
+                        image: None,
+                        payload: Some(r"payloads\default".into()),
+                        selected: true,
+                        children: vec![],
+                    }],
+                }],
+            )
+            .unwrap();
+        }
+
+        let res = deploy::deploy(&paths, &game_data, "auto").unwrap();
+        assert_eq!(res.total_files, 2);
+        assert_eq!(res.linked_count, 2);
+        assert_eq!(res.written_bytes, 0);
+        assert_eq!(res.conflicts.len(), 1);
+        assert_eq!(res.conflicts[0].entries.len(), 2);
+
+        // Second deploy -> 100% kept
+        let res2 = deploy::deploy(&paths, &game_data, "auto").unwrap();
+        assert_eq!(res2.kept_count, 2);
+        assert_eq!(res2.linked_count, 0);
+    }
+
+    #[test]
+    fn test_nxm_and_smart_cookie_extraction() {
+        let link = nxm::parse_nxm_uri("nxm://helldivers2/mods/4664/files/14438?key=abc&expires=999").unwrap();
+        assert_eq!(link.mod_id, 4664);
+        assert_eq!(link.file_id, 14438);
+        assert_eq!(link.key.as_deref(), Some("abc"));
+
+        let curl = r#"curl 'https://ayakamods.com/' -H 'cookie: xf_user=123; xf_session=xyz' --compressed"#;
+        assert_eq!(auth::extract_cookie_smart(curl), "xf_user=123; xf_session=xyz");
+    }
+
+    #[test]
+    fn test_image_cache_lru_and_clear() {
+        let tmp = tempdir().unwrap();
+        let cache = ImageCacheService::new(tmp.path().join("covers"), 1024 * 1024, 14);
+        // Generate valid 4x4 PNG
+        let mut img = image::RgbImage::new(4, 4);
+        img.put_pixel(0, 0, image::Rgb([59, 130, 246]));
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+
+        let p = cache.put_bytes("https://example.com/a.png", &buf).unwrap();
+        assert!(p.is_file());
+        assert!(cache.get_cached_path("https://example.com/a.png").is_some());
+        assert_eq!(cache.stats().file_count, 1);
+        assert_eq!(cache.clear(), 1);
+        assert_eq!(cache.stats().file_count, 0);
+    }
+}
