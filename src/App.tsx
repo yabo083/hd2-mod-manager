@@ -604,6 +604,34 @@ export function App() {
     }
   };
 
+  const handleClearImageCache = async () => {
+    try {
+      const cs = await api.clearImageCache();
+      setSnap((prev) => (prev ? { ...prev, cache_stats: cs } : prev));
+      setMarketMemory((prev) => {
+        const nextPages = Object.fromEntries(
+          Object.entries(prev.pageCache).map(([k, entry]) => [
+            k,
+            {
+              ...entry,
+              data: {
+                ...entry.data,
+                items: entry.data.items.map((item) => ({
+                  ...item,
+                  cached_cover_path: null,
+                })),
+              },
+            },
+          ])
+        );
+        return { ...prev, covers: {}, fileCache: {}, pageCache: nextPages };
+      });
+      toast.success("已清空全部封面缓存");
+    } catch (e) {
+      toast.error(`清空缓存失败：${String(e)}`);
+    }
+  };
+
   const activeDownloads = tasks.filter((t) => t.status === "running").length;
   const isCurrentlyDark =
     snap?.settings.theme === "dark" ||
@@ -804,12 +832,14 @@ export function App() {
                 onLogoutNexus={() =>
                   void api.logoutNexus().then((s) => {
                     setSnap(s);
+                    setMarketMemory((prev) => ({ ...prev, fileCache: {} }));
                     toast.success("已退出 Nexus Mods 账号");
                   })
                 }
                 onLogoutAyaka={() =>
                   void api.logoutAyaka().then((s) => {
                     setSnap(s);
+                    setMarketMemory((prev) => ({ ...prev, fileCache: {} }));
                     toast.success("已退出 AyakaMods 账号");
                   })
                 }
@@ -828,12 +858,7 @@ export function App() {
                 onDeployModeChange={(m) => void handleDeployModeChange(m)}
                 onSelectGameDir={() => void handleSelectGameDir()}
                 onOpenDataDir={() => void api.openPath(snap.status.base_dir)}
-                onClearCache={() =>
-                  void api.clearImageCache().then((cs) => {
-                    setSnap((prev) => (prev ? { ...prev, cache_stats: cs } : prev));
-                    toast.success("已清空全部封面缓存");
-                  })
-                }
+                onClearCache={() => void handleClearImageCache()}
                 onCopyMcpConfig={() =>
                   void api
                     .getMcpConfigSnippet()
@@ -885,7 +910,10 @@ export function App() {
         <AuthSheet
           site={authSite}
           onClose={() => setAuthSite(null)}
-          onSuccess={(nextSnap) => setSnap(nextSnap)}
+          onSuccess={(nextSnap) => {
+            setSnap(nextSnap);
+            setMarketMemory((prev) => ({ ...prev, fileCache: {} }));
+          }}
         />
 
         <CommandPalette
@@ -900,12 +928,7 @@ export function App() {
           onDeploy={() => void handleDeploy()}
           onLaunchGame={() => void handleLaunchGame()}
           onToggleTheme={() => void handleThemeChange(isCurrentlyDark ? "light" : "dark")}
-          onClearCache={() =>
-            void api.clearImageCache().then((cs) => {
-              setSnap((prev) => (prev ? { ...prev, cache_stats: cs } : prev));
-              toast.success("已清空全部封面缓存");
-            })
-          }
+          onClearCache={() => void handleClearImageCache()}
           extraCommands={[
             {
               id: "act:profiles",
