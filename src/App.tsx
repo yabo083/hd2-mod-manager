@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
+  ArrowUpCircle,
   Bookmark,
   Bug,
   Compass,
   Download,
+  ExternalLink,
   FolderUp,
   Globe,
   Layers,
@@ -25,6 +28,7 @@ import {
   type OptionGroup,
   type RemoteFile,
   type RemoteMod,
+  type UpdateCheckResult,
 } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { Button, Modal } from "@/components/ui/primitives";
@@ -60,6 +64,10 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [profilesOpen, setProfilesOpen] = useState(false);
   const [bisectOpen, setBisectOpen] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [appVersion, setAppVersion] = useState("2.0.0");
   const [systemDark, setSystemDark] = useState(() =>
     window.matchMedia("(prefers-color-scheme: dark)").matches
   );
@@ -129,13 +137,22 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [paletteOpen]);
 
+  // Mount-only startup tasks (decoupled from systemDark so OS theme switches never spam GitHub API!)
   useEffect(() => {
     void loadSnapshot();
+    void getVersion()
+      .then((v) => setAppVersion(v))
+      .catch(() => {});
     void api
       .refreshWarStatus()
       .then((text) => setSnap((prev) => (prev ? { ...prev, war_text: text } : prev)))
       .catch(() => {});
-  }, [loadSnapshot]);
+    void api
+      .checkForUpdates()
+      .then((res) => setUpdateInfo(res))
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
@@ -558,6 +575,23 @@ export function App() {
     await api.launchGame();
   };
 
+  const handleCheckUpdate = async (silent = false) => {
+    setCheckingUpdate(true);
+    try {
+      const res = await api.checkForUpdates();
+      setUpdateInfo(res);
+      if (res.has_update) {
+        setUpdateModalOpen(true);
+      } else if (!silent) {
+        toast.success(`当前已是最新版本（v${res.current_version}）`);
+      }
+    } catch (e) {
+      if (!silent) toast.error(`检查更新失败：${String(e)}`);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
   const handleRefreshWar = async () => {
     setWarLoading(true);
     try {
@@ -603,8 +637,21 @@ export function App() {
         <Toaster position="bottom-right" richColors closeButton />
 
         <TitleBar
-          subtitle="Helldivers 2 Mod Manager"
+          subtitle={`v${appVersion}`}
           onOpenPalette={() => setPaletteOpen(true)}
+          rightSlot={
+            updateInfo?.has_update ? (
+              <button
+                type="button"
+                onClick={() => setUpdateModalOpen(true)}
+                onDoubleClick={(e) => e.stopPropagation()}
+                className="mr-1 inline-flex h-6 items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2.5 text-[11px] font-semibold text-[var(--accent)] ring-1 ring-inset ring-[var(--accent-border)] transition-colors hover:bg-[#f5c518] hover:text-[#111215] cursor-pointer"
+              >
+                <ArrowUpCircle className="h-3 w-3" />
+                发现新版本 v{updateInfo.latest_version}
+              </button>
+            ) : undefined
+          }
         />
 
         <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -796,6 +843,11 @@ export function App() {
                     )
                     .catch((e) => toast.error(`复制失败：${String(e)}`))
                 }
+                updateInfo={updateInfo}
+                appVersion={appVersion}
+                checkingUpdate={checkingUpdate}
+                onCheckUpdate={() => void handleCheckUpdate(false)}
+                onOpenUpdateModal={() => setUpdateModalOpen(true)}
               />
             )}
           </main>
@@ -889,6 +941,46 @@ export function App() {
           installDir={snap?.status.install_dir ?? null}
           onSnapshot={applySnapshotAndRefresh}
         />
+
+        {/* GitHub Releases Update Modal */}
+        <Modal
+          open={updateModalOpen && !!updateInfo}
+          onOpenChange={setUpdateModalOpen}
+          title={`发现新版本 v${updateInfo?.latest_version ?? ""}`}
+          description={`当前版本 v${updateInfo?.current_version ?? appVersion}${updateInfo?.published_at ? ` · 发布于 ${updateInfo.published_at}` : ""}`}
+        >
+          <div className="space-y-4">
+            <div className="max-h-60 overflow-y-auto whitespace-pre-wrap rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-4 text-xs leading-relaxed text-[var(--text-primary)]">
+              {updateInfo?.notes || "本次发布包含稳定性与体验优化，详见 GitHub Release 页面。"}
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button variant="ghost" onClick={() => setUpdateModalOpen(false)}>
+                稍后再说
+              </Button>
+              <Button
+                variant="secondary"
+                onClick={() =>
+                  updateInfo &&
+                  void api.openPath(updateInfo.release_url).catch((e) => toast.error(String(e)))
+                }
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                查看 Release 页
+              </Button>
+              {updateInfo?.download_url && (
+                <Button
+                  variant="accent"
+                  onClick={() =>
+                    void api.openPath(updateInfo.download_url!).catch((e) => toast.error(String(e)))
+                  }
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  下载 {updateInfo.asset_name ?? "新版安装包"}
+                </Button>
+              )}
+            </div>
+          </div>
+        </Modal>
 
         {/* Unified Animated Radix Confirmation Dialog (Zero ugly window.confirm!) */}
         <Modal

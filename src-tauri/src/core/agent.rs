@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
 
 use serde_json::{json, Value};
@@ -28,16 +29,22 @@ pub fn build_mcp_config_snippet(paths: &AppPaths) -> String {
     serde_json::to_string_pretty(&payload).unwrap_or_default()
 }
 
-/// Run headless `--cli <subcommand> [args...]` printing strict JSON to stdout.
+/// Run headless `--cli <subcommand> [args...]` printing strict JSON to stdout (never panics on invalid handle).
 pub fn run_cli(paths: &AppPaths, args: &[String]) -> i32 {
     let result = dispatch_cli(paths, args);
     match result {
         Ok(val) => {
-            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            let text = serde_json::to_string_pretty(&val).unwrap_or_default();
+            let mut out = io::stdout().lock();
+            if writeln!(out, "{text}").is_err() || out.flush().is_err() {
+                return 1;
+            }
             0
         }
         Err(err) => {
-            eprintln!("{}", json!({ "ok": false, "error": err }));
+            let mut errout = io::stderr().lock();
+            let _ = writeln!(errout, "{}", json!({ "ok": false, "error": err }));
+            let _ = errout.flush();
             1
         }
     }
@@ -146,28 +153,54 @@ pub fn run_mcp_server(paths: &AppPaths) {
 }
 
 pub fn handle_mcp_request(paths: &AppPaths, req: &Value) -> Option<Value> {
+    if !req.is_object() {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32600, "message": "Invalid Request: root must be a JSON object" }
+        }));
+    }
+    if req.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32600, "message": "Invalid Request: jsonrpc must be '2.0'" }
+        }));
+    }
+
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
 
-    // Notifications (no `id`) do not expect a response
     if id.is_none() || method.starts_with("notifications/") {
         return None;
     }
     let id_val = id.unwrap();
 
     match method {
-        "initialize" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id_val,
-            "result": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "hd2mm",
-                    "version": env!("CARGO_PKG_VERSION")
+        "initialize" => {
+            let requested = req
+                .get("params")
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("2024-11-05");
+            let negotiated = match requested {
+                "2024-11-05" | "2025-03-26" | "2025-06-18" => requested,
+                _ => "2024-11-05",
+            };
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "result": {
+                    "protocolVersion": negotiated,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "hd2mm",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
                 }
-            }
-        })),
+            }))
+        }
         "ping" => Some(json!({
             "jsonrpc": "2.0",
             "id": id_val,
@@ -179,9 +212,38 @@ pub fn handle_mcp_request(paths: &AppPaths, req: &Value) -> Option<Value> {
             "result": { "tools": mcp_tool_definitions() }
         })),
         "tools/call" => {
-            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-            let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let Some(params) = req.get("params").and_then(|v| v.as_object()) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "error": { "code": -32602, "message": "Invalid params: object expected" }
+                }));
+            };
+            let Some(tool_name) = params.get("name").and_then(|v| v.as_str()) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "error": { "code": -32602, "message": "Invalid params: missing tool name" }
+                }));
+            };
+            let tool_args = match params.get("arguments") {
+                None => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "error": { "code": -32602, "message": "Invalid params: arguments must be an object" }
+                    }));
+                }
+            };
+            if !is_known_tool(tool_name) {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "error": { "code": -32602, "message": format!("Unknown tool: {tool_name}") }
+                }));
+            }
             match call_tool(paths, tool_name, &tool_args) {
                 Ok(data) => Some(json!({
                     "jsonrpc": "2.0",
@@ -210,6 +272,22 @@ pub fn handle_mcp_request(paths: &AppPaths, req: &Value) -> Option<Value> {
             "error": { "code": -32601, "message": format!("Method not found: {method}") }
         })),
     }
+}
+
+fn is_known_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "hd2mm_get_status"
+            | "hd2mm_list_mods"
+            | "hd2mm_get_conflicts"
+            | "hd2mm_toggle_mods"
+            | "hd2mm_reorder_mods"
+            | "hd2mm_deploy"
+            | "hd2mm_purge"
+            | "hd2mm_list_profiles"
+            | "hd2mm_switch_profile"
+            | "hd2mm_export_loadout"
+    )
 }
 
 fn mcp_tool_definitions() -> Value {
@@ -332,19 +410,38 @@ fn call_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Value, String
             serde_json::to_value(plan.conflicts).map_err(|e| e.to_string())
         }
         "hd2mm_toggle_mods" => {
-            let ids: Vec<String> = args
+            let arr = args
                 .get("mod_ids")
                 .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
+                .ok_or_else(|| "mod_ids 必须是非空字符串数组".to_string())?;
+            let mut ids = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "mod_ids 中包含非字符串或空项".to_string())?;
+                ids.push(s.to_string());
+            }
+            if ids.is_empty() {
+                return Err("mod_ids 不能为空".to_string());
+            }
             let enabled = args
                 .get("enabled")
                 .and_then(|v| v.as_bool())
                 .ok_or_else(|| "缺少 enabled 布尔参数".to_string())?;
+
+            let existing_ids: HashSet<String> =
+                repository::list_mods(paths).into_iter().map(|m| m.id).collect();
+            let unknown: Vec<String> = ids
+                .iter()
+                .filter(|id| !existing_ids.contains(*id))
+                .cloned()
+                .collect();
+            if !unknown.is_empty() {
+                return Err(format!("存在未知 mod_id: {}", unknown.join(", ")));
+            }
+
             let expanded = locks::expand_ids(paths, &ids);
             let mut updated = Vec::new();
             for id in expanded {
@@ -359,28 +456,64 @@ fn call_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Value, String
             Ok(json!({ "ok": true, "enabled": enabled, "updated_ids": updated }))
         }
         "hd2mm_reorder_mods" => {
-            let ordered: Vec<String> = args
+            let arr = args
                 .get("ordered_ids")
                 .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
+                .ok_or_else(|| "ordered_ids 必须是字符串数组".to_string())?;
+            let mut ordered = Vec::with_capacity(arr.len());
+            let mut seen = HashSet::new();
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "ordered_ids 中包含非字符串或空项".to_string())?;
+                if !seen.insert(s.to_string()) {
+                    return Err(format!("ordered_ids 包含重复项: {s}"));
+                }
+                ordered.push(s.to_string());
+            }
+            let all_mods = repository::list_mods(paths);
+            let existing: HashSet<&str> = all_mods.iter().map(|m| m.id.as_str()).collect();
+            let unknown: Vec<&str> = ordered
+                .iter()
+                .map(String::as_str)
+                .filter(|id| !existing.contains(*id))
+                .collect();
+            if !unknown.is_empty() {
+                return Err(format!("存在未知 mod_id: {}", unknown.join(", ")));
+            }
+            // Append any omitted mods deterministically so order values never collide
+            for m in &all_mods {
+                if !seen.contains(&m.id) {
+                    ordered.push(m.id.clone());
+                }
+            }
             repository::save_order(paths, &ordered)?;
-            Ok(json!({ "ok": true, "count": ordered.len() }))
+            Ok(json!({ "ok": true, "applied_count": ordered.len() }))
         }
         "hd2mm_deploy" => {
             let settings = config::load_settings(paths);
             let install_dir = config::load_install_dir(paths)
-                .ok_or_else(|| "未配置 Helldivers 2 data 目录".to_string())?;
+                .filter(|p| p.is_dir())
+                .ok_or_else(|| "未配置有效的 Helldivers 2 data 目录".to_string())?;
             let res = deploy::deploy(paths, &install_dir, &settings.deploy_mode)?;
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
         "hd2mm_purge" => {
             let install_dir = config::load_install_dir(paths)
-                .ok_or_else(|| "未配置 Helldivers 2 data 目录".to_string())?;
+                .filter(|p| p.is_dir())
+                .ok_or_else(|| "未配置有效的 Helldivers 2 data 目录".to_string())?;
+            if install_dir
+                .file_name()
+                .map(|n| !n.to_string_lossy().eq_ignore_ascii_case("data"))
+                .unwrap_or(true)
+            {
+                return Err(format!(
+                    "安全拦截：目录名称不是 Helldivers 2 的 data 目录（{}）",
+                    install_dir.display()
+                ));
+            }
             let res = deploy::purge_all(paths, &install_dir)?;
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
@@ -392,12 +525,18 @@ fn call_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Value, String
                 .get("profile_id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "缺少 profile_id".to_string())?;
-            let prof = profiles::switch_profile(paths, pid)?;
             let do_deploy = args.get("deploy").and_then(|v| v.as_bool()).unwrap_or(false);
-            let deploy_res = if do_deploy {
+            let deploy_target = if do_deploy {
+                let dir = config::load_install_dir(paths)
+                    .filter(|p| p.is_dir())
+                    .ok_or_else(|| "未配置有效的 Helldivers 2 data 目录，已中止切换".to_string())?;
+                Some(dir)
+            } else {
+                None
+            };
+            let prof = profiles::switch_profile(paths, pid)?;
+            let deploy_res = if let Some(install_dir) = deploy_target {
                 let settings = config::load_settings(paths);
-                let install_dir = config::load_install_dir(paths)
-                    .ok_or_else(|| "未配置 Helldivers 2 data 目录".to_string())?;
                 Some(deploy::deploy(paths, &install_dir, &settings.deploy_mode)?)
             } else {
                 None

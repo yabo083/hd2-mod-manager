@@ -99,6 +99,17 @@ export interface CacheStats {
   ttl_days: number;
 }
 
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_url: string;
+  download_url: string | null;
+  asset_name: string | null;
+  published_at: string;
+  notes: string;
+}
+
 export interface ProfileModState {
   id: string;
   enabled: boolean;
@@ -252,6 +263,7 @@ export const api = {
   logoutAyaka: () => invoke<LibrarySnapshot>("logout_ayaka"),
   registerNxm: () => invoke<LibrarySnapshot>("register_nxm"),
   getMcpConfigSnippet: () => invoke<string>("get_mcp_config_snippet"),
+  checkForUpdates: () => invoke<UpdateCheckResult>("check_for_updates"),
 
   searchMarketplace: (params: {
     source: "nexus" | "ayaka";
