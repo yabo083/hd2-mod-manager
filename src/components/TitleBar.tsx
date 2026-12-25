@@ -1,5 +1,8 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Minus, Search, Square, X } from "lucide-react";
+import { useTranslation } from "react-i18next";
+
+const appWindow = getCurrentWindow();
 
 export function TitleBar({
   subtitle,
@@ -10,7 +13,7 @@ export function TitleBar({
   onOpenPalette?: () => void;
   rightSlot?: React.ReactNode;
 }) {
-  const appWindow = getCurrentWindow();
+  const { t } = useTranslation();
 
   return (
     <div
@@ -36,7 +39,7 @@ export function TitleBar({
         )}
       </div>
 
-      {/* Center subtle Raycast-style Command Palette trigger (isolated from left/right slot changes) */}
+      {/* Center subtle Raycast-style Command Palette trigger */}
       {onOpenPalette ? (
         <button
           type="button"
@@ -46,7 +49,7 @@ export function TitleBar({
         >
           <span className="inline-flex items-center gap-1.5">
             <Search className="h-3 w-3" />
-            搜索 Mod 或运行命令...
+            {t("titlebar.searchPlaceholder")}
           </span>
           <kbd className="font-mono-code text-[10px]">Ctrl K</kbd>
         </button>
@@ -55,13 +58,16 @@ export function TitleBar({
       )}
 
       {/* Right slot + Minimalist Win11 window controls */}
-      <div className="flex h-full min-w-0 items-center gap-1 justify-self-end">
+      <div
+        className="flex h-full min-w-0 items-center gap-1 justify-self-end"
+        onDoubleClick={(e) => e.stopPropagation()}
+      >
         {rightSlot}
         <button
           type="button"
           onClick={() => void appWindow.minimize()}
           className="flex h-7 w-9 items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
-          aria-label="最小化"
+          aria-label={t("titlebar.minimize")}
         >
           <Minus className="h-3.5 w-3.5" />
         </button>
@@ -69,7 +75,7 @@ export function TitleBar({
           type="button"
           onClick={() => void appWindow.toggleMaximize()}
           className="flex h-7 w-9 items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
-          aria-label="最大化"
+          aria-label={t("titlebar.maximize")}
         >
           <Square className="h-3 w-3" />
         </button>
@@ -77,7 +83,7 @@ export function TitleBar({
           type="button"
           onClick={() => void appWindow.close()}
           className="flex h-7 w-9 items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors hover:bg-rose-600 hover:text-white cursor-pointer"
-          aria-label="关闭"
+          aria-label={t("titlebar.close")}
         >
           <X className="h-3.5 w-3.5" />
         </button>

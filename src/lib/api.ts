@@ -46,6 +46,7 @@ export interface AppSettings {
   surface_opacity: number;
   library_view: "list" | "grid";
   accent_color: string;
+  language: "system" | "zh-CN" | "en-US";
   window_width: number;
   window_height: number;
 }
@@ -255,6 +256,7 @@ export const api = {
     surfaceOpacity?: number;
     libraryView?: string;
     accentColor?: string;
+    language?: string;
   }) =>
     invoke<LibrarySnapshot>("update_settings", {
       theme: params.theme,
@@ -263,6 +265,7 @@ export const api = {
       surfaceOpacity: params.surfaceOpacity,
       libraryView: params.libraryView,
       accentColor: params.accentColor,
+      language: params.language,
     }),
   refreshWarStatus: () => invoke<string>("refresh_war_status"),
   launchGame: () => invoke<void>("launch_game"),

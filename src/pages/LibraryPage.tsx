@@ -27,6 +27,7 @@ import { toast } from "sonner";
 import type { ArchiveConflict, DeployStatusSummary, ModMeta, OptionGroup } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { formatBytes, formatDateShort, toAssetUrl } from "@/lib/format";
+import { useTranslation } from "react-i18next";
 import { EmptyState, PageShell } from "@/components/layout/PageShell";
 import { useContextMenu, type ContextMenuItem } from "@/components/ContextMenu";
 import {
@@ -63,6 +64,7 @@ function ModListRow({
   onToggleChecked: (checked: boolean, shiftKey: boolean) => void;
   onDragEndPersist: () => void;
 }) {
+  const { t } = useTranslation();
   const dragControls = useDragControls();
   const thumb = toAssetUrl(mod.preview_abs);
 
@@ -155,13 +157,13 @@ function ModListRow({
           {mod.is_locked && (
             <Badge tone="ok">
               <Lock className="h-2.5 w-2.5" />
-              联动
+              {t("library.lockedBadge")}
             </Badge>
           )}
           {mod.conflict_count > 0 && (
             <Badge tone="warn">
               <Layers className="h-2.5 w-2.5" />
-              叠加 ×{mod.conflict_count}
+              {t("library.conflictBadge", { count: mod.conflict_count })}
             </Badge>
           )}
         </div>
@@ -275,6 +277,7 @@ export function LibraryPage({
   const lastCheckedIdRef = useRef<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const { openMenu } = useContextMenu();
+  const { t } = useTranslation();
   /**
    * Mirror of the live drag order. `handleDragEndPersist` runs in the same render that the
    * final `onReorder` fired, so reading React state there would persist an order one frame
@@ -409,21 +412,21 @@ export function LibraryPage({
       {
         id: "mod:toggle",
         slot: "primary",
-        label: mod.enabled ? "禁用此 Mod" : "启用此 Mod",
+        label: mod.enabled ? t("ctx.modDisable") : t("ctx.modEnable"),
         icon: <Power className="h-3.5 w-3.5" />,
         onSelect: () => onToggleMod(mod.id, !mod.enabled),
       },
       {
         id: "mod:inspect",
         slot: "primary",
-        label: "查看详情与差分选项",
+        label: t("ctx.modInspect"),
         icon: <SlidersHorizontal className="h-3.5 w-3.5" />,
         onSelect: () => onSelectMod(mod.id),
       },
       {
         id: "mod:deploy",
         slot: "primary",
-        label: status.is_dirty ? "立即应用变更到游戏" : "同步到游戏目录",
+        label: status.is_dirty ? t("ctx.deployDirty") : t("ctx.deployClean"),
         icon: <RefreshCw className="h-3.5 w-3.5" />,
         disabled: busy,
         onSelect: onDeploy,
@@ -431,14 +434,14 @@ export function LibraryPage({
       {
         id: "mod:top",
         slot: "secondary",
-        label: "移至加载顺序最顶",
+        label: t("ctx.modMoveTop"),
         icon: <ArrowUpToLine className="h-3.5 w-3.5" />,
         onSelect: () => handleMoveEdge(mod.id, "top"),
       },
       {
         id: "mod:bottom",
         slot: "secondary",
-        label: "移至加载顺序最底（最高优先）",
+        label: t("ctx.modMoveBottom"),
         icon: <ArrowDownToLine className="h-3.5 w-3.5" />,
         onSelect: () => handleMoveEdge(mod.id, "bottom"),
       },
@@ -447,7 +450,7 @@ export function LibraryPage({
             {
               id: "mod:unlock",
               slot: "secondary" as const,
-              label: "解除联动锁定",
+              label: t("ctx.modUnlock"),
               icon: <Unlock className="h-3.5 w-3.5" />,
               onSelect: () => onUnlockMods([mod.id]),
             },
@@ -457,7 +460,7 @@ export function LibraryPage({
               {
                 id: "mod:lock-batch",
                 slot: "secondary" as const,
-                label: `锁定已选 ${batchTargets.length} 个 Mod 联动`,
+                label: t("ctx.modLockBatch", { count: batchTargets.length }),
                 icon: <Lock className="h-3.5 w-3.5" />,
                 onSelect: () => onLockMods(batchTargets),
               },
@@ -466,7 +469,7 @@ export function LibraryPage({
       {
         id: "mod:open-dir",
         slot: "navigation",
-        label: "打开 Mod 本地目录",
+        label: t("ctx.modOpenDir"),
         icon: <FolderOpen className="h-3.5 w-3.5" />,
         onSelect: () => onOpenDir(mod.mod_dir),
       },
@@ -475,7 +478,7 @@ export function LibraryPage({
             {
               id: "mod:open-link",
               slot: "navigation" as const,
-              label: "在系统浏览器打开来源页",
+              label: t("ctx.modOpenLink"),
               icon: <ExternalLink className="h-3.5 w-3.5" />,
               onSelect: () => onOpenLink(mod.link.trim()),
             },
@@ -484,19 +487,19 @@ export function LibraryPage({
       {
         id: "mod:copy-name",
         slot: "navigation",
-        label: "复制 Mod 名称",
+        label: t("ctx.modCopyName"),
         icon: <Copy className="h-3.5 w-3.5" />,
         onSelect: () => {
           void navigator.clipboard
             .writeText(mod.name)
-            .then(() => toast.success("已复制 Mod 名称"))
+            .then(() => toast.success(t("ctx.modCopyName")))
             .catch(() => {});
         },
       },
       {
         id: "mod:delete",
         slot: "danger",
-        label: "从本地库删除此 Mod",
+        label: t("ctx.modDelete"),
         icon: <Trash2 className="h-3.5 w-3.5" />,
         danger: true,
         onSelect: () => onDeleteMod(mod),
@@ -523,11 +526,11 @@ export function LibraryPage({
   const selectedArray = Array.from(selectedIds);
   const categoryOptions = useMemo(
     () => [
-      { value: "__ALL__", label: "全部分类" },
-      { value: "__UNCATEGORIZED__", label: "未分类" },
+      { value: "__ALL__", label: t("library.categoryAll") },
+      { value: "__UNCATEGORIZED__", label: t("library.categoryUncategorized") },
       ...categories.map((c) => ({ value: c, label: c })),
     ],
-    [categories]
+    [categories, t]
   );
 
   return (
@@ -540,7 +543,7 @@ export function LibraryPage({
               ref={searchInputRef}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder={`筛选 ${mods.length} 个 Mod...`}
+              placeholder={t("library.searchPlaceholder", { count: mods.length })}
               className="pl-8"
             />
           </div>
@@ -551,9 +554,9 @@ export function LibraryPage({
             layoutId="library-filter-seg"
             className="shrink-0"
             options={[
-              { value: "all", label: "全部" },
-              { value: "enabled", label: "已启用" },
-              { value: "conflict", label: "叠加" },
+              { value: "all", label: t("library.filterAll") },
+              { value: "enabled", label: t("library.filterEnabled") },
+              { value: "conflict", label: t("library.filterConflict") },
             ]}
           />
 
@@ -569,7 +572,7 @@ export function LibraryPage({
             <button
               type="button"
               onClick={() => onViewModeChange("list")}
-              title="极简列表视图（支持 6 点拖拽排序）"
+              title={t("library.viewListTitle")}
               className={cn(
                 "flex h-7 w-7 items-center justify-center rounded-md transition-colors cursor-pointer",
                 viewMode === "list"
@@ -582,7 +585,7 @@ export function LibraryPage({
             <button
               type="button"
               onClick={() => onViewModeChange("grid")}
-              title="封面画廊视图"
+              title={t("library.viewGridTitle")}
               className={cn(
                 "flex h-7 w-7 items-center justify-center rounded-md transition-colors cursor-pointer",
                 viewMode === "grid"
@@ -604,7 +607,7 @@ export function LibraryPage({
               onClick={() => setImportMenuOpen((v) => !v)}
             >
               <FolderPlus className="h-3.5 w-3.5" />
-              导入
+              {t("library.import")}
             </Button>
             <AnimatePresence>
               {importMenuOpen && (
@@ -618,7 +621,7 @@ export function LibraryPage({
                     animate={{ opacity: 1, y: 0, scale: 1 }}
                     exit={{ opacity: 0, y: -4, scale: 0.98 }}
                     transition={{ duration: 0.12 }}
-                    className="absolute right-0 top-9.5 z-40 w-48 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-1 shadow-xl backdrop-blur-xl"
+                    className="absolute right-0 top-9.5 z-40 w-52 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-1 shadow-xl backdrop-blur-xl"
                   >
                     <button
                       type="button"
@@ -628,7 +631,7 @@ export function LibraryPage({
                       }}
                       className="flex w-full items-center rounded-lg px-3 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] cursor-pointer"
                     >
-                      导入压缩包 (.zip / .7z / .rar)
+                      {t("library.importArchives")}
                     </button>
                     <button
                       type="button"
@@ -638,7 +641,7 @@ export function LibraryPage({
                       }}
                       className="flex w-full items-center rounded-lg px-3 py-2 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] cursor-pointer"
                     >
-                      导入 Mod 文件夹
+                      {t("library.importFolder")}
                     </button>
                   </motion.div>
                 </>
@@ -646,19 +649,19 @@ export function LibraryPage({
             </AnimatePresence>
           </div>
 
-          <Button variant="ghost" disabled={busy} onClick={onPurge} title="清除游戏目录内全部 patch">
+          <Button variant="ghost" disabled={busy} onClick={onPurge} title={t("library.purgeTitle")}>
             <Trash2 className="h-3.5 w-3.5" />
-            清除
+            {t("library.purge")}
           </Button>
 
           <Button
             variant={status.is_dirty ? "accent" : "primary"}
             disabled={busy}
             onClick={onDeploy}
-            className="w-[116px]"
+            className="min-w-[116px]"
           >
             <RefreshCw className={cn("h-3.5 w-3.5", busy && "animate-spin")} />
-            {status.is_dirty ? "应用变更" : "应用到游戏"}
+            {status.is_dirty ? t("library.applyDirty") : t("library.applyClean")}
           </Button>
         </>
       }
@@ -670,19 +673,19 @@ export function LibraryPage({
                 checked={selectAllState}
                 onCheckedChange={(v) => toggleSelectAll(v === true)}
               />
-              <span>全选</span>
+              <span>{t("library.selectAll")}</span>
             </label>
 
             {selectedArray.length > 0 ? (
               <div className="flex min-w-0 items-center gap-1.5">
                 <Badge tone="accent" className="min-w-[60px] justify-center tabular-nums">
-                  已选 {selectedArray.length}
+                  {t("library.selectedCount", { count: selectedArray.length })}
                 </Badge>
                 <Button size="sm" variant="ghost" onClick={() => onBatchToggle(selectedArray, true)}>
-                  启用
+                  {t("library.enable")}
                 </Button>
                 <Button size="sm" variant="ghost" onClick={() => onBatchToggle(selectedArray, false)}>
-                  禁用
+                  {t("library.disable")}
                 </Button>
                 <Button
                   size="sm"
@@ -691,11 +694,11 @@ export function LibraryPage({
                   onClick={() => onLockMods(selectedArray)}
                 >
                   <Lock className="h-3 w-3" />
-                  锁定联动
+                  {t("library.lock")}
                 </Button>
                 <Button size="sm" variant="ghost" onClick={() => onUnlockMods(selectedArray)}>
                   <Unlock className="h-3 w-3" />
-                  解锁
+                  {t("library.unlock")}
                 </Button>
               </div>
             ) : (
@@ -707,14 +710,18 @@ export function LibraryPage({
                 >
                   <HardDrive className="h-3 w-3" />
                   {!status.install_dir
-                    ? "未配置目录"
+                    ? t("library.dirUnset")
                     : status.can_hardlink
-                      ? "NTFS 硬链接"
-                      : "跨盘复制"}
+                      ? t("library.modeHardlink")
+                      : t("library.modeCopy")}
                 </Badge>
                 <span className="truncate text-[var(--text-muted)] tabular-nums">
-                  {status.total_patch_files} 个 patch · {formatBytes(status.total_bytes)}
-                  {status.conflicts.length > 0 && ` · ${status.conflicts.length} 处档案叠加`}
+                  {t("library.statusSummary", {
+                    files: status.total_patch_files,
+                    size: formatBytes(status.total_bytes),
+                  })}
+                  {status.conflicts.length > 0 &&
+                    t("library.statusConflicts", { count: status.conflicts.length })}
                 </span>
               </>
             )}
@@ -723,11 +730,11 @@ export function LibraryPage({
           <div className="flex shrink-0 items-center gap-1.5">
             <Button size="sm" variant="ghost" onClick={onOpenProfiles}>
               <Bookmark className="h-3.5 w-3.5" />
-              配装方案
+              {t("library.profiles")}
             </Button>
             <Button size="sm" variant="ghost" onClick={onOpenBisect}>
               <Bug className="h-3.5 w-3.5" />
-              崩溃排障
+              {t("library.bisect")}
             </Button>
           </div>
         </div>
@@ -739,8 +746,8 @@ export function LibraryPage({
             {filteredMods.length === 0 ? (
               <EmptyState
                 icon={<Layers className="h-5 w-5" />}
-                title="没有匹配的 Mod"
-                description="可直接拖入 .zip / .7z / 文件夹导入，或前往「探索市场」一键发现与下载。"
+                title={t("library.emptyTitle")}
+                description={t("library.emptyDesc")}
               />
             ) : viewMode === "grid" ? (
               <div className="grid grid-cols-1 gap-3 px-2 py-1 sm:grid-cols-2 xl:grid-cols-3">
@@ -781,7 +788,7 @@ export function LibraryPage({
                                 className="border-emerald-500/30 bg-emerald-50/92 text-emerald-800 shadow-xs backdrop-blur-md dark:border-emerald-400/30 dark:bg-zinc-900/88 dark:text-emerald-400"
                               >
                                 <Lock className="h-2.5 w-2.5" />
-                                联动
+                                {t("library.lockedBadge")}
                               </Badge>
                             )}
                             {mod.conflict_count > 0 && (
@@ -790,7 +797,7 @@ export function LibraryPage({
                                 className="border-[var(--accent-border)] bg-[var(--surface-elevated)]/90 text-[var(--accent)] shadow-xs backdrop-blur-md"
                               >
                                 <Layers className="h-2.5 w-2.5" />
-                                叠加 ×{mod.conflict_count}
+                                {t("library.conflictBadge", { count: mod.conflict_count })}
                               </Badge>
                             )}
                           </div>
@@ -819,7 +826,7 @@ export function LibraryPage({
                           </div>
                         </div>
                         <div className="mt-0.5 truncate text-[11.5px] text-[var(--text-muted)]">
-                          {mod.description.trim() || "暂无简介"}
+                          {mod.description.trim() || t("library.noDesc")}
                         </div>
                         <div className="mt-2 flex items-center justify-between text-[11px] text-[var(--text-muted)] tabular-nums">
                           <span>{formatBytes(mod.total_bytes)}</span>
@@ -884,7 +891,7 @@ export function LibraryPage({
               >
                 <span className="flex items-center gap-2 text-xs font-medium text-[var(--text-primary)]">
                   <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  配置已变动，待同步到游戏目录
+                  {t("library.dirtyBanner")}
                 </span>
                 <Button
                   variant="accent"
@@ -894,7 +901,7 @@ export function LibraryPage({
                   className="rounded-full px-3.5"
                 >
                   <RefreshCw className={cn("h-3 w-3", busy && "animate-spin")} />
-                  立即硬链接同步
+                  {t("library.dirtySyncNow")}
                 </Button>
               </motion.div>
             )}

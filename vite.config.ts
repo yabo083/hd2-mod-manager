@@ -28,8 +28,20 @@ export default defineConfig({
           if (id.includes("lucide-react")) {
             return "vendor-icons";
           }
-          if (id.includes("@tauri-apps") || id.includes("sonner")) {
+          if (id.includes("@tauri-apps") || id.includes("sonner") || id.includes("i18next")) {
             return "vendor-tauri";
+          }
+          if (
+            id.includes("react-markdown") ||
+            id.includes("remark-") ||
+            id.includes("unified") ||
+            id.includes("micromark") ||
+            id.includes("mdast") ||
+            id.includes("hast") ||
+            id.includes("unist") ||
+            id.includes("vfile")
+          ) {
+            return "vendor-markdown";
           }
         },
       },

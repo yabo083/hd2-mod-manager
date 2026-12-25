@@ -78,6 +78,9 @@ pub fn load_settings(paths: &AppPaths) -> AppSettings {
     if let Some(accent) = normalize_hex_color(&parsed.accent_color) {
         settings.accent_color = accent;
     }
+    if matches!(parsed.language.as_str(), "system" | "zh-CN" | "en-US") {
+        settings.language = parsed.language;
+    }
     if parsed.window_width >= 800 && parsed.window_height >= 520 {
         settings.window_width = parsed.window_width;
         settings.window_height = parsed.window_height;
