@@ -23,6 +23,7 @@ use crate::core::models::{
 use crate::core::nxm;
 use crate::core::options;
 use crate::core::paths::{AppPaths, STEAM_APP_ID};
+use crate::core::profiles::{self, LoadoutImportReport, ModProfile};
 use crate::core::repository;
 use crate::core::war_api;
 
@@ -41,6 +42,7 @@ struct LibrarySnapshot {
     war_text: String,
     cache_stats: CacheStats,
     favorites: Vec<RemoteMod>,
+    profiles: Vec<ModProfile>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -101,6 +103,7 @@ fn build_library_snapshot(state: &AppState) -> LibrarySnapshot {
         war_text: war_api::load_cached_text(&state.paths),
         cache_stats: state.image_cache.stats(),
         favorites: favorites::load_favorites(&state.paths),
+        profiles: profiles::list_profiles(&state.paths),
     }
 }
 
@@ -472,6 +475,83 @@ fn toggle_favorite(
 }
 
 #[tauri::command]
+fn save_profile(
+    state: State<'_, AppState>,
+    name: String,
+    existing_id: Option<String>,
+) -> Result<(ModProfile, LibrarySnapshot), String> {
+    let prof = profiles::save_profile(&state.paths, &name, existing_id.as_deref())?;
+    Ok((prof, build_library_snapshot(&state)))
+}
+
+#[tauri::command]
+fn switch_profile(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<(ModProfile, LibrarySnapshot), String> {
+    let prof = profiles::switch_profile(&state.paths, &profile_id)?;
+    Ok((prof, build_library_snapshot(&state)))
+}
+
+#[tauri::command]
+fn delete_profile(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<LibrarySnapshot, String> {
+    profiles::delete_profile(&state.paths, &profile_id)?;
+    Ok(build_library_snapshot(&state))
+}
+
+#[tauri::command]
+async fn bisect_deploy_subset(
+    state: State<'_, AppState>,
+    enabled_ids: Vec<String>,
+) -> Result<(DeployResult, LibrarySnapshot), String> {
+    let paths = state.paths.clone();
+    let settings = config::load_settings(&paths);
+    let install_dir = config::load_install_dir(&paths)
+        .filter(|p| p.is_dir())
+        .ok_or_else(|| "请先在「账号与设置」中配置有效的 Helldivers 2 data 目录".to_string())?;
+    let mode = settings.deploy_mode.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        // Snapshot previous enabled IDs so any deploy failure cleanly rolls back `mod.yml`
+        let prev_enabled: Vec<String> = repository::list_mods(&paths)
+            .into_iter()
+            .filter(|m| m.enabled)
+            .map(|m| m.id)
+            .collect();
+
+        profiles::apply_exact_enabled_set(&paths, &enabled_ids)?;
+        match deploy::deploy(&paths, &install_dir, &mode) {
+            Ok(dep) => Ok(dep),
+            Err(err) => {
+                let _ = profiles::apply_exact_enabled_set(&paths, &prev_enabled);
+                Err(err)
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    Ok((res, build_library_snapshot(&state)))
+}
+
+#[tauri::command]
+fn export_loadout_json(state: State<'_, AppState>) -> Result<String, String> {
+    profiles::export_loadout_json(&state.paths)
+}
+
+#[tauri::command]
+fn import_loadout_json(
+    state: State<'_, AppState>,
+    raw_json: String,
+) -> Result<(LoadoutImportReport, LibrarySnapshot), String> {
+    let rep = profiles::import_loadout_json(&state.paths, &raw_json)?;
+    Ok((rep, build_library_snapshot(&state)))
+}
+
+#[tauri::command]
 async fn get_remote_files(
     state: State<'_, AppState>,
     mod_item: RemoteMod,
@@ -702,6 +782,12 @@ pub fn run() {
             register_nxm,
             search_marketplace,
             toggle_favorite,
+            save_profile,
+            switch_profile,
+            delete_profile,
+            bisect_deploy_subset,
+            export_loadout_json,
+            import_loadout_json,
             get_remote_files,
             cache_cover_image,
             clear_image_cache,
@@ -817,5 +903,91 @@ mod tests {
         assert_eq!(cache.stats().file_count, 1);
         assert_eq!(cache.clear(), 1);
         assert_eq!(cache.stats().file_count, 0);
+    }
+
+    #[test]
+    fn test_profiles_and_loadout_roundtrip() {
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        paths.ensure_runtime_dirs().unwrap();
+
+        for (id, order, enabled) in [("mod_1", 0, true), ("mod_2", 1, false)] {
+            let mdir = paths.mods_dir().join(id);
+            std::fs::create_dir_all(&mdir).unwrap();
+            let meta = ModMeta {
+                id: id.into(),
+                guid: String::new(),
+                name: id.into(),
+                author: String::new(),
+                link: String::new(),
+                order,
+                enabled,
+                description: String::new(),
+                category: String::new(),
+                preview: None,
+                mod_dir: mdir.to_string_lossy().to_string(),
+                preview_abs: None,
+                payload_mtime: 0.0,
+                total_bytes: 0,
+                is_locked: false,
+                conflict_count: 0,
+                option_count: 0,
+            };
+            repository::save_meta(&meta).unwrap();
+        }
+
+        let prof = profiles::save_profile(&paths, "战术风", None).unwrap();
+        assert_eq!(prof.enabled_count, 1);
+
+        // Flip state, then switch back to profile
+        profiles::apply_exact_enabled_set(&paths, &["mod_2".into()]).unwrap();
+        assert!(!repository::get_mod(&paths, "mod_1").unwrap().enabled);
+        assert!(repository::get_mod(&paths, "mod_2").unwrap().enabled);
+
+        profiles::switch_profile(&paths, &prof.id).unwrap();
+        assert!(repository::get_mod(&paths, "mod_1").unwrap().enabled);
+        assert!(!repository::get_mod(&paths, "mod_2").unwrap().enabled);
+
+        // Loadout export & import
+        let exported = profiles::export_loadout_json(&paths).unwrap();
+        profiles::apply_exact_enabled_set(&paths, &[]).unwrap();
+        let rep = profiles::import_loadout_json(&paths, &exported).unwrap();
+        assert_eq!(rep.matched_count, 1);
+        assert!(repository::get_mod(&paths, "mod_1").unwrap().enabled);
+
+        // Regression test P1-3: reject unsupported schema_version
+        let bad_ver = r#"{"schema_version": 99, "exported_at": "", "mods": []}"#;
+        assert!(profiles::import_loadout_json(&paths, bad_ver).is_err());
+
+        // Regression test P0-2: restoring empty selected_choices clears all option checkboxes
+        options::save_groups(
+            &paths,
+            "mod_1",
+            &[OptionGroup {
+                id: "g1".into(),
+                name: "组1".into(),
+                description: String::new(),
+                image: None,
+                multiple: true,
+                choices: vec![OptionChoice {
+                    id: "c1".into(),
+                    name: "项1".into(),
+                    description: String::new(),
+                    image: None,
+                    payload: Some("payloads/a".into()),
+                    selected: false,
+                    children: vec![],
+                }],
+            }],
+        )
+        .unwrap();
+        let prof_empty = profiles::save_profile(&paths, "全不勾", None).unwrap();
+        // Now check c1
+        let mut gs = options::load_groups(&paths, "mod_1");
+        gs[0].choices[0].selected = true;
+        options::save_groups(&paths, "mod_1", &gs).unwrap();
+        // Switch back to prof_empty -> c1 MUST become false!
+        profiles::switch_profile(&paths, &prof_empty.id).unwrap();
+        assert!(!options::load_groups(&paths, "mod_1")[0].choices[0].selected);
     }
 }

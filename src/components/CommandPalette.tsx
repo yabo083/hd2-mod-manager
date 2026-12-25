@@ -64,12 +64,18 @@ export function CommandPalette({
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+
   useEffect(() => {
-    if (open) {
-      setQuery("");
-      setActiveIndex(0);
-      window.setTimeout(() => inputRef.current?.focus(), 20);
-    }
+    if (!open) return;
+    prevFocusRef.current = document.activeElement as HTMLElement | null;
+    setQuery("");
+    setActiveIndex(0);
+    const tid = window.setTimeout(() => inputRef.current?.focus(), 20);
+    return () => {
+      window.clearTimeout(tid);
+      prevFocusRef.current?.focus?.();
+    };
   }, [open]);
 
   const items = useMemo<PaletteCommand[]>(() => {
@@ -182,34 +188,41 @@ export function CommandPalette({
     setActiveIndex(0);
   }, [query, open]);
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      onClose();
-      return;
-    }
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      setActiveIndex((i) => (items.length ? (i + 1) % items.length : 0));
-      return;
-    }
-    if (e.key === "ArrowUp") {
-      e.preventDefault();
-      setActiveIndex((i) => (items.length ? (i - 1 + items.length) % items.length : 0));
-      return;
-    }
-    if (e.key === "Enter") {
-      e.preventDefault();
-      const target = items[activeIndex];
-      if (!target) return;
-      if (e.shiftKey && target.onAltRun) {
-        target.onAltRun();
-      } else {
-        target.onRun();
+  // Global keydown while palette is open so clicking scrollbar/headers never breaks keyboard nav
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
         onClose();
+        return;
       }
-    }
-  };
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setActiveIndex((i) => (items.length ? (i + 1) % items.length : 0));
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setActiveIndex((i) => (items.length ? (i - 1 + items.length) % items.length : 0));
+        return;
+      }
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const target = items[Math.min(activeIndex, Math.max(0, items.length - 1))];
+        if (!target) return;
+        if (e.shiftKey && target.onAltRun) {
+          target.onAltRun();
+        } else {
+          target.onRun();
+          onClose();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, items, activeIndex, onClose]);
 
   return (
     <AnimatePresence>
@@ -228,7 +241,6 @@ export function CommandPalette({
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.97, y: -6 }}
             transition={{ type: "spring", stiffness: 460, damping: 34 }}
-            onKeyDown={handleKeyDown}
             className="relative z-10 flex w-[92vw] max-w-[580px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] shadow-2xl"
           >
             {/* Search input header */}

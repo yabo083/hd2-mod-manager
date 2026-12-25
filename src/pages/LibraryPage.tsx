@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Bookmark,
+  Bug,
   FolderPlus,
   GripVertical,
   HardDrive,
@@ -198,6 +200,8 @@ export function LibraryPage({
   onImportFolder,
   onOpenDir,
   onOpenLink,
+  onOpenProfiles,
+  onOpenBisect,
 }: {
   mods: ModMeta[];
   status: DeployStatusSummary;
@@ -229,6 +233,8 @@ export function LibraryPage({
   onImportFolder: () => void;
   onOpenDir: (path: string) => void;
   onOpenLink: (url: string) => void;
+  onOpenProfiles: () => void;
+  onOpenBisect: () => void;
 }) {
   const [search, setSearch] = useState("");
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
@@ -244,6 +250,11 @@ export function LibraryPage({
     setOrderedMods(mods);
     dirtyOrderRef.current = false;
   }, [mods]);
+
+  // Clear batch selection when switching to gallery view so hidden checkboxes don't confuse users
+  useEffect(() => {
+    if (viewMode === "grid") setSelectedIds(new Set());
+  }, [viewMode]);
 
   const categories = useMemo(() => {
     const s = new Set<string>();
@@ -356,12 +367,9 @@ export function LibraryPage({
               ref={searchInputRef}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder={`搜索 ${mods.length} 个 Mod...`}
-              className="pl-8 pr-12"
+              placeholder={`筛选 ${mods.length} 个 Mod...`}
+              className="pl-8"
             />
-            <kbd className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-1.5 py-0.5 font-mono-code text-[10px] text-[var(--text-muted)]">
-              Ctrl K
-            </kbd>
           </div>
 
           <SegmentedControl
@@ -529,6 +537,15 @@ export function LibraryPage({
                 {status.total_patch_files} 个 patch · {formatBytes(status.total_bytes)}
                 {status.conflicts.length > 0 && ` · ${status.conflicts.length} 处档案叠加`}
               </span>
+              <div className="flex-1" />
+              <Button size="sm" variant="ghost" onClick={onOpenProfiles}>
+                <Bookmark className="h-3.5 w-3.5" />
+                配装方案
+              </Button>
+              <Button size="sm" variant="ghost" onClick={onOpenBisect}>
+                <Bug className="h-3.5 w-3.5" />
+                崩溃排障
+              </Button>
             </>
           )}
         </div>

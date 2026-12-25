@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
+  Bookmark,
+  Bug,
   Compass,
   Download,
   FolderUp,
@@ -29,6 +31,8 @@ import { Button, Modal } from "@/components/ui/primitives";
 import { TitleBar } from "@/components/TitleBar";
 import { AuthSheet } from "@/components/AuthSheet";
 import { CommandPalette } from "@/components/CommandPalette";
+import { ProfilesModal } from "@/components/ProfilesModal";
+import { CrashBisectModal } from "@/components/CrashBisectModal";
 import { LibraryPage } from "@/pages/LibraryPage";
 import {
   MarketplacePage,
@@ -54,6 +58,13 @@ export function App() {
   const [tasks, setTasks] = useState<DownloadTaskItem[]>([]);
   const [dragHovering, setDragHovering] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [profilesOpen, setProfilesOpen] = useState(false);
+  const [bisectOpen, setBisectOpen] = useState(false);
+  const [systemDark, setSystemDark] = useState(() =>
+    window.matchMedia("(prefers-color-scheme: dark)").matches
+  );
+  const opacitySaveTimerRef = useRef<number | null>(null);
+  const activeOptReqRef = useRef(0);
   const [confirmState, setConfirmState] = useState<{
     title: string;
     description: string;
@@ -63,33 +74,60 @@ export function App() {
   } | null>(null);
 
   const applyVisualSettings = useCallback(
-    (theme: "system" | "dark" | "light", material: string, opacity: number) => {
-      const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-      const isDark = theme === "dark" || (theme === "system" && prefersDark);
+    (theme: "system" | "dark" | "light", material: string, opacity: number, sysDark: boolean) => {
+      const isDark = theme === "dark" || (theme === "system" && sysDark);
       document.documentElement.classList.toggle("dark", isDark);
+      document.documentElement.setAttribute("data-material", material);
       const alpha = material === "solid" ? 1 : Math.max(0.55, Math.min(1, opacity / 100));
       document.documentElement.style.setProperty("--surface-alpha", alpha.toFixed(2));
     },
     []
   );
 
+  const refreshActiveGroups = useCallback(async (modId: string) => {
+    const seq = ++activeOptReqRef.current;
+    try {
+      const groups = await api.getModOptions(modId);
+      if (seq === activeOptReqRef.current) setActiveGroups(groups);
+    } catch {
+      if (seq === activeOptReqRef.current) setActiveGroups([]);
+    }
+  }, []);
+
+  const applySnapshotAndRefresh = useCallback(
+    (next: LibrarySnapshot) => {
+      setSnap(next);
+      if (activeModId && next.mods.some((m) => m.id === activeModId)) {
+        void refreshActiveGroups(activeModId);
+      }
+    },
+    [activeModId, refreshActiveGroups]
+  );
+
   const loadSnapshot = useCallback(async () => {
     const s = await api.getSnapshot();
     setSnap(s);
-    applyVisualSettings(s.settings.theme, s.settings.window_material, s.settings.surface_opacity);
-  }, [applyVisualSettings]);
+    applyVisualSettings(
+      s.settings.theme,
+      s.settings.window_material,
+      s.settings.surface_opacity,
+      systemDark
+    );
+  }, [applyVisualSettings, systemDark]);
 
-  // Global Ctrl+K Command Palette shortcut
+  // Global Ctrl+K Command Palette shortcut (respects IME, modifiers & open Radix modals!)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.shiftKey || e.altKey) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        if (!paletteOpen && document.querySelector('[role="dialog"]')) return;
         e.preventDefault();
         setPaletteOpen((v) => !v);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [paletteOpen]);
 
   useEffect(() => {
     void loadSnapshot();
@@ -101,12 +139,14 @@ export function App() {
 
   useEffect(() => {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const listener = () => {
+    const listener = (ev: MediaQueryListEvent) => {
+      setSystemDark(ev.matches);
       if (snap?.settings.theme === "system") {
         applyVisualSettings(
           "system",
           snap.settings.window_material,
-          snap.settings.surface_opacity
+          snap.settings.surface_opacity,
+          ev.matches
         );
       }
     };
@@ -177,12 +217,7 @@ export function App() {
 
   const handleSelectMod = async (modId: string) => {
     setActiveModId(modId);
-    try {
-      const groups = await api.getModOptions(modId);
-      setActiveGroups(groups);
-    } catch {
-      setActiveGroups([]);
-    }
+    await refreshActiveGroups(modId);
   };
 
   const handleToggleMod = async (modId: string, enabled: boolean) => {
@@ -367,37 +402,68 @@ export function App() {
 
   const handleThemeChange = async (theme: "system" | "dark" | "light") => {
     if (snap) {
-      applyVisualSettings(theme, snap.settings.window_material, snap.settings.surface_opacity);
+      applyVisualSettings(
+        theme,
+        snap.settings.window_material,
+        snap.settings.surface_opacity,
+        systemDark
+      );
     }
-    const next = await api.updateSettings({ theme });
-    setSnap(next);
+    try {
+      const next = await api.updateSettings({ theme });
+      setSnap(next);
+    } catch (e) {
+      toast.error(`保存主题失败：${String(e)}`);
+    }
   };
 
   const handleMaterialChange = async (
     windowMaterial: "mica" | "mica_alt" | "acrylic" | "solid"
   ) => {
     if (snap) {
-      applyVisualSettings(snap.settings.theme, windowMaterial, snap.settings.surface_opacity);
+      applyVisualSettings(
+        snap.settings.theme,
+        windowMaterial,
+        snap.settings.surface_opacity,
+        systemDark
+      );
     }
-    const next = await api.updateSettings({ windowMaterial });
-    setSnap(next);
+    try {
+      const next = await api.updateSettings({ windowMaterial });
+      setSnap(next);
+    } catch (e) {
+      toast.error(`切换窗口材质失败：${String(e)}`);
+    }
   };
 
-  const handleOpacityChange = async (surfaceOpacity: number) => {
+  const handleOpacityChange = (surfaceOpacity: number) => {
+    // Immediate 60/120fps visual update; debounce YAML disk persistence (260ms)
     if (snap) {
-      applyVisualSettings(snap.settings.theme, snap.settings.window_material, surfaceOpacity);
+      applyVisualSettings(snap.settings.theme, snap.settings.window_material, surfaceOpacity, systemDark);
       setSnap({ ...snap, settings: { ...snap.settings, surface_opacity: surfaceOpacity } });
     }
-    const next = await api.updateSettings({ surfaceOpacity });
-    setSnap(next);
+    if (opacitySaveTimerRef.current !== null) {
+      window.clearTimeout(opacitySaveTimerRef.current);
+    }
+    opacitySaveTimerRef.current = window.setTimeout(() => {
+      opacitySaveTimerRef.current = null;
+      void api
+        .updateSettings({ surfaceOpacity })
+        .then((next) => setSnap(next))
+        .catch(() => {});
+    }, 260);
   };
 
   const handleLibraryViewChange = async (libraryView: "list" | "grid") => {
     if (snap) {
       setSnap({ ...snap, settings: { ...snap.settings, library_view: libraryView } });
     }
-    const next = await api.updateSettings({ libraryView });
-    setSnap(next);
+    try {
+      const next = await api.updateSettings({ libraryView });
+      setSnap(next);
+    } catch (e) {
+      toast.error(`保存视图失败：${String(e)}`);
+    }
   };
 
   const handleDeployModeChange = async (deployMode: "auto" | "hardlink" | "copy") => {
@@ -505,7 +571,9 @@ export function App() {
   };
 
   const activeDownloads = tasks.filter((t) => t.status === "running").length;
-  const isCurrentlyDark = document.documentElement.classList.contains("dark");
+  const isCurrentlyDark =
+    snap?.settings.theme === "dark" ||
+    ((snap?.settings.theme ?? "system") === "system" && systemDark);
 
   const navItems: Array<{
     id: NavPage;
@@ -654,6 +722,8 @@ export function App() {
                 onImportFolder={() => void handleImportFolder()}
                 onOpenDir={(p) => void api.openPath(p)}
                 onOpenLink={(u) => void api.openPath(u)}
+                onOpenProfiles={() => setProfilesOpen(true)}
+                onOpenBisect={() => setBisectOpen(true)}
               />
             ) : page === "market" ? (
               <MarketplacePage
@@ -775,6 +845,40 @@ export function App() {
               toast.success("已清空全部封面缓存");
             })
           }
+          extraCommands={[
+            {
+              id: "act:profiles",
+              group: "快捷操作",
+              title: "管理配装方案（Profiles）与导入/导出清单",
+              subtitle: `当前已保存 ${snap?.profiles.length ?? 0} 套配装方案`,
+              icon: <Bookmark className="h-4 w-4" />,
+              onRun: () => setProfilesOpen(true),
+            },
+            {
+              id: "act:bisect",
+              group: "快捷操作",
+              title: "启动二分法崩溃排查向导",
+              subtitle: "折半部署硬链接，快速定位更新后致崩 Mod",
+              icon: <Bug className="h-4 w-4" />,
+              onRun: () => setBisectOpen(true),
+            },
+          ]}
+        />
+
+        <ProfilesModal
+          open={profilesOpen}
+          onOpenChange={setProfilesOpen}
+          profiles={snap?.profiles ?? []}
+          onSnapshot={applySnapshotAndRefresh}
+          onDeployAfterSwitch={handleDeploy}
+        />
+
+        <CrashBisectModal
+          open={bisectOpen}
+          onOpenChange={setBisectOpen}
+          mods={snap?.mods ?? []}
+          installDir={snap?.status.install_dir ?? null}
+          onSnapshot={applySnapshotAndRefresh}
         />
 
         {/* Unified Animated Radix Confirmation Dialog (Zero ugly window.confirm!) */}

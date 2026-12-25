@@ -38,6 +38,7 @@ export function TitleBar({
         <button
           type="button"
           onClick={onOpenPalette}
+          onDoubleClick={(e) => e.stopPropagation()}
           className="flex h-6.5 w-64 items-center justify-between rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-2.5 text-[11px] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] cursor-pointer"
         >
           <span className="inline-flex items-center gap-1.5">
