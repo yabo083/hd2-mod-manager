@@ -16,13 +16,13 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           if (!id.includes("node_modules")) return;
-          if (id.includes("react-dom") || id.includes("/react/") || id.includes("\\react\\")) {
+          if (/[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/.test(id)) {
             return "vendor-react";
           }
           if (id.includes("motion") || id.includes("framer-motion")) {
             return "vendor-motion";
           }
-          if (id.includes("@radix-ui")) {
+          if (id.includes("@radix-ui") || id.includes("@floating-ui") || id.includes("cmdk")) {
             return "vendor-radix";
           }
           if (id.includes("lucide-react")) {

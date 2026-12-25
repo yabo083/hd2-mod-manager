@@ -265,17 +265,6 @@ input[type="range"].hd2-slider:focus-visible {
   border-radius: 6px;
 }
 
-/* Native top-layer Popover shell for custom ContextMenu */
-.hd2-context-popover[popover] {
-  margin: 0;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  overflow: visible;
-  pointer-events: auto;
-}
-
 .font-mono-code {
   font-family: var(--font-mono);
 }

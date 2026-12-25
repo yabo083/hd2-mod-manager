@@ -235,7 +235,7 @@ export function MarketplacePage({
   const [detailMod, setDetailMod] = useState<RemoteMod | null>(null);
   const [detailFiles, setDetailFiles] = useState<RemoteFile[]>([]);
   const [loadingFiles, setLoadingFiles] = useState(false);
-  const { openMenu } = useContextMenu();
+  const { registerMenu } = useContextMenu();
 
   const reqSeqRef = useRef(0);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -922,12 +922,8 @@ export function MarketplacePage({
                 <div
                   key={`${mod.source}:${mod.remote_id}`}
                   onClick={() => void openDetail(mod)}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    openMenu({
-                      x: e.clientX,
-                      y: e.clientY,
+                  onContextMenu={() => {
+                    registerMenu({
                       title: mod.name,
                       items: [
                         {

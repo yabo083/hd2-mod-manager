@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
+import { Command } from "cmdk";
 import {
   Compass,
   Download,
@@ -12,9 +14,7 @@ import {
   Sun,
   Trash2,
 } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
 import type { ModMeta } from "@/lib/api";
-import { cn } from "@/lib/cn";
 import { formatBytes, toAssetUrl } from "@/lib/format";
 import { Badge } from "@/components/ui/primitives";
 
@@ -30,6 +30,8 @@ export interface PaletteCommand {
   onRun: () => void;
   onAltRun?: () => void;
 }
+
+const GROUP_ORDER: readonly PaletteCommand["group"][] = ["快捷操作", "页面导航", "本地 Mod"];
 
 export function CommandPalette({
   open,
@@ -60,25 +62,18 @@ export function CommandPalette({
   onClearCache: () => void;
   extraCommands?: PaletteCommand[];
 }) {
-  const [query, setQuery] = useState("");
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [search, setSearch] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
-
   const prevFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    if (!open) return;
-    prevFocusRef.current = document.activeElement as HTMLElement | null;
-    setQuery("");
-    setActiveIndex(0);
-    const tid = window.setTimeout(() => inputRef.current?.focus(), 20);
-    return () => {
-      window.clearTimeout(tid);
-      prevFocusRef.current?.focus?.();
-    };
+    if (!open) {
+      // Reset while closed so the next Dialog mount starts cleanly with empty search
+      setSearch("");
+    }
   }, [open]);
 
-  const items = useMemo<PaletteCommand[]>(() => {
+  const allCommands = useMemo<PaletteCommand[]>(() => {
     const actions: PaletteCommand[] = [
       {
         id: "act:deploy",
@@ -161,19 +156,11 @@ export function CommandPalette({
       },
     }));
 
-    const all = [...actions, ...modItems];
-    const q = query.trim().toLowerCase();
-    if (!q) return all.slice(0, 14);
-    return all
-      .filter((it) =>
-        `${it.title} ${it.subtitle ?? ""} ${it.group}`.toLowerCase().includes(q)
-      )
-      .slice(0, 16);
+    return [...actions, ...modItems];
   }, [
     mods,
     isDark,
     isDirty,
-    query,
     extraCommands,
     onDeploy,
     onLaunchGame,
@@ -184,79 +171,77 @@ export function CommandPalette({
     onToggleMod,
   ]);
 
-  useEffect(() => {
-    setActiveIndex(0);
-  }, [query, open]);
+  const commandById = useMemo(() => {
+    const map = new Map<string, PaletteCommand>();
+    for (const cmd of allCommands) {
+      map.set(cmd.id, cmd);
+    }
+    return map;
+  }, [allCommands]);
 
-  // The list shrinks as the query narrows; `activeIndex` can otherwise dangle past the end and
-  // leave nothing highlighted even though Enter would still fire on a phantom index.
-  const safeActiveIndex = items.length > 0 ? Math.min(activeIndex, items.length - 1) : 0;
-
-  // Global keydown while palette is open so clicking scrollbar/headers never breaks keyboard nav
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-        return;
-      }
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setActiveIndex((i) => (items.length ? (i + 1) % items.length : 0));
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setActiveIndex((i) => (items.length ? (i - 1 + items.length) % items.length : 0));
-        return;
-      }
-      if (e.key === "Enter") {
-        e.preventDefault();
-        const target = items[safeActiveIndex];
-        if (!target) return;
-        if (e.shiftKey && target.onAltRun) {
-          target.onAltRun();
-        } else {
-          target.onRun();
-          onClose();
-        }
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, items, safeActiveIndex, onClose]);
+  const groupedCommands = useMemo(() => {
+    const hasQuery = search.trim().length > 0;
+    return GROUP_ORDER.map((group) => {
+      const list = allCommands.filter((c) => c.group === group);
+      return {
+        group,
+        items: group === "本地 Mod" && !hasQuery ? list.slice(0, 8) : list,
+      };
+    }).filter((g) => g.items.length > 0);
+  }, [allCommands, search]);
 
   return (
-    <AnimatePresence>
-      {open && (
-        <div className="fixed inset-0 z-50 flex items-start justify-center pt-[12vh]">
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.14 }}
-            onClick={onClose}
-            className="fixed inset-0 bg-black/40 backdrop-blur-[4px]"
-          />
-          <motion.div
-            initial={{ opacity: 0, scale: 0.96, y: -8 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.97, y: -6 }}
-            transition={{ type: "spring", stiffness: 460, damping: 34 }}
-            role="dialog"
-            aria-modal="true"
-            aria-label="命令面板"
-            className="relative z-10 flex w-[92vw] max-w-[580px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] shadow-2xl"
+    <Dialog.Root
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[4px]" />
+        <Dialog.Content
+          aria-label="命令面板"
+          onOpenAutoFocus={(e) => {
+            prevFocusRef.current = document.activeElement as HTMLElement | null;
+            e.preventDefault();
+            inputRef.current?.focus();
+          }}
+          onCloseAutoFocus={(e) => {
+            e.preventDefault();
+            prevFocusRef.current?.focus?.();
+          }}
+          className="fixed left-1/2 top-[12vh] z-50 w-[92vw] max-w-[580px] -translate-x-1/2 overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] shadow-2xl outline-none"
+        >
+          <Dialog.Title className="sr-only">命令面板</Dialog.Title>
+          <Dialog.Description className="sr-only">
+            搜索本地 Mod、切换页面或执行快捷操作
+          </Dialog.Description>
+
+          <Command
+            loop
+            label="命令面板"
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === "Enter" && e.shiftKey) {
+                const activeVal = e.currentTarget
+                  .querySelector('[cmdk-item][aria-selected="true"]')
+                  ?.getAttribute("data-value");
+                const target = activeVal ? commandById.get(activeVal) : undefined;
+                if (target?.onAltRun) {
+                  e.preventDefault();
+                  target.onAltRun();
+                }
+              }
+            }}
+            className="flex flex-col"
           >
             {/* Search input header */}
             <div className="flex h-12 items-center gap-3 border-b border-[var(--border-hairline)] px-4">
               <Search className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
-              <input
+              <Command.Input
                 ref={inputRef}
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
+                value={search}
+                onValueChange={setSearch}
                 placeholder="搜索 Mod、切换页面或执行快捷操作..."
                 className="flex-1 bg-transparent text-[13.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
               />
@@ -265,74 +250,68 @@ export function CommandPalette({
               </kbd>
             </div>
 
-            {/* Results */}
-            <div className="max-h-[380px] overflow-y-auto p-2">
-              {items.length === 0 ? (
-                <div className="py-10 text-center text-xs text-[var(--text-muted)]">
-                  未找到匹配的命令或 Mod
-                </div>
-              ) : (
-                items.map((item, idx) => {
-                  const selected = idx === safeActiveIndex;
-                  const showGroup = idx === 0 || items[idx - 1].group !== item.group;
-                  return (
-                    <div key={item.id}>
-                      {showGroup && (
-                        <div className="px-2.5 pt-2 pb-1 text-[10.5px] font-medium text-[var(--text-muted)]">
-                          {item.group}
+            {/* Results powered by cmdk fuzzy scoring & keyboard navigation */}
+            <Command.List className="max-h-[380px] overflow-y-auto p-2">
+              <Command.Empty className="py-10 text-center text-xs text-[var(--text-muted)]">
+                未找到匹配的命令或 Mod
+              </Command.Empty>
+
+              {groupedCommands.map(({ group, items }) => (
+                <Command.Group
+                  key={group}
+                  heading={group}
+                  className="[&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:pt-2 [&_[cmdk-group-heading]]:pb-1 [&_[cmdk-group-heading]]:text-[10.5px] [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-[var(--text-muted)]"
+                >
+                  {items.map((item) => (
+                    <Command.Item
+                      key={item.id}
+                      value={item.id}
+                      keywords={[item.title, item.subtitle ?? "", item.group]}
+                      onSelect={() => {
+                        item.onRun();
+                        onClose();
+                      }}
+                      className="flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer data-[selected=true]:bg-[var(--surface-selected)]"
+                    >
+                      {item.thumb ? (
+                        <img
+                          src={item.thumb}
+                          alt=""
+                          loading="lazy"
+                          className="h-7 w-7 shrink-0 rounded-md border border-[var(--border-hairline)] object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[var(--surface-subtle)] text-[var(--text-secondary)]">
+                          {item.icon ?? <Sparkles className="h-3.5 w-3.5" />}
                         </div>
                       )}
-                      <button
-                        type="button"
-                        onMouseEnter={() => setActiveIndex(idx)}
-                        onClick={() => {
-                          item.onRun();
-                          onClose();
-                        }}
-                        className={cn(
-                          "flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer",
-                          selected ? "bg-[var(--surface-selected)]" : "hover:bg-[var(--surface-subtle)]"
-                        )}
-                      >
-                        {item.thumb ? (
-                          <img
-                            src={item.thumb}
-                            alt=""
-                            className="h-7 w-7 shrink-0 rounded-md object-cover border border-[var(--border-hairline)]"
-                          />
-                        ) : (
-                          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[var(--surface-subtle)] text-[var(--text-secondary)]">
-                            {item.icon ?? <Sparkles className="h-3.5 w-3.5" />}
-                          </div>
-                        )}
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate text-[13px] font-medium text-[var(--text-primary)]">
-                            {item.title}
-                          </div>
-                          {item.subtitle && (
-                            <div className="truncate text-[11px] text-[var(--text-secondary)]">
-                              {item.subtitle}
-                            </div>
-                          )}
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                          {item.title}
                         </div>
-                        {item.badge && (
-                          <Badge tone={item.mod ? "ok" : "accent"}>{item.badge}</Badge>
+                        {item.subtitle && (
+                          <div className="truncate text-[11px] text-[var(--text-secondary)]">
+                            {item.subtitle}
+                          </div>
                         )}
-                      </button>
-                    </div>
-                  );
-                })
-              )}
-            </div>
+                      </div>
+                      {item.badge && (
+                        <Badge tone={item.mod ? "ok" : "accent"}>{item.badge}</Badge>
+                      )}
+                    </Command.Item>
+                  ))}
+                </Command.Group>
+              ))}
+            </Command.List>
 
             {/* Keyboard hints footer */}
             <div className="flex items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-4 py-2 text-[11px] text-[var(--text-muted)]">
               <span>↑↓ 选择 · Enter 打开/执行 · Shift+Enter 直接开关 Mod</span>
               <span className="font-mono-code">Ctrl + K</span>
             </div>
-          </motion.div>
-        </div>
-      )}
-    </AnimatePresence>
+          </Command>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }
