@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowDownToLine, ArrowUpToLine, ExternalLink, FolderOpen, Save, Trash2, X } from "lucide-react";
 import { motion } from "motion/react";
 import type { ArchiveConflict, ModMeta, OptionGroup } from "@/lib/api";
@@ -50,8 +50,16 @@ export function DetailInspector({
   const [category, setCategory] = useState(mod.category);
   const [description, setDescription] = useState(mod.description);
   const [saving, setSaving] = useState(false);
+  const loadedModIdRef = useRef(mod.id);
 
+  /**
+   * Seed the form ONLY when the selected Mod actually changes. Background snapshot refreshes
+   * (snapshot_seq bumps, cover hydration, toggles elsewhere) must never wipe what the user is
+   * currently typing into these fields.
+   */
   useEffect(() => {
+    if (loadedModIdRef.current === mod.id) return;
+    loadedModIdRef.current = mod.id;
     setName(mod.name);
     setAuthor(mod.author);
     setLink(mod.link);
@@ -65,6 +73,14 @@ export function DetailInspector({
     setSaving(true);
     try {
       await onSaveMeta({ id: mod.id, name, author, link, category, description });
+      // After a successful save the form now mirrors the persisted values — re-seed from the
+      // fresh snapshot on the next render, but only for this Mod.
+      const saved = { name, author, link, category, description };
+      setName(saved.name.trim() || mod.id);
+      setAuthor(saved.author.trim());
+      setLink(saved.link.trim());
+      setCategory(saved.category.trim());
+      setDescription(saved.description.trim());
     } finally {
       setSaving(false);
     }

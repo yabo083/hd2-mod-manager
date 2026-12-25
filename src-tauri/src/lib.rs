@@ -1,7 +1,8 @@
 pub mod core;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -39,34 +40,29 @@ pub struct AppState {
     /// threads inside this process queue cheaply while `--cli` / `--mcp` / a second GUI
     /// instance are serialized by the OS file lock.
     pub op_lock: Arc<std::sync::Mutex<()>>,
+    /// Monotonic snapshot sequence. Stamped at the START of every snapshot build so that a
+    /// snapshot started after a mutation committed always outranks any slower snapshot that
+    /// started before it (the frontend drops out-of-order snapshots).
+    pub snapshot_seq: Arc<AtomicU64>,
+    /// Lossless FIFO handoff for `nxm://` URIs. URIs are pushed by the CLI startup scan and by
+    /// the single-instance callback, then drained exactly once by the frontend.
+    pub pending_nxm: Arc<std::sync::Mutex<VecDeque<String>>>,
 }
 
 /// Run a mutating closure while holding BOTH the in-process `op_lock` and the cross-process
-/// HD2MM workspace lock. Never use for code that awaits network I/O.
-fn with_write_lock<T, F>(state: &AppState, f: F) -> Result<T, String>
-where
-    F: FnOnce() -> Result<T, String>,
-{
-    let guard =
-        store::acquire_write_lock(&state.op_lock, &state.paths, store::WORKSPACE_LOCK_TIMEOUT)?;
-    let out = f();
-    drop(guard);
-    out
-}
-
-/// Async flavour for commands that must keep the lock off the async runtime thread
-/// (deploy / purge / import / bisect). The guard is acquired and released entirely inside
-/// the blocking task, so it is never held across an `.await`.
-async fn with_write_lock_blocking<T, F>(state: &State<'_, AppState>, f: F) -> Result<T, String>
+/// HD2MM workspace lock. The (blocking) guard is acquired and released inside a blocking task,
+/// so it is never held across an `.await` and never stalls the async runtime.
+/// Never use for code that awaits network I/O inside `f`.
+async fn with_write_lock_async<T, F>(state: &State<'_, AppState>, f: F) -> Result<T, String>
 where
     T: Send + 'static,
-    F: FnOnce(AppPaths) -> Result<T, String> + Send + 'static,
+    F: FnOnce(&AppPaths) -> Result<T, String> + Send + 'static,
 {
     let op_lock = Arc::clone(&state.op_lock);
     let paths = state.paths.clone();
     tokio::task::spawn_blocking(move || {
         let guard = store::acquire_write_lock(&op_lock, &paths, store::WORKSPACE_LOCK_TIMEOUT)?;
-        let out = f(paths);
+        let out = f(&paths);
         drop(guard);
         out
     })
@@ -74,8 +70,19 @@ where
     .map_err(|e| e.to_string())?
 }
 
+/// Owned-`AppPaths` convenience flavour of [`with_write_lock_async`] for the heavy
+/// deploy / purge / import / bisect closures that move `paths` into their callees.
+async fn with_write_lock_blocking<T, F>(state: &State<'_, AppState>, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(AppPaths) -> Result<T, String> + Send + 'static,
+{
+    with_write_lock_async(state, move |paths| f(paths.clone())).await
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct LibrarySnapshot {
+    snapshot_seq: u64,
     mods: Vec<ModMeta>,
     status: DeployStatusSummary,
     settings: AppSettings,
@@ -96,13 +103,23 @@ struct DownloadProgressEvent {
     status: String, // "running" | "done" | "error"
 }
 
-fn build_library_snapshot(state: &AppState) -> LibrarySnapshot {
-    let settings = config::load_settings(&state.paths);
-    let install_dir = config::load_install_dir(&state.paths);
-    let auth = auth::load_auth(&state.paths);
-    let mut mods = repository::list_mods(&state.paths);
+/// Build a full library snapshot with a freshly minted monotonic sequence number.
+///
+/// The sequence is minted **before** any disk read: if snapshot A starts, then a mutation
+/// commits, then snapshot B starts, `B.snapshot_seq > A.snapshot_seq` is guaranteed even if A
+/// takes longer to walk the disk. The frontend relies on this to drop stale snapshots.
+fn build_library_snapshot_inner(
+    paths: &AppPaths,
+    image_cache: &Arc<ImageCacheService>,
+    snapshot_seq_counter: &Arc<AtomicU64>,
+) -> LibrarySnapshot {
+    let snapshot_seq = snapshot_seq_counter.fetch_add(1, Ordering::SeqCst) + 1;
+    let settings = config::load_settings(paths);
+    let install_dir = config::load_install_dir(paths);
+    let auth = auth::load_auth(paths);
+    let mut mods = repository::list_mods(paths);
 
-    let plan = deploy::build_plan(&state.paths, Some(&mods));
+    let plan = deploy::build_plan(paths, Some(&mods));
     let mut conflict_counts: HashMap<String, usize> = HashMap::new();
     for c in &plan.conflicts {
         let mut seen = std::collections::HashSet::new();
@@ -116,17 +133,12 @@ fn build_library_snapshot(state: &AppState) -> LibrarySnapshot {
         m.conflict_count = *conflict_counts.get(&m.id).unwrap_or(&0);
     }
 
-    let can_hl = deploy::can_hardlink(&state.paths, install_dir.as_deref());
-    let dirty = deploy::is_dirty(
-        &state.paths,
-        install_dir.as_deref(),
-        &settings.deploy_mode,
-        &plan,
-    );
+    let can_hl = deploy::can_hardlink(paths, install_dir.as_deref());
+    let dirty = deploy::is_dirty(paths, install_dir.as_deref(), &settings.deploy_mode, &plan);
 
     let status = DeployStatusSummary {
         install_dir: install_dir.map(|p| p.to_string_lossy().to_string()),
-        base_dir: state.paths.base_dir.to_string_lossy().to_string(),
+        base_dir: paths.base_dir.to_string_lossy().to_string(),
         can_hardlink: can_hl,
         is_dirty: dirty,
         enabled_mod_count: plan.enabled_mod_count,
@@ -137,50 +149,69 @@ fn build_library_snapshot(state: &AppState) -> LibrarySnapshot {
     };
 
     LibrarySnapshot {
+        snapshot_seq,
         mods,
         status,
         settings,
         auth: auth.to_public(),
         nxm_registered: nxm::is_nxm_registered_to_self(),
-        war_text: war_api::load_cached_text(&state.paths),
-        cache_stats: state.image_cache.stats(),
-        favorites: favorites::load_favorites(&state.paths),
-        profiles: profiles::list_profiles(&state.paths),
+        war_text: war_api::load_cached_text(paths),
+        cache_stats: image_cache.stats(),
+        favorites: favorites::load_favorites(paths),
+        profiles: profiles::list_profiles(paths),
     }
 }
 
-#[tauri::command]
-fn get_snapshot(state: State<'_, AppState>) -> LibrarySnapshot {
-    build_library_snapshot(&state)
+/// Build a snapshot (heavy disk walk + registry probes) on the blocking pool so the async
+/// runtime thread stays responsive.
+async fn build_snapshot_async(state: &State<'_, AppState>) -> Result<LibrarySnapshot, String> {
+    let paths = state.paths.clone();
+    let image_cache = Arc::clone(&state.image_cache);
+    let seq = Arc::clone(&state.snapshot_seq);
+    tokio::task::spawn_blocking(move || build_library_snapshot_inner(&paths, &image_cache, &seq))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_mod_options(state: State<'_, AppState>, mod_id: String) -> Vec<OptionGroup> {
-    options::load_groups(&state.paths, &mod_id)
+async fn get_snapshot(state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
+    build_snapshot_async(&state).await
 }
 
 #[tauri::command]
-fn save_mod_options(
+async fn get_mod_options(
+    state: State<'_, AppState>,
+    mod_id: String,
+) -> Result<Vec<OptionGroup>, String> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || options::load_groups(&paths, &mod_id))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_mod_options(
     state: State<'_, AppState>,
     mod_id: String,
     groups: Vec<OptionGroup>,
 ) -> Result<LibrarySnapshot, String> {
-    with_write_lock(&state, || {
-        options::save_groups(&state.paths, &mod_id, &groups)
-    })?;
-    Ok(build_library_snapshot(&state))
+    with_write_lock_async(&state, move |paths| {
+        options::save_groups(paths, &mod_id, &groups)
+    })
+    .await?;
+    build_snapshot_async(&state).await
 }
 
 #[tauri::command]
-fn toggle_mods(
+async fn toggle_mods(
     state: State<'_, AppState>,
     mod_ids: Vec<String>,
     enabled: bool,
 ) -> Result<LibrarySnapshot, String> {
-    with_write_lock(&state, || {
-        let expanded = locks::expand_ids(&state.paths, &mod_ids);
+    with_write_lock_async(&state, move |paths| {
+        let expanded = locks::expand_ids(paths, &mod_ids);
         for id in expanded {
-            if let Some(mut m) = repository::get_mod(&state.paths, &id) {
+            if let Some(mut m) = repository::get_mod(paths, &id) {
                 if m.enabled != enabled {
                     m.enabled = enabled;
                     repository::save_meta(&m)?;
@@ -188,34 +219,39 @@ fn toggle_mods(
             }
         }
         Ok(())
-    })?;
-    Ok(build_library_snapshot(&state))
+    })
+    .await?;
+    build_snapshot_async(&state).await
 }
 
 #[tauri::command]
-fn lock_mods(state: State<'_, AppState>, mod_ids: Vec<String>) -> Result<LibrarySnapshot, String> {
-    with_write_lock(&state, || locks::lock_ids(&state.paths, &mod_ids))?;
-    Ok(build_library_snapshot(&state))
-}
-
-#[tauri::command]
-fn unlock_mods(
+async fn lock_mods(
     state: State<'_, AppState>,
     mod_ids: Vec<String>,
 ) -> Result<LibrarySnapshot, String> {
-    with_write_lock(&state, || locks::unlock_ids(&state.paths, &mod_ids))?;
-    Ok(build_library_snapshot(&state))
+    with_write_lock_async(&state, move |paths| locks::lock_ids(paths, &mod_ids)).await?;
+    build_snapshot_async(&state).await
 }
 
 #[tauri::command]
-fn reorder_mods(
+async fn unlock_mods(
+    state: State<'_, AppState>,
+    mod_ids: Vec<String>,
+) -> Result<LibrarySnapshot, String> {
+    with_write_lock_async(&state, move |paths| locks::unlock_ids(paths, &mod_ids)).await?;
+    build_snapshot_async(&state).await
+}
+
+#[tauri::command]
+async fn reorder_mods(
     state: State<'_, AppState>,
     ordered_ids: Vec<String>,
 ) -> Result<LibrarySnapshot, String> {
-    with_write_lock(&state, || {
-        repository::save_order(&state.paths, &ordered_ids)
-    })?;
-    Ok(build_library_snapshot(&state))
+    with_write_lock_async(&state, move |paths| {
+        repository::save_order(paths, &ordered_ids)
+    })
+    .await?;
+    build_snapshot_async(&state).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -229,13 +265,13 @@ struct UpdateModMetaPayload {
 }
 
 #[tauri::command]
-fn update_mod_meta(
+async fn update_mod_meta(
     state: State<'_, AppState>,
     payload: UpdateModMetaPayload,
 ) -> Result<LibrarySnapshot, String> {
-    with_write_lock(&state, || {
-        let mut meta = repository::get_mod(&state.paths, &payload.id)
-            .ok_or_else(|| "Mod 不存在".to_string())?;
+    with_write_lock_async(&state, move |paths| {
+        let mut meta =
+            repository::get_mod(paths, &payload.id).ok_or_else(|| "Mod 不存在".to_string())?;
         meta.name = if payload.name.trim().is_empty() {
             meta.id.clone()
         } else {
@@ -246,22 +282,27 @@ fn update_mod_meta(
         meta.category = payload.category.trim().chars().take(64).collect();
         meta.description = payload.description.trim().chars().take(16_384).collect();
         repository::save_meta(&meta)
-    })?;
-    Ok(build_library_snapshot(&state))
+    })
+    .await?;
+    build_snapshot_async(&state).await
 }
 
 #[tauri::command]
-fn delete_mod(state: State<'_, AppState>, mod_id: String) -> Result<LibrarySnapshot, String> {
-    with_write_lock(&state, || {
-        repository::delete_mod(&state.paths, &mod_id)?;
-        let valid: std::collections::HashSet<String> = repository::list_mods(&state.paths)
+async fn delete_mod(
+    state: State<'_, AppState>,
+    mod_id: String,
+) -> Result<LibrarySnapshot, String> {
+    with_write_lock_async(&state, move |paths| {
+        repository::delete_mod(paths, &mod_id)?;
+        let valid: std::collections::HashSet<String> = repository::list_mods(paths)
             .into_iter()
             .map(|m| m.id)
             .collect();
-        locks::prune(&state.paths, &valid);
+        locks::prune(paths, &valid);
         Ok(())
-    })?;
-    Ok(build_library_snapshot(&state))
+    })
+    .await?;
+    build_snapshot_async(&state).await
 }
 
 #[tauri::command]
@@ -273,7 +314,7 @@ async fn deploy_mods(state: State<'_, AppState>) -> Result<(DeployResult, Librar
         deploy::deploy(&paths, &install_dir, &mode)
     })
     .await?;
-    Ok((res, build_library_snapshot(&state)))
+    Ok((res, build_snapshot_async(&state).await?))
 }
 
 #[tauri::command]
@@ -284,7 +325,7 @@ async fn purge_mods(state: State<'_, AppState>) -> Result<(PurgeResult, LibraryS
         deploy::purge_all(&paths, &install_dir)
     })
     .await?;
-    Ok((res, build_library_snapshot(&state)))
+    Ok((res, build_snapshot_async(&state).await?))
 }
 
 #[tauri::command]
@@ -300,36 +341,49 @@ async fn import_local_mods(
         Ok(out)
     })
     .await?;
-    Ok((results, build_library_snapshot(&state)))
+    Ok((results, build_snapshot_async(&state).await?))
 }
 
 #[tauri::command]
-fn set_install_dir(state: State<'_, AppState>, dir: String) -> Result<LibrarySnapshot, String> {
-    let trimmed = dir.trim();
-    if trimmed.is_empty() {
-        return Err("游戏目录不能为空".to_string());
-    }
-    let mut p = PathBuf::from(trimmed);
-    if p.join("data").is_dir()
-        && p.file_name()
-            .map(|n| !n.to_string_lossy().eq_ignore_ascii_case("data"))
-            .unwrap_or(true)
-    {
-        p = p.join("data");
-    }
-    if !p.is_dir() {
-        return Err(format!("所选游戏目录不存在：{}", p.display()));
-    }
-    let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-    if canon.parent().is_none() {
-        return Err("安全拦截：不能将磁盘根目录设为游戏 data 目录".to_string());
-    }
-    with_write_lock(&state, || config::save_install_dir(&state.paths, &p))?;
-    Ok(build_library_snapshot(&state))
+async fn set_install_dir(
+    state: State<'_, AppState>,
+    dir: String,
+) -> Result<LibrarySnapshot, String> {
+    let dir_for_probe = dir.clone();
+    let resolved = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let trimmed = dir_for_probe.trim();
+        if trimmed.is_empty() {
+            return Err("游戏目录不能为空".to_string());
+        }
+        let mut p = PathBuf::from(trimmed);
+        if p.join("data").is_dir()
+            && p.file_name()
+                .map(|n| !n.to_string_lossy().eq_ignore_ascii_case("data"))
+                .unwrap_or(true)
+        {
+            p = p.join("data");
+        }
+        if !p.is_dir() {
+            return Err(format!("所选游戏目录不存在：{}", p.display()));
+        }
+        let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if canon.parent().is_none() {
+            return Err("安全拦截：不能将磁盘根目录设为游戏 data 目录".to_string());
+        }
+        Ok(p)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    with_write_lock_async(&state, move |paths| {
+        config::save_install_dir(paths, &resolved)
+    })
+    .await?;
+    build_snapshot_async(&state).await
 }
 
 #[tauri::command]
-fn update_settings(
+async fn update_settings(
     app: AppHandle,
     state: State<'_, AppState>,
     theme: Option<String>,
@@ -341,33 +395,42 @@ fn update_settings(
     let valid_theme = theme.filter(|t| matches!(t.as_str(), "system" | "dark" | "light"));
     let valid_deploy_mode =
         deploy_mode.filter(|dm| matches!(dm.as_str(), "auto" | "hardlink" | "copy"));
-    let valid_material =
-        window_material.filter(|mat| matches!(mat.as_str(), "mica" | "mica_alt" | "acrylic" | "solid"));
+    let valid_material = window_material
+        .filter(|mat| matches!(mat.as_str(), "mica" | "mica_alt" | "acrylic" | "solid"));
     let valid_opacity = surface_opacity.map(|op| op.clamp(55, 100));
     let valid_library_view = library_view.filter(|lv| matches!(lv.as_str(), "list" | "grid"));
 
-    let saved = with_write_lock(&state, || {
-        // Apply ONLY the requested partial fields onto fresh disk state so concurrent partial
-        // updates (e.g. debounced opacity + theme toggle) never clobber each other.
-        let mut fresh = config::load_settings(&state.paths);
-        if let Some(ref t) = valid_theme {
-            fresh.theme = t.clone();
-        }
-        if let Some(ref dm) = valid_deploy_mode {
-            fresh.deploy_mode = dm.clone();
-        }
-        if let Some(ref mat) = valid_material {
-            fresh.window_material = mat.clone();
-        }
-        if let Some(op) = valid_opacity {
-            fresh.surface_opacity = op;
-        }
-        if let Some(ref lv) = valid_library_view {
-            fresh.library_view = lv.clone();
-        }
-        config::save_settings(&state.paths, &fresh)?;
-        Ok(fresh)
-    })?;
+    // Clone the sanitised payload into the blocking task so the YAML write stays off the
+    // async runtime thread; the window material/theme apply happens back on the async side.
+    let saved = {
+        let valid_theme = valid_theme.clone();
+        let valid_deploy_mode = valid_deploy_mode.clone();
+        let valid_material = valid_material.clone();
+        let valid_library_view = valid_library_view.clone();
+        with_write_lock_async(&state, move |paths| {
+            // Apply ONLY the requested partial fields onto fresh disk state so concurrent
+            // partial updates (e.g. debounced opacity + theme toggle) never clobber each other.
+            let mut fresh = config::load_settings(paths);
+            if let Some(ref t) = valid_theme {
+                fresh.theme = t.clone();
+            }
+            if let Some(ref dm) = valid_deploy_mode {
+                fresh.deploy_mode = dm.clone();
+            }
+            if let Some(ref mat) = valid_material {
+                fresh.window_material = mat.clone();
+            }
+            if let Some(op) = valid_opacity {
+                fresh.surface_opacity = op;
+            }
+            if let Some(ref lv) = valid_library_view {
+                fresh.library_view = lv.clone();
+            }
+            config::save_settings(paths, &fresh)?;
+            Ok(fresh)
+        })
+        .await?
+    };
 
     if let Some(win) = app.get_webview_window("main") {
         if let Some(ref t) = valid_theme {
@@ -383,7 +446,7 @@ fn update_settings(
         }
     }
 
-    Ok(build_library_snapshot(&state))
+    build_snapshot_async(&state).await
 }
 
 fn apply_window_material(win: &tauri::WebviewWindow, material: &str) {
@@ -461,22 +524,24 @@ async fn validate_nexus_auth(
     api_key: String,
 ) -> Result<LibrarySnapshot, String> {
     let validated = marketplace::validate_nexus_key(&api_key).await?;
-    with_write_lock(&state, || {
-        let mut bundle = auth::load_auth(&state.paths);
+    with_write_lock_async(&state, move |paths| {
+        let mut bundle = auth::load_auth(paths);
         bundle.nexus = validated;
-        auth::save_auth(&state.paths, &bundle)
-    })?;
-    Ok(build_library_snapshot(&state))
+        auth::save_auth(paths, &bundle)
+    })
+    .await?;
+    build_snapshot_async(&state).await
 }
 
 #[tauri::command]
-fn logout_nexus(state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
-    with_write_lock(&state, || {
-        let mut bundle = auth::load_auth(&state.paths);
+async fn logout_nexus(state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
+    with_write_lock_async(&state, move |paths| {
+        let mut bundle = auth::load_auth(paths);
         bundle.nexus = NexusAuth::default();
-        auth::save_auth(&state.paths, &bundle)
-    })?;
-    Ok(build_library_snapshot(&state))
+        auth::save_auth(paths, &bundle)
+    })
+    .await?;
+    build_snapshot_async(&state).await
 }
 
 #[tauri::command]
@@ -486,28 +551,57 @@ async fn validate_ayaka_auth(
     cookie: String,
 ) -> Result<LibrarySnapshot, String> {
     let validated = marketplace::validate_ayaka_auth(&api_key, &cookie).await?;
-    with_write_lock(&state, || {
-        let mut bundle = auth::load_auth(&state.paths);
+    with_write_lock_async(&state, move |paths| {
+        let mut bundle = auth::load_auth(paths);
         bundle.ayaka = validated;
-        auth::save_auth(&state.paths, &bundle)
-    })?;
-    Ok(build_library_snapshot(&state))
+        auth::save_auth(paths, &bundle)
+    })
+    .await?;
+    build_snapshot_async(&state).await
 }
 
 #[tauri::command]
-fn logout_ayaka(state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
-    with_write_lock(&state, || {
-        let mut bundle = auth::load_auth(&state.paths);
+async fn logout_ayaka(state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
+    with_write_lock_async(&state, move |paths| {
+        let mut bundle = auth::load_auth(paths);
         bundle.ayaka = AyakaAuth::default();
-        auth::save_auth(&state.paths, &bundle)
-    })?;
-    Ok(build_library_snapshot(&state))
+        auth::save_auth(paths, &bundle)
+    })
+    .await?;
+    build_snapshot_async(&state).await
 }
 
 #[tauri::command]
-fn register_nxm(state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
-    nxm::register_nxm_protocol()?;
-    Ok(build_library_snapshot(&state))
+async fn register_nxm(state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
+    // Registry writes block — keep them off the async runtime thread.
+    let registered = tokio::task::spawn_blocking(nxm::register_nxm_protocol)
+        .await
+        .map_err(|e| e.to_string())?;
+    registered?;
+    build_snapshot_async(&state).await
+}
+
+/// Append one `nxm://` URI to the handoff queue (FIFO).
+fn enqueue_pending_nxm(queue: &Arc<std::sync::Mutex<VecDeque<String>>>, uri: String) {
+    queue
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push_back(uri);
+}
+
+/// Drain every queued `nxm://` URI in exact arrival (FIFO) order, leaving the queue empty.
+fn drain_pending_nxm(queue: &Arc<std::sync::Mutex<VecDeque<String>>>) -> Vec<String> {
+    let mut guard = queue
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.drain(..).collect()
+}
+
+/// Hand every `nxm://` URI that arrived via CLI startup or the single-instance callback to the
+/// frontend. The queue is drained atomically, so each URI is delivered exactly once.
+#[tauri::command]
+fn take_pending_nxm(state: State<'_, AppState>) -> Vec<String> {
+    drain_pending_nxm(&state.pending_nxm)
 }
 
 #[tauri::command]
@@ -534,6 +628,12 @@ async fn search_marketplace(
     page: usize,
     include_adult: bool,
 ) -> Result<SearchPage, String> {
+    // Strict source allowlist + bounded pagination (defends against infinite deep-page crawls).
+    if source != "nexus" && source != "ayaka" {
+        return Err(format!("不支持的市场来源：{source}"));
+    }
+    let page = page.clamp(1, 500);
+
     let auth = auth::load_auth(&state.paths);
     if source == "ayaka" {
         marketplace::search_ayaka(&auth.ayaka, &state.image_cache, &query, &category, &sort, page)
@@ -556,47 +656,51 @@ async fn search_marketplace(
 }
 
 #[tauri::command]
-fn toggle_favorite(
+async fn toggle_favorite(
     state: State<'_, AppState>,
     mod_item: RemoteMod,
 ) -> Result<(bool, Vec<RemoteMod>), String> {
-    with_write_lock(&state, || {
-        favorites::toggle_favorite(&state.paths, mod_item)
+    with_write_lock_async(&state, move |paths| {
+        favorites::toggle_favorite(paths, mod_item)
     })
+    .await
 }
 
 #[tauri::command]
-fn save_profile(
+async fn save_profile(
     state: State<'_, AppState>,
     name: String,
     existing_id: Option<String>,
 ) -> Result<(ModProfile, LibrarySnapshot), String> {
-    let prof = with_write_lock(&state, || {
-        profiles::save_profile(&state.paths, &name, existing_id.as_deref())
-    })?;
-    Ok((prof, build_library_snapshot(&state)))
+    let prof = with_write_lock_async(&state, move |paths| {
+        profiles::save_profile(paths, &name, existing_id.as_deref())
+    })
+    .await?;
+    Ok((prof, build_snapshot_async(&state).await?))
 }
 
 #[tauri::command]
-fn switch_profile(
+async fn switch_profile(
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<(ModProfile, LibrarySnapshot), String> {
-    let prof = with_write_lock(&state, || {
-        profiles::switch_profile(&state.paths, &profile_id)
-    })?;
-    Ok((prof, build_library_snapshot(&state)))
+    let prof = with_write_lock_async(&state, move |paths| {
+        profiles::switch_profile(paths, &profile_id)
+    })
+    .await?;
+    Ok((prof, build_snapshot_async(&state).await?))
 }
 
 #[tauri::command]
-fn delete_profile(
+async fn delete_profile(
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<LibrarySnapshot, String> {
-    with_write_lock(&state, || {
-        profiles::delete_profile(&state.paths, &profile_id)
-    })?;
-    Ok(build_library_snapshot(&state))
+    with_write_lock_async(&state, move |paths| {
+        profiles::delete_profile(paths, &profile_id)
+    })
+    .await?;
+    build_snapshot_async(&state).await
 }
 
 #[tauri::command]
@@ -604,9 +708,13 @@ async fn bisect_deploy_subset(
     state: State<'_, AppState>,
     enabled_ids: Vec<String>,
 ) -> Result<(DeployResult, LibrarySnapshot), String> {
-    let install_dir = config::load_install_dir(&state.paths)
-        .filter(|p| p.is_dir())
-        .ok_or_else(|| "请先在「账号与设置」中配置有效的 Helldivers 2 data 目录".to_string())?;
+    let paths_for_probe = state.paths.clone();
+    let install_dir = tokio::task::spawn_blocking(move || {
+        config::load_install_dir(&paths_for_probe).filter(|p| p.is_dir())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "请先在「账号与设置」中配置有效的 Helldivers 2 data 目录".to_string())?;
 
     let res = with_write_lock_blocking(&state, move |paths| {
         let mode = config::load_settings(&paths).deploy_mode;
@@ -628,23 +736,27 @@ async fn bisect_deploy_subset(
     })
     .await?;
 
-    Ok((res, build_library_snapshot(&state)))
+    Ok((res, build_snapshot_async(&state).await?))
 }
 
 #[tauri::command]
-fn export_loadout_json(state: State<'_, AppState>) -> Result<String, String> {
-    profiles::export_loadout_json(&state.paths)
+async fn export_loadout_json(state: State<'_, AppState>) -> Result<String, String> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || profiles::export_loadout_json(&paths))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn import_loadout_json(
+async fn import_loadout_json(
     state: State<'_, AppState>,
     raw_json: String,
 ) -> Result<(LoadoutImportReport, LibrarySnapshot), String> {
-    let rep = with_write_lock(&state, || {
-        profiles::import_loadout_json(&state.paths, &raw_json)
-    })?;
-    Ok((rep, build_library_snapshot(&state)))
+    let rep = with_write_lock_async(&state, move |paths| {
+        profiles::import_loadout_json(paths, &raw_json)
+    })
+    .await?;
+    Ok((rep, build_snapshot_async(&state).await?))
 }
 
 #[tauri::command]
@@ -667,9 +779,15 @@ async fn cache_cover_image(state: State<'_, AppState>, url: String) -> Result<St
 }
 
 #[tauri::command]
-fn clear_image_cache(state: State<'_, AppState>) -> CacheStats {
-    state.image_cache.clear();
-    state.image_cache.stats()
+async fn clear_image_cache(state: State<'_, AppState>) -> Result<CacheStats, String> {
+    // Recursive directory walk + unlink is blocking I/O.
+    let cache = Arc::clone(&state.image_cache);
+    tokio::task::spawn_blocking(move || {
+        cache.clear();
+        cache.stats()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -785,7 +903,7 @@ async fn start_remote_download(
                     status: "done".to_string(),
                 },
             );
-            Ok((imp, build_library_snapshot(&state)))
+            Ok((imp, build_snapshot_async(&state).await?))
         }
         Err(err) => {
             let _ = app.emit(
@@ -859,9 +977,16 @@ pub fn run() {
         prune_cache.prune();
     });
 
-    let initial_nxm: Option<String> = std::env::args()
-        .skip(1)
-        .find(|a| a.to_lowercase().starts_with("nxm://"));
+    // Lossless `nxm://` handoff: the URI arriving as a CLI argument is queued BEFORE the
+    // webview boots, so the frontend drains it via `take_pending_nxm` whenever it is ready.
+    // No `sleep(800ms)` guessing and no chance of losing the link to a race.
+    let pending_nxm: Arc<std::sync::Mutex<VecDeque<String>>> =
+        Arc::new(std::sync::Mutex::new(VecDeque::new()));
+    for arg in std::env::args().skip(1) {
+        if arg.to_lowercase().starts_with("nxm://") {
+            enqueue_pending_nxm(&pending_nxm, arg);
+        }
+    }
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -871,14 +996,26 @@ pub fn run() {
                 let _ = win.unminimize();
                 let _ = win.set_focus();
             }
-            if let Some(nxm_arg) = args.iter().find(|a| a.to_lowercase().starts_with("nxm://")) {
-                let _ = app.emit("nxm-link", nxm_arg.clone());
+            let state = app.state::<AppState>();
+            let mut queued = false;
+            for arg in args.iter() {
+                if arg.to_lowercase().starts_with("nxm://") {
+                    enqueue_pending_nxm(&state.pending_nxm, arg.clone());
+                    queued = true;
+                }
+            }
+            if queued {
+                // The URI itself stays in the queue; this is only a wake-up signal so the
+                // frontend never has to poll — and never loses an event it wasn't listening for.
+                let _ = app.emit("nxm-link-pending", ());
             }
         }))
         .manage(AppState {
             paths,
             image_cache,
             op_lock: Arc::new(std::sync::Mutex::new(())),
+            snapshot_seq: Arc::new(AtomicU64::new(0)),
+            pending_nxm,
         })
         .setup(move |app| {
             let state = app.state::<AppState>();
@@ -897,13 +1034,6 @@ pub fn run() {
                 };
                 let _ = win.set_theme(tauri_theme);
                 apply_window_material(&win, &settings.window_material);
-            }
-            if let Some(uri) = initial_nxm.clone() {
-                let handle = app.handle().clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(800));
-                    let _ = handle.emit("nxm-link", uri);
-                });
             }
             Ok(())
         })
@@ -948,6 +1078,7 @@ pub fn run() {
             clear_image_cache,
             start_remote_download,
             handle_nxm_uri,
+            take_pending_nxm,
         ])
         .run(tauri::generate_context!())
         .expect("error while running HD2MM Tauri application");
@@ -1848,5 +1979,60 @@ mod tests {
             Some(&game_data)
         )
         .is_err());
+    }
+
+    /// Issue #25: snapshots must carry a strictly increasing `snapshot_seq` so the frontend can
+    /// drop out-of-order responses from slower, older disk walks.
+    #[test]
+    fn test_snapshot_seq_is_strictly_monotonic() {
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        paths.ensure_runtime_dirs().unwrap();
+        let image_cache = Arc::new(ImageCacheService::default_at(paths.cover_cache_dir()));
+        let seq = Arc::new(AtomicU64::new(0));
+
+        let first = build_library_snapshot_inner(&paths, &image_cache, &seq);
+        let second = build_library_snapshot_inner(&paths, &image_cache, &seq);
+        let third = build_library_snapshot_inner(&paths, &image_cache, &seq);
+
+        assert_eq!(first.snapshot_seq, 1);
+        assert_eq!(second.snapshot_seq, 2);
+        assert_eq!(third.snapshot_seq, 3);
+        assert!(second.snapshot_seq > first.snapshot_seq);
+        assert!(third.snapshot_seq > second.snapshot_seq);
+        assert_eq!(seq.load(Ordering::SeqCst), 3);
+    }
+
+    /// Issue #25: the `nxm://` handoff queue must preserve exact FIFO order and hand each URI to
+    /// the frontend exactly once.
+    #[test]
+    fn test_pending_nxm_queue_is_lossless_fifo() {
+        let queue: Arc<std::sync::Mutex<VecDeque<String>>> =
+            Arc::new(std::sync::Mutex::new(VecDeque::new()));
+
+        let uris = [
+            "nxm://helldivers2/mods/111/files/222?key=a&expires=1",
+            "nxm://helldivers2/mods/333/files/444?key=b&expires=2",
+            "nxm://helldivers2/mods/555/files/666?key=c&expires=3",
+        ];
+        for uri in uris {
+            enqueue_pending_nxm(&queue, uri.to_string());
+        }
+
+        // First drain returns everything in exact arrival order...
+        assert_eq!(drain_pending_nxm(&queue), uris.to_vec());
+        // ...and the queue is now completely empty, so a second drain yields nothing.
+        assert!(drain_pending_nxm(&queue).is_empty());
+        assert!(queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+
+        // The queue stays usable afterwards.
+        enqueue_pending_nxm(&queue, "nxm://helldivers2/mods/777/files/888".to_string());
+        assert_eq!(
+            drain_pending_nxm(&queue),
+            vec!["nxm://helldivers2/mods/777/files/888".to_string()]
+        );
     }
 }

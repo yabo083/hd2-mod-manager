@@ -188,6 +188,10 @@ export function CommandPalette({
     setActiveIndex(0);
   }, [query, open]);
 
+  // The list shrinks as the query narrows; `activeIndex` can otherwise dangle past the end and
+  // leave nothing highlighted even though Enter would still fire on a phantom index.
+  const safeActiveIndex = items.length > 0 ? Math.min(activeIndex, items.length - 1) : 0;
+
   // Global keydown while palette is open so clicking scrollbar/headers never breaks keyboard nav
   useEffect(() => {
     if (!open) return;
@@ -210,7 +214,7 @@ export function CommandPalette({
       }
       if (e.key === "Enter") {
         e.preventDefault();
-        const target = items[Math.min(activeIndex, Math.max(0, items.length - 1))];
+        const target = items[safeActiveIndex];
         if (!target) return;
         if (e.shiftKey && target.onAltRun) {
           target.onAltRun();
@@ -222,7 +226,7 @@ export function CommandPalette({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, items, activeIndex, onClose]);
+  }, [open, items, safeActiveIndex, onClose]);
 
   return (
     <AnimatePresence>
@@ -241,6 +245,9 @@ export function CommandPalette({
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.97, y: -6 }}
             transition={{ type: "spring", stiffness: 460, damping: 34 }}
+            role="dialog"
+            aria-modal="true"
+            aria-label="命令面板"
             className="relative z-10 flex w-[92vw] max-w-[580px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] shadow-2xl"
           >
             {/* Search input header */}
@@ -266,7 +273,7 @@ export function CommandPalette({
                 </div>
               ) : (
                 items.map((item, idx) => {
-                  const selected = idx === activeIndex;
+                  const selected = idx === safeActiveIndex;
                   const showGroup = idx === 0 || items[idx - 1].group !== item.group;
                   return (
                     <div key={item.id}>

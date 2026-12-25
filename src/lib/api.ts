@@ -132,6 +132,8 @@ export interface LoadoutImportReport {
 }
 
 export interface LibrarySnapshot {
+  /** Monotonic sequence minted by the backend before the disk walk; used to drop stale snapshots. */
+  snapshot_seq: number;
   mods: ModMeta[];
   status: DeployStatusSummary;
   settings: AppSettings;
@@ -301,4 +303,5 @@ export const api = {
   }) => invoke<[ImportResult, LibrarySnapshot]>("start_remote_download", params),
   handleNxmUri: (uri: string, taskId: string) =>
     invoke<[ImportResult, LibrarySnapshot]>("handle_nxm_uri", { uri, taskId }),
+  takePendingNxm: () => invoke<string[]>("take_pending_nxm"),
 };

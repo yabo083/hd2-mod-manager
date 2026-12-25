@@ -79,9 +79,16 @@ export function CrashBisectModal({
       ? testingHalf
       : suspects.filter((id) => !testingHalf.includes(id));
 
-    if (nextSuspects.length <= 1) {
+    // Contradictory answers (e.g. "crashed" then "didn't crash" on the complementary half) can
+    // narrow the range to nothing. Warn and stay on a recoverable screen instead of a dead end.
+    if (nextSuspects.length === 0) {
+      toast.warning("排查结果存在矛盾，未定位到单一 Mod，请还原初始状态后重试");
+      return;
+    }
+
+    if (nextSuspects.length === 1) {
       setSuspects(nextSuspects);
-      setCulpritId(nextSuspects[0] ?? null);
+      setCulpritId(nextSuspects[0]);
       setPhase("found");
       return;
     }
@@ -266,7 +273,8 @@ export function CrashBisectModal({
         <div className="space-y-4">
           <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/8 p-4 text-xs leading-relaxed text-[var(--text-secondary)]">
             <div className="mb-1 text-[13.5px] font-semibold text-[var(--text-primary)]">
-              最终验证：已禁用「{culpritMod?.name ?? culpritId}」，其余 {originalEnabled.length - 1} 个 Mod 已恢复
+              最终验证：已禁用「{culpritMod?.name ?? culpritId}」，其余{" "}
+              {Math.max(0, originalEnabled.length - 1)} 个 Mod 已恢复
             </div>
             请启动游戏确认是否不再崩溃。如果依然崩溃，说明存在多个 Mod 组合冲突。
           </div>

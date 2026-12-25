@@ -87,20 +87,21 @@ export function DownloadsPage({
                   </div>
 
                   <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-subtle)]">
-                    <div
-                      className={`h-full rounded-full transition-all duration-200 ${
-                        t.status === "error"
-                          ? "bg-rose-500"
-                          : t.status === "done"
-                            ? "bg-emerald-500"
-                            : t.total === 0
-                              ? "animate-pulse bg-[var(--accent)]"
+                    {t.status === "running" && t.total === 0 ? (
+                      // Unknown content length: indeterminate bar instead of a fake 100% fill.
+                      <div className="h-full w-1/3 animate-pulse rounded-full bg-[var(--accent)]" />
+                    ) : (
+                      <div
+                        className={`h-full rounded-full transition-all duration-200 ${
+                          t.status === "error"
+                            ? "bg-rose-500"
+                            : t.status === "done"
+                              ? "bg-emerald-500"
                               : "bg-[var(--accent)]"
-                      }`}
-                      style={{
-                        width: `${t.status === "running" && t.total === 0 ? 100 : pct}%`,
-                      }}
-                    />
+                        }`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    )}
                   </div>
 
                   <div className="mt-2 flex items-center justify-between text-xs text-[var(--text-secondary)]">
