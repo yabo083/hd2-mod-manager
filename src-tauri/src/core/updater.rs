@@ -1,14 +1,12 @@
-use std::cmp::Ordering;
-use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
+use tempfile::TempPath;
 
 use crate::core::safety;
 
@@ -40,74 +38,17 @@ pub struct UpdateProgressEvent {
     pub message: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct SemVer<'a> {
-    major: u64,
-    minor: u64,
-    patch: u64,
-    pre: Option<&'a str>,
-}
-
-fn parse_semver(raw: &str) -> Option<SemVer<'_>> {
+fn parse_version(raw: &str) -> Option<semver::Version> {
     let cleaned = raw.trim().trim_start_matches(['v', 'V']);
-    let without_build = cleaned.split('+').next()?;
-    let (core, pre) = match without_build.split_once('-') {
-        Some((c, p)) if !p.is_empty() => (c, Some(p)),
-        Some((c, _)) => (c, None),
-        None => (without_build, None),
-    };
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(SemVer {
-        major,
-        minor,
-        patch,
-        pre,
-    })
+    semver::Version::parse(cleaned).ok()
 }
 
-fn cmp_prerelease(a: &str, b: &str) -> Ordering {
-    let mut ia = a.split('.');
-    let mut ib = b.split('.');
-    loop {
-        match (ia.next(), ib.next()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(sa), Some(sb)) => {
-                let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
-                    (Ok(na), Ok(nb)) => na.cmp(&nb),
-                    (Ok(_), Err(_)) => Ordering::Less,
-                    (Err(_), Ok(_)) => Ordering::Greater,
-                    (Err(_), Err(_)) => sa.cmp(sb),
-                };
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-        }
-    }
-}
-
-/// Full SemVer 2.0 comparison supporting pre-releases (e.g. `2.0.0-beta.1 < 2.0.0-beta.2 < 2.0.0`).
+/// Full SemVer 2.0 precedence comparison via the `semver` crate
+/// (e.g. `2.0.0-beta.1 < 2.0.0-beta.2 < 2.0.0`, ignoring `+build` metadata).
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
-    let (Some(cur), Some(lat)) = (parse_semver(current), parse_semver(latest)) else {
-        return false;
-    };
-    let core_ord = (lat.major, lat.minor, lat.patch).cmp(&(cur.major, cur.minor, cur.patch));
-    if core_ord != Ordering::Equal {
-        return core_ord == Ordering::Greater;
-    }
-    match (cur.pre, lat.pre) {
-        (None, None) => false,
-        (Some(_), None) => true,  // Pre-release -> stable is an upgrade
-        (None, Some(_)) => false, // Stable -> pre-release is NOT an upgrade
-        (Some(cp), Some(lp)) => cmp_prerelease(lp, cp) == Ordering::Greater,
+    match (parse_version(current), parse_version(latest)) {
+        (Some(cur), Some(lat)) => lat.cmp_precedence(&cur).is_gt(),
+        _ => false,
     }
 }
 
@@ -270,42 +211,26 @@ pub async fn check_github_release() -> Result<UpdateCheckResult, String> {
     })
 }
 
-struct StagedFileGuard {
-    path: Option<PathBuf>,
-}
-
-impl StagedFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for StagedFileGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.path.take() {
-            let _ = std::fs::remove_file(p);
-        }
-    }
-}
-
-/// Stream the updated Windows `.exe` into a unique sibling staging file beside `current_exe`,
-/// checking PE magic bytes, size bounds, and cryptographic SHA-256 digest when provided.
+/// Stream the updated Windows `.exe` into a sibling `tempfile::TempPath` beside `current_exe`,
+/// verifying PE magic bytes, size bounds, and cryptographic SHA-256 digest when provided.
+///
+/// The returned `TempPath` has its write handle closed (ready for `self_replace::self_replace`)
+/// and automatically removes the temporary file on drop.
 pub async fn download_and_stage_update<F>(
     current_exe: &Path,
     download_url: &str,
     sha256_url: Option<&str>,
     mut on_progress: F,
-) -> Result<PathBuf, String>
+) -> Result<TempPath, String>
 where
     F: FnMut(UpdateProgressEvent),
 {
     let validated_dl = safety::validate_https_host_allowlist(download_url, &GITHUB_RELEASE_HOSTS)?;
     if !validated_dl.path().to_ascii_lowercase().ends_with(".exe") {
-        return Err("该发布包不是可直接原位替换的 .exe 文件，请点击「查看 Release 页」手动下载".to_string());
+        return Err(
+            "该发布包不是可直接原位替换的 .exe 文件，请点击「查看 Release 页」手动下载"
+                .to_string(),
+        );
     }
 
     let exe_dir = current_exe
@@ -316,14 +241,10 @@ where
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "hd2mm.exe".to_string());
 
-    let staged_path = exe_dir.join(format!("{exe_name}.new.{}", Uuid::new_v4().simple()));
-    let mut guard = StagedFileGuard::new(staged_path.clone());
-
     // Quick writability check before spending bandwidth downloading ~16 MB
-    let mut file: File = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&staged_path)
+    let mut staged = tempfile::Builder::new()
+        .prefix(&format!("{exe_name}.new."))
+        .tempfile_in(exe_dir)
         .map_err(|e| {
             format!(
                 "当前程序目录无写入权限（{}），请将 HD2MM 移至非受保护目录或点击「查看 Release 页」手动下载：{e}",
@@ -364,7 +285,8 @@ where
         if downloaded > MAX_UPDATE_BYTES {
             return Err("安全拦截：更新包实际大小超出安全上限（256 MB）".to_string());
         }
-        file.write_all(&chunk)
+        staged
+            .write_all(&chunk)
             .map_err(|e| format!("写入更新临时文件失败：{e}"))?;
         hasher.update(&chunk);
 
@@ -379,9 +301,10 @@ where
         }
     }
 
-    file.sync_all()
+    staged
+        .as_file()
+        .sync_all()
         .map_err(|e| format!("刷新更新文件到磁盘失败：{e}"))?;
-    drop(file);
 
     if downloaded < MIN_EXE_BYTES || header_buf.as_slice() != b"MZ" {
         return Err("安全拦截：下载的文件不是有效的 Windows 可执行程序（PE 校验失败）".to_string());
@@ -416,42 +339,96 @@ where
         }
     }
 
-    guard.disarm();
-    Ok(staged_path)
+    // Close the write handle while retaining RAII cleanup on drop.
+    Ok(staged.into_temp_path())
 }
 
-/// Atomically swap `current_exe` -> `current_exe.old` and `staged_new` -> `current_exe`.
+/// Attempt to restore `target_exe` from a `self-replace` relocated backup
+/// (`.<stem>.*.__relocated__.exe`) if `self_replace::self_replace` failed mid-flight after
+/// renaming the original binary away.
+pub fn recover_relocated_exe(target_exe: &Path, search_dirs: &[PathBuf]) -> bool {
+    if target_exe.is_file() {
+        return true;
+    }
+    let Some(stem) = target_exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let prefix = format!(".{stem}.").to_ascii_lowercase();
+    let suffix = ".__relocated__.exe";
+
+    let mut newest: Option<(SystemTime, PathBuf)> = None;
+    for dir in search_dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !name.starts_with(&prefix) || !name.ends_with(suffix) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            if newest.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+                newest = Some((mtime, path));
+            }
+        }
+    }
+
+    let Some((_, relocated)) = newest else {
+        return false;
+    };
+    if std::fs::rename(&relocated, target_exe).is_ok() {
+        return true;
+    }
+    if std::fs::copy(&relocated, target_exe).is_ok() {
+        let _ = std::fs::remove_file(&relocated);
+        return true;
+    }
+    false
+}
+
+/// Atomically replace the running executable in place via the `self-replace` crate.
 /// Preserves the exact executable path so all user data, shortcuts, and `nxm://` registry
-/// bindings remain intact. Automatically rolls back `old -> current` if placing the new file fails.
-pub fn apply_staged_exe_in_place(current_exe: &Path, staged_new: &Path) -> Result<PathBuf, String> {
-    let exe_name = current_exe
-        .file_name()
-        .ok_or_else(|| "无法解析当前可执行文件名".to_string())?
-        .to_string_lossy()
-        .to_string();
-    let old_exe = current_exe.with_file_name(format!("{exe_name}.old"));
+/// bindings remain intact, and schedules automatic deletion of the old binary on exit.
+/// If `self_replace` fails after relocating the original binary (e.g. tight disk space or AV),
+/// automatically restores the relocated binary so the installation is never left missing its `.exe`.
+pub fn apply_staged_update(staged_new: &Path) -> Result<(), String> {
+    let exe_before = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok().or(Some(p)));
 
-    if old_exe.exists() {
-        let _ = std::fs::remove_file(&old_exe);
+    match self_replace::self_replace(staged_new) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if let Some(ref exe) = exe_before {
+                if !exe.exists() {
+                    let mut dirs = Vec::new();
+                    if let Some(parent) = exe.parent() {
+                        dirs.push(parent.to_path_buf());
+                    }
+                    dirs.push(std::env::temp_dir());
+                    if recover_relocated_exe(exe, &dirs) {
+                        return Err(format!("原位替换当前程序失败，已自动恢复原版本：{e}"));
+                    }
+                }
+            }
+            Err(format!("原位替换当前程序失败：{e}"))
+        }
     }
-
-    std::fs::rename(current_exe, &old_exe).map_err(|e| {
-        format!(
-            "无法重命名当前程序文件（{} -> {}）：{e}",
-            current_exe.display(),
-            old_exe.display()
-        )
-    })?;
-
-    if let Err(e) = std::fs::rename(staged_new, current_exe) {
-        let _ = std::fs::rename(&old_exe, current_exe);
-        return Err(format!("写入新版程序失败，已自动回滚原版本：{e}"));
-    }
-
-    Ok(old_exe)
 }
 
-/// Remove `<exe_name>.old` and any stale `<exe_name>.new.*` files left in the same folder.
+/// Sweep any legacy `<exe_name>.old` (from v2.2.0–v2.2.2) or stale `<exe_name>.new.*` staging
+/// files beside `current_exe`. (`self-replace` manages its own hidden delete-on-close files.)
 pub fn cleanup_old_exe_beside(current_exe: &Path) {
     let Some(dir) = current_exe.parent() else {
         return;

@@ -108,7 +108,7 @@ impl ImageCacheService {
         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out_buf, 82);
         enc.encode_image(&rgb).map_err(|e| e.to_string())?;
 
-        // Unique temp name (`{hash}.{uuid}.tmp`) inside `atomic_write_bytes`, so concurrent
+        // Unique sibling temp file (`.hd2mm-<rand>.tmp`) inside `atomic_write_bytes`, so concurrent
         // `put_bytes` for the same URL never collide or delete each other's temp file.
         store::atomic_write_bytes(&final_path, &out_buf)?;
 
