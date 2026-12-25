@@ -96,8 +96,8 @@ export function SettingsPage({
   onCheckUpdate: () => void;
   onOpenUpdateModal: () => void;
 }) {
-  const nexusLogged = Boolean(auth.nexus.api_key);
-  const ayakaLogged = Boolean(auth.ayaka.api_key || auth.ayaka.cookie);
+  const nexusLogged = auth.nexus.logged_in;
+  const ayakaLogged = auth.ayaka.logged_in;
 
   return (
     <PageShell headerLeft={<PageHeaderTitle title="账号授权与设置" />}>

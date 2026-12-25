@@ -9,14 +9,14 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::core::agent;
-use crate::core::auth::{self, AuthBundle, AyakaAuth, NexusAuth};
+use crate::core::auth::{self, AuthStatusBundle, AyakaAuth, NexusAuth};
 use crate::core::config;
 use crate::core::deploy;
 use crate::core::favorites;
 use crate::core::image_cache::ImageCacheService;
 use crate::core::importer;
 use crate::core::locks;
-use crate::core::marketplace::{self, RemoteFile, RemoteMod, SearchPage};
+use crate::core::marketplace::{self, NexusSearchQuery, RemoteFile, RemoteMod, SearchPage};
 use crate::core::models::{
     AppSettings, CacheStats, DeployResult, DeployStatusSummary, ImportResult, ModMeta, OptionGroup,
     PurgeResult,
@@ -26,6 +26,7 @@ use crate::core::options;
 use crate::core::paths::{AppPaths, STEAM_APP_ID};
 use crate::core::profiles::{self, LoadoutImportReport, ModProfile};
 use crate::core::repository;
+use crate::core::safety;
 use crate::core::store;
 use crate::core::updater::{self, UpdateCheckResult};
 use crate::core::war_api;
@@ -78,7 +79,7 @@ struct LibrarySnapshot {
     mods: Vec<ModMeta>,
     status: DeployStatusSummary,
     settings: AppSettings,
-    auth: AuthBundle,
+    auth: AuthStatusBundle,
     nxm_registered: bool,
     war_text: String,
     cache_stats: CacheStats,
@@ -139,7 +140,7 @@ fn build_library_snapshot(state: &AppState) -> LibrarySnapshot {
         mods,
         status,
         settings,
-        auth,
+        auth: auth.to_public(),
         nxm_registered: nxm::is_nxm_registered_to_self(),
         war_text: war_api::load_cached_text(&state.paths),
         cache_stats: state.image_cache.stats(),
@@ -409,22 +410,22 @@ fn launch_game(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_path(app: AppHandle, path: String) -> Result<(), String> {
-    let trimmed = path.trim();
-    if trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("steam://")
-        || trimmed.starts_with("nxm://")
-    {
-        // Direct Win32 ShellExecuteW via tauri-plugin-opener — NEVER truncates `&` query params like cmd.exe!
-        app.opener()
-            .open_url(trimmed, None::<&str>)
-            .map_err(|e| e.to_string())
-    } else {
-        app.opener()
-            .open_path(trimmed, None::<&str>)
-            .map_err(|e| e.to_string())
-    }
+fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    let validated = safety::validate_public_https_url(&url)?;
+    // Direct Win32 ShellExecuteW via tauri-plugin-opener — preserves `&` query params safely.
+    app.opener()
+        .open_url(validated.as_str(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_local_dir(app: AppHandle, state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let install_dir = config::load_install_dir(&state.paths);
+    let safe_dir =
+        safety::validate_open_local_dir(&path, &state.paths.base_dir, install_dir.as_deref())?;
+    app.opener()
+        .open_path(safe_dir.to_string_lossy().as_ref(), None::<&str>)
+        .map_err(|e| e.to_string())
 }
 
 // ============================================================================
@@ -541,12 +542,14 @@ async fn search_marketplace(
         marketplace::search_nexus(
             &auth.nexus,
             &state.image_cache,
-            &query,
-            &category,
-            &sort,
-            page,
-            18,
-            include_adult,
+            &NexusSearchQuery {
+                query: &query,
+                category: &category,
+                sort: &sort,
+                page,
+                page_size: 18,
+                include_adult,
+            },
         )
         .await
     }
@@ -879,6 +882,12 @@ pub fn run() {
         })
         .setup(move |app| {
             let state = app.state::<AppState>();
+            // Dynamically scope Tauri asset:// protocol to ONLY mods/ and cache/covers/
+            // (never exposes auth.json or arbitrary files on disk).
+            let asset_scope = app.asset_protocol_scope();
+            let _ = asset_scope.allow_directory(state.paths.mods_dir(), true);
+            let _ = asset_scope.allow_directory(state.paths.cover_cache_dir(), true);
+
             let settings = config::load_settings(&state.paths);
             if let Some(win) = app.get_webview_window("main") {
                 let tauri_theme = match settings.theme.as_str() {
@@ -915,7 +924,8 @@ pub fn run() {
             update_settings,
             refresh_war_status,
             launch_game,
-            open_path,
+            open_external_url,
+            open_local_dir,
             read_clipboard_text,
             check_clipboard_for_auth,
             validate_nexus_auth,
@@ -1727,5 +1737,116 @@ mod tests {
             state_json["files"].get(&first).is_some(),
             "partially deployed file must be recorded in deploy_state.json: {state_raw}"
         );
+    }
+
+    #[test]
+    fn test_zero_trust_auth_redaction_url_allowlist_and_local_dir_confinement() {
+        use crate::core::auth::AuthBundle;
+
+        // 1. AuthBundle::to_public() must NEVER serialize raw API keys or cookies
+        let bundle = AuthBundle {
+            nexus: NexusAuth {
+                api_key: "SUPER_SECRET_NEXUS_KEY--12345".into(),
+                username: "Helldiver".into(),
+                user_id: 42,
+                is_premium: true,
+                avatar_url: String::new(),
+            },
+            ayaka: AyakaAuth {
+                api_key: "SUPER_SECRET_AYAKA_KEY".into(),
+                cookie: "xf_user=999; xf_session=TOPSECRET".into(),
+                username: "DiverA".into(),
+            },
+        };
+        let pub_json = serde_json::to_string(&bundle.to_public()).unwrap();
+        assert!(!pub_json.contains("SUPER_SECRET"));
+        assert!(!pub_json.contains("xf_session"));
+        assert!(pub_json.contains("\"logged_in\":true"));
+        assert!(pub_json.contains("\"has_api_key\":true"));
+        assert!(pub_json.contains("\"has_cookie\":true"));
+
+        // 2. HTTPS & host allowlist blocks SSRF, non-HTTPS, IP literals, and spoofed suffixes
+        for bad_url in [
+            "",
+            "http://ayakamods.com/file.zip",
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+            "steam://rungameid/553850",
+            "https://127.0.0.1/admin",
+            "https://169.254.169.254/latest/meta-data",
+            "https://localhost/api",
+            "https://foo.localhost/api",
+            "https://user:pass@ayakamods.com/",
+            "https://evil-ayakamods.com/file.zip",
+            "https://ayakamods.com.evil.com/file.zip",
+        ] {
+            assert!(
+                safety::validate_https_host_allowlist(bad_url, &["ayakamods.com"]).is_err(),
+                "expected rejection for {bad_url}"
+            );
+        }
+        assert!(
+            safety::validate_https_host_allowlist(
+                "https://ayakamods.com/games/helldivers-2.119/",
+                &["ayakamods.com"]
+            )
+            .is_ok()
+        );
+        assert!(
+            safety::validate_https_host_allowlist(
+                "https://staticdelivery.nexusmods.com/mods/6119/images/1.png",
+                &["nexusmods.com", "ayakamods.com"]
+            )
+            .is_ok()
+        );
+
+        // 3. validate_open_local_dir confines opening to workspace/game directories only
+        let tmp = tempdir().unwrap();
+        let base_dir = tmp.path().join("HD2MM");
+        let mod_dir = base_dir.join("mods").join("demo");
+        let game_data = tmp.path().join("Game").join("data");
+        let outside_dir = tmp.path().join("Outside");
+        let fake_exe = base_dir.join("evil.exe");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::create_dir_all(&game_data).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(&fake_exe, b"MZ").unwrap();
+
+        assert!(safety::validate_open_local_dir(
+            &mod_dir.to_string_lossy(),
+            &base_dir,
+            Some(&game_data)
+        )
+        .is_ok());
+        assert!(safety::validate_open_local_dir(
+            &game_data.to_string_lossy(),
+            &base_dir,
+            Some(&game_data)
+        )
+        .is_ok());
+        assert!(safety::validate_open_local_dir(
+            &outside_dir.to_string_lossy(),
+            &base_dir,
+            Some(&game_data)
+        )
+        .is_err());
+        assert!(safety::validate_open_local_dir(
+            &fake_exe.to_string_lossy(),
+            &base_dir,
+            Some(&game_data)
+        )
+        .is_err());
+        assert!(safety::validate_open_local_dir(
+            r"\\attacker\share\evil.exe",
+            &base_dir,
+            Some(&game_data)
+        )
+        .is_err());
+        assert!(safety::validate_open_local_dir(
+            "//attacker/share/evil",
+            &base_dir,
+            Some(&game_data)
+        )
+        .is_err());
     }
 }

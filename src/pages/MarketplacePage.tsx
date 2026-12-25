@@ -270,7 +270,7 @@ export function MarketplacePage({
   const currentEntry = activeCacheKey ? memory.pageCache[activeCacheKey] ?? null : null;
   const currentPageData = currentEntry?.data ?? null;
 
-  const authSig = `${Boolean(auth.nexus.api_key)}:${auth.nexus.is_premium}:${Boolean(auth.ayaka.api_key || auth.ayaka.cookie)}`;
+  const authSig = `${auth.nexus.logged_in}:${auth.nexus.is_premium}:${auth.ayaka.logged_in}`;
 
   // Persist user browsing preferences to localStorage automatically
   useEffect(() => {
@@ -643,9 +643,7 @@ export function MarketplacePage({
   const activeSiteForAuth: "nexus" | "ayaka" =
     memory.source === "ayaka" ? "ayaka" : "nexus";
   const isLoggedIn =
-    activeSiteForAuth === "nexus"
-      ? Boolean(auth.nexus.api_key)
-      : Boolean(auth.ayaka.api_key || auth.ayaka.cookie);
+    activeSiteForAuth === "nexus" ? auth.nexus.logged_in : auth.ayaka.logged_in;
 
   const catList = memory.source === "ayaka" ? AYAKA_CATEGORIES : NEXUS_CATEGORIES;
 
@@ -1042,7 +1040,11 @@ export function MarketplacePage({
                   <Button
                     variant="secondary"
                     size="sm"
-                    onClick={() => void api.openPath(detailMod.page_url)}
+                    onClick={() =>
+                      void api
+                        .openExternalUrl(detailMod.page_url)
+                        .catch((e) => toast.error(String(e)))
+                    }
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
                     打开原页面
@@ -1068,7 +1070,7 @@ export function MarketplacePage({
               </div>
             </div>
 
-            {detailMod.source === "nexus" && auth.nexus.api_key && !auth.nexus.is_premium && (
+            {detailMod.source === "nexus" && auth.nexus.logged_in && !auth.nexus.is_premium && (
               <div className="rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3.5 py-2.5 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
                 Nexus 免费账号点击下方按钮将直达带 <code className="font-mono-code">&amp;nmm=1</code> 的管理器授权页；在页面点 <strong className="text-[var(--text-primary)]">Slow Download</strong> 后，浏览器会直接唤起 <code className="font-mono-code">nxm://</code> 交由本应用内下载并入库，不会经过 IDM 或浏览器下载器。
               </div>
@@ -1092,12 +1094,12 @@ export function MarketplacePage({
                   {detailFiles.map((f) => {
                     const btnLabel =
                       detailMod.source === "nexus"
-                        ? auth.nexus.api_key && auth.nexus.is_premium
+                        ? auth.nexus.logged_in && auth.nexus.is_premium
                           ? "应用内直下入库"
-                          : auth.nexus.api_key
+                          : auth.nexus.logged_in
                             ? "nxm:// 接管下载"
                             : "登录并下载"
-                        : auth.ayaka.api_key || auth.ayaka.cookie
+                        : auth.ayaka.logged_in
                           ? "应用内直下入库"
                           : "登录并下载";
                     return (

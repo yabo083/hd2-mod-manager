@@ -50,7 +50,7 @@ export interface AppSettings {
 }
 
 export interface NexusAuth {
-  api_key: string;
+  logged_in: boolean;
   username: string;
   user_id: number;
   is_premium: boolean;
@@ -58,8 +58,9 @@ export interface NexusAuth {
 }
 
 export interface AyakaAuth {
-  api_key: string;
-  cookie: string;
+  logged_in: boolean;
+  has_api_key: boolean;
+  has_cookie: boolean;
   username: string;
 }
 
@@ -251,7 +252,8 @@ export const api = {
     }),
   refreshWarStatus: () => invoke<string>("refresh_war_status"),
   launchGame: () => invoke<void>("launch_game"),
-  openPath: (path: string) => invoke<void>("open_path", { path }),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+  openLocalDir: (path: string) => invoke<void>("open_local_dir", { path }),
 
   checkClipboardForAuth: (site: "nexus" | "ayaka") =>
     invoke<string | null>("check_clipboard_for_auth", { site }),
