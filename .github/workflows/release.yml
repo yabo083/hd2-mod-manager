@@ -78,8 +78,15 @@ jobs:
           $cargo = [regex]::Replace($cargo, '(?m)^version\s*=\s*"[^"]+"', "version = `"$ver`"", 1)
           [System.IO.File]::WriteAllText($cargoPath, $cargo, $utf8NoBom)
 
-          # Sync only the workspace package version inside Cargo.lock without altering external deps
-          cargo update --manifest-path src-tauri/Cargo.toml --offline -p hd2mm
+          # Sync only the workspace `hd2mm` package version inside Cargo.lock without touching external deps or needing crates.io index
+          $lockPath = (Resolve-Path "src-tauri/Cargo.lock").Path
+          $lock = Get-Content $lockPath -Raw
+          $lockPattern = '(?m)(^\[\[package\]\]\r?\nname = "hd2mm"\r?\nversion = )"[^"]+"'
+          if ($lock -notmatch $lockPattern) {
+            throw "Failed to locate hd2mm package entry in src-tauri/Cargo.lock"
+          }
+          $lock = [regex]::Replace($lock, $lockPattern, "`$1`"$ver`"", 1)
+          [System.IO.File]::WriteAllText($lockPath, $lock, $utf8NoBom)
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
