@@ -2035,4 +2035,130 @@ mod tests {
             vec!["nxm://helldivers2/mods/777/files/888".to_string()]
         );
     }
+
+    #[test]
+    fn test_mcp_hardening_dry_run_bounded_reader_and_nxm_exact_matching() {
+        use std::io::Cursor;
+        use crate::core::agent::BoundedLine;
+
+        // 1. Bounded stdio line reader rejects oversized lines without OOM and stays framed
+        let input = format!("{}\n{{\"ok\":true}}\n", "x".repeat(64));
+        let mut cursor = Cursor::new(input.as_bytes());
+        assert_eq!(agent::read_bounded_line(&mut cursor, 32).unwrap(), BoundedLine::TooLong);
+        assert_eq!(
+            agent::read_bounded_line(&mut cursor, 32).unwrap(),
+            BoundedLine::Line("{\"ok\":true}".to_string())
+        );
+        assert_eq!(agent::read_bounded_line(&mut cursor, 32).unwrap(), BoundedLine::Eof);
+
+        // 2. JSON-RPC 2.0 strict validation: explicit null id gets reply; invalid id/method -> -32600
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        paths.ensure_runtime_dirs().unwrap();
+
+        let null_id_resp = agent::handle_mcp_request(
+            &paths,
+            &serde_json::json!({ "jsonrpc": "2.0", "id": null, "method": "ping" }),
+        )
+        .unwrap();
+        assert_eq!(null_id_resp["id"], serde_json::Value::Null);
+        assert!(null_id_resp.get("result").is_some());
+
+        let bad_id_resp = agent::handle_mcp_request(
+            &paths,
+            &serde_json::json!({ "jsonrpc": "2.0", "id": {"bad": 1}, "method": "ping" }),
+        )
+        .unwrap();
+        assert_eq!(bad_id_resp["error"]["code"], -32600);
+
+        let missing_method_resp = agent::handle_mcp_request(
+            &paths,
+            &serde_json::json!({ "jsonrpc": "2.0", "id": 7 }),
+        )
+        .unwrap();
+        assert_eq!(missing_method_resp["error"]["code"], -32600);
+
+        // 3. MCP deploy & purge dry_run preview without touching disk
+        let game_data = tmp.path().join("Game").join("data");
+        std::fs::create_dir_all(&game_data).unwrap();
+        config::save_install_dir(&paths, &game_data).unwrap();
+
+        let mdir = paths.mods_dir().join("m1");
+        let pdir = mdir.join("payloads").join("default");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("9ba626afa44a3aa3.patch_0"), b"AAA").unwrap();
+        repository::save_meta(&ModMeta {
+            id: "m1".into(),
+            guid: String::new(),
+            name: "m1".into(),
+            author: String::new(),
+            link: String::new(),
+            order: 0,
+            enabled: true,
+            description: String::new(),
+            category: String::new(),
+            preview: None,
+            mod_dir: mdir.to_string_lossy().to_string(),
+            preview_abs: None,
+            payload_mtime: 0.0,
+            total_bytes: 0,
+            is_locked: false,
+            conflict_count: 0,
+            option_count: 0,
+        })
+        .unwrap();
+
+        let dry_deploy = agent::handle_mcp_request(
+            &paths,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": "hd2mm_deploy", "arguments": { "dry_run": true } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(dry_deploy["result"]["isError"], false);
+        assert!(!game_data.join("9ba626afa44a3aa3.patch_0").exists(), "dry_run deploy must not write files");
+
+        deploy::deploy(&paths, &game_data, "auto").unwrap();
+        assert!(game_data.join("9ba626afa44a3aa3.patch_0").is_file());
+        let dry_purge = agent::handle_mcp_request(
+            &paths,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": { "name": "hd2mm_purge", "arguments": { "dry_run": true } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(dry_purge["result"]["isError"], false);
+        assert!(game_data.join("9ba626afa44a3aa3.patch_0").is_file(), "dry_run purge must not delete files");
+
+        // 4. NXM exact command matching & non-hijacking auto-repair
+        let self_exe = tmp.path().join("curr").join("hd2mm.exe");
+        std::fs::create_dir_all(self_exe.parent().unwrap()).unwrap();
+        std::fs::write(&self_exe, b"EXE").unwrap();
+
+        let self_cmd = format!("\"{}\" \"%1\"", self_exe.display());
+        assert!(nxm::command_matches_exe(&self_cmd, &self_exe));
+        assert!(!nxm::should_auto_repair_command(&self_cmd, &self_exe));
+
+        let stale_cmd = format!("\"{}\" \"%1\"", tmp.path().join("old_missing").join("hd2mm.exe").display());
+        assert!(nxm::should_auto_repair_command(&stale_cmd, &self_exe));
+
+        let other_exe = tmp.path().join("hd2mm_folder").join("vortex.exe");
+        std::fs::create_dir_all(other_exe.parent().unwrap()).unwrap();
+        std::fs::write(&other_exe, b"VORTEX").unwrap();
+        let other_cmd = format!("\"{}\" \"%1\"", other_exe.display());
+        assert!(!nxm::command_matches_exe(&other_cmd, &self_exe));
+        assert!(!nxm::should_auto_repair_command(&other_cmd, &self_exe));
+
+        let custom_missing_cmd = format!("\"{}\" \"%1\"", tmp.path().join("hd2mm-custom.exe").display());
+        assert!(!nxm::should_auto_repair_command(&custom_missing_cmd, &self_exe));
+
+        assert!(nxm::parse_nxm_uri("nxm://helldivers2/mods/0/files/10").is_none());
+        assert!(nxm::parse_nxm_uri("nxm://helldivers2/mods/10/files/-1").is_none());
+    }
 }
