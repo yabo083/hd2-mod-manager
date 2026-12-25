@@ -86,6 +86,7 @@ struct LibrarySnapshot {
     mods: Vec<ModMeta>,
     status: DeployStatusSummary,
     settings: AppSettings,
+    os_dark: bool,
     auth: AuthStatusBundle,
     nxm_registered: bool,
     war_text: String,
@@ -153,6 +154,7 @@ fn build_library_snapshot_inner(
         mods,
         status,
         settings,
+        os_dark: config::is_os_dark_mode(),
         auth: auth.to_public(),
         nxm_registered: nxm::is_nxm_registered_to_self(),
         war_text: war_api::load_cached_text(paths),
@@ -623,6 +625,100 @@ async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     updater::check_github_release().await
 }
 
+#[tauri::command]
+async fn install_update_and_relaunch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_url: String,
+    sha256_url: Option<String>,
+) -> Result<(), String> {
+    let current_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+
+    let app_prog = app.clone();
+    let staged_new = updater::download_and_stage_update(
+        &current_exe,
+        &download_url,
+        sha256_url.as_deref(),
+        move |ev| {
+            let _ = app_prog.emit("update-progress", ev);
+        },
+    )
+    .await
+    .inspect_err(|err| {
+        let _ = app.emit(
+            "update-progress",
+            updater::UpdateProgressEvent {
+                downloaded: 0,
+                total: 0,
+                stage: "error".to_string(),
+                message: err.clone(),
+            },
+        );
+    })?;
+
+    let _ = app.emit(
+        "update-progress",
+        updater::UpdateProgressEvent {
+            downloaded: 1,
+            total: 1,
+            stage: "installing".to_string(),
+            message: "正在原位替换程序文件（数据、配置与快捷方式完整保留）...".to_string(),
+        },
+    );
+
+    // Acquire the workspace write lock so we never exit mid-deploy or mid-import, then perform
+    // the atomic in-place executable swap and spawn the updated binary with `--wait-pid`.
+    let current_exe_clone = current_exe.clone();
+    let staged_clone = staged_new.clone();
+    let swap_res = with_write_lock_async(&state, move |_paths| {
+        let old_exe = updater::apply_staged_exe_in_place(&current_exe_clone, &staged_clone)?;
+        let cur_pid = std::process::id().to_string();
+        if let Err(spawn_err) = std::process::Command::new(&current_exe_clone)
+            .args(["--wait-pid", &cur_pid])
+            .spawn()
+        {
+            // Roll back immediately if the new binary cannot be launched
+            let _ = std::fs::remove_file(&current_exe_clone);
+            let _ = std::fs::rename(&old_exe, &current_exe_clone);
+            return Err(format!("启动新版程序失败，已自动回滚原版本：{spawn_err}"));
+        }
+        Ok(())
+    })
+    .await;
+
+    if let Err(err) = swap_res {
+        let _ = std::fs::remove_file(&staged_new);
+        let _ = app.emit(
+            "update-progress",
+            updater::UpdateProgressEvent {
+                downloaded: 0,
+                total: 0,
+                stage: "error".to_string(),
+                message: err.clone(),
+            },
+        );
+        return Err(err);
+    }
+
+    let _ = app.emit(
+        "update-progress",
+        updater::UpdateProgressEvent {
+            downloaded: 1,
+            total: 1,
+            stage: "restarting".to_string(),
+            message: "原位替换完成，正在重启至最新版本...".to_string(),
+        },
+    );
+
+    // Allow the IPC Ok response to flush to WebView before exiting cleanly.
+    let app_exit = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(180));
+        app_exit.exit(0);
+    });
+    Ok(())
+}
+
 // ============================================================================
 // Marketplace & Cover Cache
 // ============================================================================
@@ -1027,6 +1123,8 @@ pub fn run() {
             pending_nxm,
         })
         .setup(move |app| {
+            // Safe to sweep `.old`/`.new.*` only after `single_instance` confirms we are the sole instance.
+            updater::cleanup_old_exe_for_current();
             let state = app.state::<AppState>();
             // Dynamically scope Tauri asset:// protocol to ONLY mods/ and cache/covers/
             // (never exposes auth.json or arbitrary files on disk).
@@ -1074,6 +1172,7 @@ pub fn run() {
             register_nxm,
             get_mcp_config_snippet,
             check_for_updates,
+            install_update_and_relaunch,
             search_marketplace,
             toggle_favorite,
             save_profile,
@@ -2186,5 +2285,41 @@ mod tests {
         std::fs::write(paths.settings_file(), "theme: dark\ndeploy_mode: auto\n").unwrap();
         let loaded = config::load_settings(&paths);
         assert_eq!(loaded.accent_color, "#f5c518");
+    }
+
+    #[test]
+    fn test_updater_sha256_parsing_and_in_place_swap_and_rollback() {
+        let valid_hash = "66ebc0299f43cd6a05483c38fc9bf778b9a4517432cabbbc76b41f8c91efba38";
+        assert_eq!(
+            updater::parse_sha256_file(&format!("{valid_hash}  hd2mm-windows-x64.exe\n")).as_deref(),
+            Some(valid_hash)
+        );
+        assert!(updater::parse_sha256_file("not-a-hash  hd2mm.exe").is_none());
+        assert!(updater::parse_sha256_file("").is_none());
+
+        let tmp = tempdir().unwrap();
+        let exe_path = tmp.path().join("hd2mm.exe");
+        let staged_path = tmp.path().join("hd2mm.exe.new.abc");
+        let data_file = tmp.path().join("settings.yml");
+        std::fs::write(&exe_path, b"OLD_BINARY").unwrap();
+        std::fs::write(&staged_path, b"NEW_BINARY").unwrap();
+        std::fs::write(&data_file, b"theme: dark\n").unwrap();
+
+        // Successful in-place swap keeps exact exe path and sibling user data untouched
+        let old_exe = updater::apply_staged_exe_in_place(&exe_path, &staged_path).unwrap();
+        assert_eq!(std::fs::read(&exe_path).unwrap(), b"NEW_BINARY");
+        assert_eq!(std::fs::read(&old_exe).unwrap(), b"OLD_BINARY");
+        assert_eq!(std::fs::read(&data_file).unwrap(), b"theme: dark\n");
+
+        // Startup cleanup removes `.old` cleanly while keeping exe & user data
+        updater::cleanup_old_exe_beside(&exe_path);
+        assert!(!old_exe.exists());
+        assert!(exe_path.is_file());
+        assert!(data_file.is_file());
+
+        // Rollback test: if staged_new is missing, original exe is restored intact
+        let missing_staged = tmp.path().join("hd2mm.exe.new.missing");
+        assert!(updater::apply_staged_exe_in_place(&exe_path, &missing_staged).is_err());
+        assert_eq!(std::fs::read(&exe_path).unwrap(), b"NEW_BINARY");
     }
 }

@@ -89,3 +89,23 @@ pub fn save_settings(paths: &AppPaths, settings: &AppSettings) -> Result<(), Str
     let yaml = serde_yaml::to_string(settings).map_err(|e| e.to_string())?;
     store::atomic_write_text(&paths.settings_file(), &yaml)
 }
+
+/// Authoritative OS light/dark app preference from Windows Registry (`AppsUseLightTheme`).
+/// Immune to WebView2's `matchMedia(prefers-color-scheme)` being overridden by `win.set_theme(...)`.
+#[cfg(windows)]
+pub fn is_os_dark_mode() -> bool {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .ok()
+        .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme").ok())
+        .map(|val| val == 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+pub fn is_os_dark_mode() -> bool {
+    false
+}

@@ -107,9 +107,17 @@ export interface UpdateCheckResult {
   has_update: boolean;
   release_url: string;
   download_url: string | null;
+  sha256_url: string | null;
   asset_name: string | null;
   published_at: string;
   notes: string;
+}
+
+export interface UpdateProgressEvent {
+  downloaded: number;
+  total: number;
+  stage: "downloading" | "verifying" | "installing" | "restarting" | "error";
+  message: string;
 }
 
 export interface ProfileModState {
@@ -138,6 +146,7 @@ export interface LibrarySnapshot {
   mods: ModMeta[];
   status: DeployStatusSummary;
   settings: AppSettings;
+  os_dark: boolean;
   auth: AuthBundle;
   nxm_registered: boolean;
   war_text: string;
@@ -271,6 +280,8 @@ export const api = {
   registerNxm: () => invoke<LibrarySnapshot>("register_nxm"),
   getMcpConfigSnippet: () => invoke<string>("get_mcp_config_snippet"),
   checkForUpdates: () => invoke<UpdateCheckResult>("check_for_updates"),
+  installUpdateAndRelaunch: (downloadUrl: string, sha256Url: string | null) =>
+    invoke<void>("install_update_and_relaunch", { downloadUrl, sha256Url }),
 
   searchMarketplace: (params: {
     source: "nexus" | "ayaka";

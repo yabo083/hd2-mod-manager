@@ -18,6 +18,16 @@ fn attach_parent_console_if_needed() {}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // During in-place self-update relaunch, wait for the previous PID to exit BEFORE
+    // `tauri-plugin-single-instance` claims the lock, then sweep the renamed `.old` binary.
+    if let Some(pos) = args.iter().position(|a| a == "--wait-pid") {
+        if let Some(pid) = args.get(pos + 1).and_then(|s| s.parse::<u32>().ok()) {
+            hd2mm_lib::core::updater::wait_for_parent_pid(pid);
+        }
+        hd2mm_lib::core::updater::cleanup_old_exe_for_current();
+    }
+
     if let Some(first) = args.first().map(String::as_str) {
         if first == "--mcp" {
             let paths = hd2mm_lib::core::paths::AppPaths::resolve_default();

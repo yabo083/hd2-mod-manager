@@ -14,11 +14,13 @@ import {
   FolderUp,
   Globe,
   Layers,
+  Loader2,
   Moon,
   Play,
   RefreshCw,
   Search,
   Settings,
+  ShieldCheck,
   Sun,
 } from "lucide-react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
@@ -32,9 +34,10 @@ import {
   type RemoteFile,
   type RemoteMod,
   type UpdateCheckResult,
+  type UpdateProgressEvent,
 } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { toAssetUrl } from "@/lib/format";
+import { formatBytes, toAssetUrl } from "@/lib/format";
 import { applyAccentTokens, DEFAULT_ACCENT_HEX, normalizeHexColor } from "@/lib/theme";
 import { Button, Modal } from "@/components/ui/primitives";
 import { ContextMenuProvider, type ContextMenuItem } from "@/components/ContextMenu";
@@ -73,6 +76,8 @@ export function App() {
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
   const [appVersion, setAppVersion] = useState("2.0.0");
   const [systemDark, setSystemDark] = useState(() =>
     window.matchMedia("(prefers-color-scheme: dark)").matches
@@ -176,14 +181,15 @@ export function App() {
   const loadSnapshot = useCallback(async () => {
     const s = await api.getSnapshot();
     if (!applyMonotonicSnapshot(s)) return;
+    setSystemDark(s.os_dark);
     applyVisualSettings(
       s.settings.theme,
       s.settings.window_material,
       s.settings.surface_opacity,
       s.settings.accent_color,
-      systemDark
+      s.os_dark
     );
-  }, [applyMonotonicSnapshot, applyVisualSettings, systemDark]);
+  }, [applyMonotonicSnapshot, applyVisualSettings]);
 
   const markTaskFailed = useCallback((taskId: string, message: string) => {
     setTasks((prev) =>
@@ -282,19 +288,21 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Only listen to WebView2 `prefers-color-scheme` while theme === "system"; when theme is
+  // explicitly "light" or "dark", `win.set_theme(...)` overrides WebView2's media query and
+  // MUST NOT poison `systemDark` (authoritative OS preference comes from `snap.os_dark`).
   useEffect(() => {
+    if (snap?.settings.theme !== "system") return;
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const listener = (ev: MediaQueryListEvent) => {
       setSystemDark(ev.matches);
-      if (snap?.settings.theme === "system") {
-        applyVisualSettings(
-          "system",
-          snap.settings.window_material,
-          snap.settings.surface_opacity,
-          snap.settings.accent_color,
-          ev.matches
-        );
-      }
+      applyVisualSettings(
+        "system",
+        snap.settings.window_material,
+        snap.settings.surface_opacity,
+        snap.settings.accent_color,
+        ev.matches
+      );
     };
     mq.addEventListener("change", listener);
     return () => mq.removeEventListener("change", listener);
@@ -316,6 +324,10 @@ export function App() {
             : t
         )
       );
+    });
+
+    const unlistenUpdate = listen<UpdateProgressEvent>("update-progress", (ev) => {
+      setUpdateProgress(ev.payload);
     });
 
     // Lossless `nxm://` handshake: the backend queues every URI (CLI startup + single-instance
@@ -341,6 +353,7 @@ export function App() {
 
     return () => {
       void unlistenProgress.then((f) => f());
+      void unlistenUpdate.then((f) => f());
       void unlistenNxmPending.then((f) => f());
       void unlistenEnter.then((f) => f());
       void unlistenLeave.then((f) => f());
@@ -563,18 +576,28 @@ export function App() {
   };
 
   const handleThemeChange = async (theme: "system" | "dark" | "light") => {
+    const effectiveOsDark = snap?.os_dark ?? systemDark;
     if (snap) {
+      if (theme === "system") setSystemDark(effectiveOsDark);
       applyVisualSettings(
         theme,
         snap.settings.window_material,
         snap.settings.surface_opacity,
         snap.settings.accent_color,
-        systemDark
+        effectiveOsDark
       );
     }
     try {
       const next = await api.updateSettings({ theme });
       applyMonotonicSnapshot(next);
+      setSystemDark(next.os_dark);
+      applyVisualSettings(
+        next.settings.theme,
+        next.settings.window_material,
+        next.settings.surface_opacity,
+        next.settings.accent_color,
+        next.os_dark
+      );
     } catch (e) {
       toast.error(`保存主题失败：${String(e)}`);
     }
@@ -776,6 +799,7 @@ export function App() {
       const res = await api.checkForUpdates();
       setUpdateInfo(res);
       if (res.has_update) {
+        setUpdateProgress(null);
         setUpdateModalOpen(true);
       } else if (!silent) {
         toast.success(`当前已是最新版本（v${res.current_version}）`);
@@ -784,6 +808,31 @@ export function App() {
       if (!silent) toast.error(`检查更新失败：${String(e)}`);
     } finally {
       setCheckingUpdate(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (!updateInfo?.download_url || installingUpdate) return;
+    setInstallingUpdate(true);
+    setUpdateProgress({
+      downloaded: 0,
+      total: 0,
+      stage: "downloading",
+      message: "正在连接 GitHub Releases 下载新版程序...",
+    });
+    try {
+      await api.installUpdateAndRelaunch(updateInfo.download_url, updateInfo.sha256_url);
+      toast.success("更新已就绪，正在自动重启至新版本...");
+    } catch (e) {
+      const msg = String(e);
+      setUpdateProgress({
+        downloaded: 0,
+        total: 0,
+        stage: "error",
+        message: msg,
+      });
+      toast.error(`应用内更新失败：${msg}`);
+      setInstallingUpdate(false);
     }
   };
 
@@ -1310,23 +1359,94 @@ export function App() {
           onSnapshot={applySnapshotAndRefresh}
         />
 
-        {/* GitHub Releases Update Modal */}
+        {/* GitHub Releases In-App Self-Update Modal */}
         <Modal
           open={updateModalOpen && !!updateInfo}
-          onOpenChange={setUpdateModalOpen}
+          onOpenChange={(open) => {
+            if (!open && installingUpdate) return;
+            if (!open) setUpdateProgress(null);
+            setUpdateModalOpen(open);
+          }}
           title={`发现新版本 v${updateInfo?.latest_version ?? ""}`}
           description={`当前版本 v${updateInfo?.current_version ?? appVersion}${updateInfo?.published_at ? ` · 发布于 ${updateInfo.published_at}` : ""}`}
         >
           <div className="space-y-4">
-            <div className="max-h-60 overflow-y-auto whitespace-pre-wrap rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-4 text-xs leading-relaxed text-[var(--text-primary)]">
+            <div className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-4 text-xs leading-relaxed text-[var(--text-primary)] select-text cursor-text">
               {updateInfo?.notes || "本次发布包含稳定性与体验优化，详见 GitHub Release 页面。"}
             </div>
+
+            {updateProgress ? (
+              <div className="space-y-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-card)] p-3.5">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="truncate font-medium text-[var(--text-primary)]">
+                    {updateProgress.message}
+                  </span>
+                  {updateProgress.stage === "downloading" && updateProgress.downloaded > 0 && (
+                    <span className="shrink-0 font-mono-code text-[11px] text-[var(--text-secondary)] tabular-nums">
+                      {updateProgress.total > 0
+                        ? `${formatBytes(updateProgress.downloaded)} / ${formatBytes(updateProgress.total)}`
+                        : formatBytes(updateProgress.downloaded)}
+                    </span>
+                  )}
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-subtle)]">
+                  {updateProgress.stage === "downloading" && updateProgress.total === 0 ? (
+                    <div className="h-full w-1/3 animate-pulse rounded-full bg-[var(--accent-solid)]" />
+                  ) : (
+                    <div
+                      className={cn(
+                        "h-full rounded-full transition-all duration-200",
+                        updateProgress.stage === "error"
+                          ? "bg-rose-500"
+                          : updateProgress.stage === "restarting"
+                            ? "bg-emerald-500"
+                            : "bg-[var(--accent-solid)]"
+                      )}
+                      style={{
+                        width: `${
+                          updateProgress.stage === "error"
+                            ? 100
+                            : updateProgress.stage === "verifying" ||
+                                updateProgress.stage === "installing" ||
+                                updateProgress.stage === "restarting"
+                              ? 100
+                              : updateProgress.total > 0
+                                ? Math.min(
+                                    100,
+                                    Math.round(
+                                      (updateProgress.downloaded / updateProgress.total) * 100
+                                    )
+                                  )
+                                : 0
+                        }%`,
+                      }}
+                    />
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-card)] px-3.5 py-2.5 text-[11.5px] text-[var(--text-secondary)]">
+                <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-500" />
+                <span>
+                  将自动校验 SHA-256 并原位替换当前程序，本地 Mod 库、配置、登录态与桌面快捷方式完整保留。
+                </span>
+              </div>
+            )}
+
             <div className="flex justify-end gap-2">
-              <Button variant="ghost" onClick={() => setUpdateModalOpen(false)}>
+              <Button
+                variant="ghost"
+                disabled={installingUpdate}
+                onClick={() => {
+                  setUpdateProgress(null);
+                  setUpdateModalOpen(false);
+                }}
+              >
                 稍后再说
               </Button>
               <Button
                 variant="secondary"
+                disabled={installingUpdate}
                 onClick={() =>
                   updateInfo &&
                   void api
@@ -1340,14 +1460,15 @@ export function App() {
               {updateInfo?.download_url && (
                 <Button
                   variant="accent"
-                  onClick={() =>
-                    void api
-                      .openExternalUrl(updateInfo.download_url!)
-                      .catch((e) => toast.error(String(e)))
-                  }
+                  disabled={installingUpdate}
+                  onClick={() => void handleInstallUpdate()}
                 >
-                  <Download className="h-3.5 w-3.5" />
-                  下载 {updateInfo.asset_name ?? "新版安装包"}
+                  {installingUpdate ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  {installingUpdate ? "更新中..." : "一键原位更新并重启"}
                 </Button>
               )}
             </div>
