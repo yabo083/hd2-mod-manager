@@ -9,12 +9,15 @@ import {
   Compass,
   Download,
   ExternalLink,
+  FolderOpen,
+  FolderPlus,
   FolderUp,
   Globe,
   Layers,
   Moon,
   Play,
   RefreshCw,
+  Search,
   Settings,
   Sun,
 } from "lucide-react";
@@ -31,7 +34,10 @@ import {
   type UpdateCheckResult,
 } from "@/lib/api";
 import { cn } from "@/lib/cn";
+import { toAssetUrl } from "@/lib/format";
+import { applyAccentTokens, DEFAULT_ACCENT_HEX, normalizeHexColor } from "@/lib/theme";
 import { Button, Modal } from "@/components/ui/primitives";
+import { ContextMenuProvider, type ContextMenuItem } from "@/components/ContextMenu";
 import { TitleBar } from "@/components/TitleBar";
 import { AuthSheet } from "@/components/AuthSheet";
 import { CommandPalette } from "@/components/CommandPalette";
@@ -72,6 +78,7 @@ export function App() {
     window.matchMedia("(prefers-color-scheme: dark)").matches
   );
   const opacitySaveTimerRef = useRef<number | null>(null);
+  const accentSaveTimerRef = useRef<number | null>(null);
   const activeOptReqRef = useRef(0);
   // Highest `snapshot_seq` applied so far. Any snapshot minted earlier than this is stale
   // (e.g. a slow disk walk that lost a race with a mutation) and MUST be dropped.
@@ -94,12 +101,19 @@ export function App() {
   } | null>(null);
 
   const applyVisualSettings = useCallback(
-    (theme: "system" | "dark" | "light", material: string, opacity: number, sysDark: boolean) => {
+    (
+      theme: "system" | "dark" | "light",
+      material: string,
+      opacity: number,
+      accentColor: string | undefined,
+      sysDark: boolean
+    ) => {
       const isDark = theme === "dark" || (theme === "system" && sysDark);
       document.documentElement.classList.toggle("dark", isDark);
       document.documentElement.setAttribute("data-material", material);
       const alpha = material === "solid" ? 1 : Math.max(0.55, Math.min(1, opacity / 100));
       document.documentElement.style.setProperty("--surface-alpha", alpha.toFixed(2));
+      applyAccentTokens(accentColor ?? DEFAULT_ACCENT_HEX, isDark);
     },
     []
   );
@@ -109,12 +123,24 @@ export function App() {
     if (next.snapshot_seq < lastSnapSeqRef.current) return false;
     lastSnapSeqRef.current = next.snapshot_seq;
     setSnap((prev) => {
-      // While the debounced opacity write is still in flight, keep the value the user is
-      // actively dragging instead of letting an older persisted value snap the slider back.
-      if (prev && opacitySaveTimerRef.current !== null) {
+      // Preserve in-flight debounced opacity / accent drags until their writes land.
+      if (
+        prev &&
+        (opacitySaveTimerRef.current !== null || accentSaveTimerRef.current !== null)
+      ) {
         return {
           ...next,
-          settings: { ...next.settings, surface_opacity: prev.settings.surface_opacity },
+          settings: {
+            ...next.settings,
+            surface_opacity:
+              opacitySaveTimerRef.current !== null
+                ? prev.settings.surface_opacity
+                : next.settings.surface_opacity,
+            accent_color:
+              accentSaveTimerRef.current !== null
+                ? prev.settings.accent_color
+                : next.settings.accent_color,
+          },
         };
       }
       return next;
@@ -154,6 +180,7 @@ export function App() {
       s.settings.theme,
       s.settings.window_material,
       s.settings.surface_opacity,
+      s.settings.accent_color,
       systemDark
     );
   }, [applyMonotonicSnapshot, applyVisualSettings, systemDark]);
@@ -237,7 +264,7 @@ export function App() {
       .then((res) => setUpdateInfo(res))
       .catch(() => {});
 
-    // Cleanup the debounced cache-refresh + opacity timers on unmount.
+    // Cleanup the debounced cache-refresh + opacity + accent timers on unmount.
     return () => {
       if (cacheUpdatedTimerRef.current !== null) {
         window.clearTimeout(cacheUpdatedTimerRef.current);
@@ -246,6 +273,10 @@ export function App() {
       if (opacitySaveTimerRef.current !== null) {
         window.clearTimeout(opacitySaveTimerRef.current);
         opacitySaveTimerRef.current = null;
+      }
+      if (accentSaveTimerRef.current !== null) {
+        window.clearTimeout(accentSaveTimerRef.current);
+        accentSaveTimerRef.current = null;
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -260,13 +291,20 @@ export function App() {
           "system",
           snap.settings.window_material,
           snap.settings.surface_opacity,
+          snap.settings.accent_color,
           ev.matches
         );
       }
     };
     mq.addEventListener("change", listener);
     return () => mq.removeEventListener("change", listener);
-  }, [snap?.settings.theme, snap?.settings.window_material, snap?.settings.surface_opacity, applyVisualSettings]);
+  }, [
+    snap?.settings.theme,
+    snap?.settings.window_material,
+    snap?.settings.surface_opacity,
+    snap?.settings.accent_color,
+    applyVisualSettings,
+  ]);
 
   useEffect(() => {
     const unlistenProgress = listen<DownloadProgressEvent>("download-progress", (ev) => {
@@ -530,6 +568,7 @@ export function App() {
         theme,
         snap.settings.window_material,
         snap.settings.surface_opacity,
+        snap.settings.accent_color,
         systemDark
       );
     }
@@ -541,6 +580,35 @@ export function App() {
     }
   };
 
+  const handleAccentColorChange = (rawHex: string) => {
+    const accentColor = normalizeHexColor(rawHex);
+    if (!accentColor) return;
+    if (snap) {
+      applyVisualSettings(
+        snap.settings.theme,
+        snap.settings.window_material,
+        snap.settings.surface_opacity,
+        accentColor,
+        systemDark
+      );
+    } else {
+      applyAccentTokens(accentColor, systemDark);
+    }
+    setSnap((prev) =>
+      prev ? { ...prev, settings: { ...prev.settings, accent_color: accentColor } } : prev
+    );
+    if (accentSaveTimerRef.current !== null) {
+      window.clearTimeout(accentSaveTimerRef.current);
+    }
+    accentSaveTimerRef.current = window.setTimeout(() => {
+      accentSaveTimerRef.current = null;
+      void api
+        .updateSettings({ accentColor })
+        .then((next) => applyMonotonicSnapshot(next))
+        .catch((e) => toast.error(`保存主题色失败：${String(e)}`));
+    }, 240);
+  };
+
   const handleMaterialChange = async (
     windowMaterial: "mica" | "mica_alt" | "acrylic" | "solid"
   ) => {
@@ -549,6 +617,7 @@ export function App() {
         snap.settings.theme,
         windowMaterial,
         snap.settings.surface_opacity,
+        snap.settings.accent_color,
         systemDark
       );
     }
@@ -568,6 +637,7 @@ export function App() {
         snap.settings.theme,
         snap.settings.window_material,
         surfaceOpacity,
+        snap.settings.accent_color,
         systemDark
       );
     }
@@ -806,9 +876,122 @@ export function App() {
     { id: "settings", icon: Settings, label: "账号与设置" },
   ];
 
+  const activeModPreviewUrl =
+    activeModId && snap
+      ? toAssetUrl(snap.mods.find((m) => m.id === activeModId)?.preview_abs ?? null)
+      : null;
+
+  const buildGlobalContextItems = (): ContextMenuItem[] => [
+    {
+      id: "global:deploy",
+      slot: "primary",
+      label: snap?.status.is_dirty ? "应用变更到游戏目录" : "同步 Mod 到游戏目录",
+      icon: <RefreshCw className="h-3.5 w-3.5" />,
+      disabled: busy || !snap,
+      onSelect: () => void handleDeploy(),
+    },
+    {
+      id: "global:import-files",
+      slot: "primary",
+      label: "导入 Mod 压缩包...",
+      icon: <FolderPlus className="h-3.5 w-3.5" />,
+      disabled: busy,
+      onSelect: () => void handleImportFiles(),
+    },
+    {
+      id: "global:import-folder",
+      slot: "primary",
+      label: "导入 Mod 文件夹...",
+      icon: <FolderUp className="h-3.5 w-3.5" />,
+      disabled: busy,
+      onSelect: () => void handleImportFolder(),
+    },
+    {
+      id: "global:palette",
+      slot: "secondary",
+      label: "打开命令面板",
+      shortcut: "Ctrl+K",
+      icon: <Search className="h-3.5 w-3.5" />,
+      onSelect: () => setPaletteOpen(true),
+    },
+    {
+      id: "global:profiles",
+      slot: "secondary",
+      label: "配装方案（Profiles）",
+      icon: <Bookmark className="h-3.5 w-3.5" />,
+      onSelect: () => setProfilesOpen(true),
+    },
+    {
+      id: "global:bisect",
+      slot: "secondary",
+      label: "二分法崩溃排查向导",
+      icon: <Bug className="h-3.5 w-3.5" />,
+      onSelect: () => setBisectOpen(true),
+    },
+    {
+      id: "global:theme",
+      slot: "navigation",
+      label: isCurrentlyDark ? "切换为浅色模式" : "切换为深色模式",
+      icon: isCurrentlyDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />,
+      onSelect: () => void handleThemeChange(isCurrentlyDark ? "light" : "dark"),
+    },
+    {
+      id: "global:refresh",
+      slot: "navigation",
+      label: "刷新本地 Mod 库",
+      icon: <RefreshCw className="h-3.5 w-3.5" />,
+      onSelect: () =>
+        void loadSnapshot()
+          .then(() => toast.success("已刷新本地 Mod 库"))
+          .catch((e) => toast.error(String(e))),
+    },
+    ...(snap
+      ? [
+          {
+            id: "global:open-base",
+            slot: "navigation" as const,
+            label: "打开本地 Mod 库目录",
+            icon: <FolderOpen className="h-3.5 w-3.5" />,
+            onSelect: () =>
+              void api.openLocalDir(snap.status.base_dir).catch((e) => toast.error(String(e))),
+          },
+        ]
+      : []),
+  ];
+
   return (
     <MotionConfig reducedMotion="user">
+      <ContextMenuProvider getDefaultItems={buildGlobalContextItems}>
       <div className="relative flex h-screen w-screen flex-col overflow-hidden">
+        {/* Full-Window Atmospheric Ambient Backdrop (spanned seamlessly behind TitleBar, Rail, Canvas & Inspector) */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-0 overflow-hidden"
+        >
+          <div
+            className="absolute inset-0 transition-opacity duration-500"
+            style={{
+              background: isCurrentlyDark
+                ? "radial-gradient(ellipse 68% 52% at 84% -8%, rgb(var(--accent-rgb) / 0.10), transparent 72%)"
+                : "radial-gradient(ellipse 68% 52% at 84% -8%, rgb(var(--accent-rgb) / 0.07), transparent 72%)",
+            }}
+          />
+          <AnimatePresence>
+            {activeModPreviewUrl && (
+              <motion.img
+                key={activeModPreviewUrl}
+                src={activeModPreviewUrl}
+                alt=""
+                initial={{ opacity: 0 }}
+                animate={{ opacity: isCurrentlyDark ? 0.11 : 0.06 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.55, ease: "easeOut" }}
+                className="ambient-cover-mask absolute -inset-[12%] h-[124%] w-[124%] object-cover blur-[100px] saturate-[1.35]"
+              />
+            )}
+          </AnimatePresence>
+        </div>
+
         <Toaster
           position="bottom-right"
           richColors
@@ -816,6 +999,7 @@ export function App() {
           theme={isCurrentlyDark ? "dark" : "light"}
         />
 
+        <div className="relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden">
         <TitleBar
           subtitle={`v${appVersion}`}
           onOpenPalette={() => setPaletteOpen(true)}
@@ -825,7 +1009,7 @@ export function App() {
                 type="button"
                 onClick={() => setUpdateModalOpen(true)}
                 onDoubleClick={(e) => e.stopPropagation()}
-                className="mr-1 inline-flex h-6 items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2.5 text-[11px] font-semibold text-[var(--accent)] ring-1 ring-inset ring-[var(--accent-border)] transition-colors hover:bg-[#f5c518] hover:text-[#111215] cursor-pointer"
+                className="mr-1 inline-flex h-6 items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2.5 text-[11px] font-semibold text-[var(--accent)] ring-1 ring-inset ring-[var(--accent-border)] transition-colors hover:bg-[var(--accent-solid)] hover:text-[var(--accent-fg)] cursor-pointer"
               >
                 <ArrowUpCircle className="h-3 w-3" />
                 发现新版本 v{updateInfo.latest_version}
@@ -1011,6 +1195,7 @@ export function App() {
                     .catch((e) => toast.error(String(e)))
                 }
                 onThemeChange={(t) => void handleThemeChange(t)}
+                onAccentColorChange={handleAccentColorChange}
                 onMaterialChange={(m) => void handleMaterialChange(m)}
                 onOpacityChange={(o) => void handleOpacityChange(o)}
                 onDeployModeChange={(m) => void handleDeployModeChange(m)}
@@ -1219,7 +1404,9 @@ export function App() {
             </div>
           </div>
         </Modal>
+        </div>
       </div>
+      </ContextMenuProvider>
     </MotionConfig>
   );
 }

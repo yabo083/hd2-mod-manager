@@ -42,6 +42,15 @@ pub fn save_install_dir(paths: &AppPaths, dir: &Path) -> Result<(), String> {
     store::atomic_write_text(&paths.config_file(), &format!("{}\n", dir.display()))
 }
 
+pub fn normalize_hex_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("#{}", hex.to_ascii_lowercase()))
+}
+
 pub fn load_settings(paths: &AppPaths) -> AppSettings {
     let mut settings = AppSettings::default();
     let Ok(raw) = std::fs::read_to_string(paths.settings_file()) else {
@@ -65,6 +74,9 @@ pub fn load_settings(paths: &AppPaths) -> AppSettings {
     settings.surface_opacity = parsed.surface_opacity.clamp(55, 100);
     if matches!(parsed.library_view.as_str(), "list" | "grid") {
         settings.library_view = parsed.library_view;
+    }
+    if let Some(accent) = normalize_hex_color(&parsed.accent_color) {
+        settings.accent_color = accent;
     }
     if parsed.window_width >= 800 && parsed.window_height >= 520 {
         settings.window_width = parsed.window_width;

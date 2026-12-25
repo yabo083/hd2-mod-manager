@@ -383,6 +383,7 @@ async fn set_install_dir(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn update_settings(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -391,6 +392,7 @@ async fn update_settings(
     window_material: Option<String>,
     surface_opacity: Option<u8>,
     library_view: Option<String>,
+    accent_color: Option<String>,
 ) -> Result<LibrarySnapshot, String> {
     let valid_theme = theme.filter(|t| matches!(t.as_str(), "system" | "dark" | "light"));
     let valid_deploy_mode =
@@ -399,6 +401,9 @@ async fn update_settings(
         .filter(|mat| matches!(mat.as_str(), "mica" | "mica_alt" | "acrylic" | "solid"));
     let valid_opacity = surface_opacity.map(|op| op.clamp(55, 100));
     let valid_library_view = library_view.filter(|lv| matches!(lv.as_str(), "list" | "grid"));
+    let valid_accent = accent_color
+        .as_deref()
+        .and_then(config::normalize_hex_color);
 
     // Clone the sanitised payload into the blocking task so the YAML write stays off the
     // async runtime thread; the window material/theme apply happens back on the async side.
@@ -407,6 +412,7 @@ async fn update_settings(
         let valid_deploy_mode = valid_deploy_mode.clone();
         let valid_material = valid_material.clone();
         let valid_library_view = valid_library_view.clone();
+        let valid_accent = valid_accent.clone();
         with_write_lock_async(&state, move |paths| {
             // Apply ONLY the requested partial fields onto fresh disk state so concurrent
             // partial updates (e.g. debounced opacity + theme toggle) never clobber each other.
@@ -425,6 +431,9 @@ async fn update_settings(
             }
             if let Some(ref lv) = valid_library_view {
                 fresh.library_view = lv.clone();
+            }
+            if let Some(ref ac) = valid_accent {
+                fresh.accent_color = ac.clone();
             }
             config::save_settings(paths, &fresh)?;
             Ok(fresh)
@@ -2160,5 +2169,22 @@ mod tests {
 
         assert!(nxm::parse_nxm_uri("nxm://helldivers2/mods/0/files/10").is_none());
         assert!(nxm::parse_nxm_uri("nxm://helldivers2/mods/10/files/-1").is_none());
+    }
+
+    #[test]
+    fn test_accent_color_validation_and_legacy_settings_compat() {
+        assert_eq!(config::normalize_hex_color("#F5C518").as_deref(), Some("#f5c518"));
+        assert_eq!(config::normalize_hex_color(" #38bdf8 ").as_deref(), Some("#38bdf8"));
+        for bad in ["", "f5c518", "#fff", "#12345g", "red", "url(javascript:alert(1))"] {
+            assert!(config::normalize_hex_color(bad).is_none(), "expected None for {bad:?}");
+        }
+
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        paths.ensure_runtime_dirs().unwrap();
+        // Legacy settings.yml without `accent_color` must cleanly default to `#f5c518`
+        std::fs::write(paths.settings_file(), "theme: dark\ndeploy_mode: auto\n").unwrap();
+        let loaded = config::load_settings(&paths);
+        assert_eq!(loaded.accent_color, "#f5c518");
     }
 }

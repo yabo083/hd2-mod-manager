@@ -45,6 +45,7 @@ export interface AppSettings {
   window_material: "mica" | "mica_alt" | "acrylic" | "solid";
   surface_opacity: number;
   library_view: "list" | "grid";
+  accent_color: string;
   window_width: number;
   window_height: number;
 }
@@ -244,6 +245,7 @@ export const api = {
     windowMaterial?: string;
     surfaceOpacity?: number;
     libraryView?: string;
+    accentColor?: string;
   }) =>
     invoke<LibrarySnapshot>("update_settings", {
       theme: params.theme,
@@ -251,6 +253,7 @@ export const api = {
       windowMaterial: params.windowMaterial,
       surfaceOpacity: params.surfaceOpacity,
       libraryView: params.libraryView,
+      accentColor: params.accentColor,
     }),
   refreshWarStatus: () => invoke<string>("refresh_war_status"),
   launchGame: () => invoke<void>("launch_game"),
