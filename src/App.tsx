@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
@@ -66,6 +67,7 @@ export function App() {
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [appVersion, setAppVersion] = useState("2.0.0");
   const [systemDark, setSystemDark] = useState(() =>
     window.matchMedia("(prefers-color-scheme: dark)").matches
   );
@@ -135,18 +137,22 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [paletteOpen]);
 
+  // Mount-only startup tasks (decoupled from systemDark so OS theme switches never spam GitHub API!)
   useEffect(() => {
     void loadSnapshot();
+    void getVersion()
+      .then((v) => setAppVersion(v))
+      .catch(() => {});
     void api
       .refreshWarStatus()
       .then((text) => setSnap((prev) => (prev ? { ...prev, war_text: text } : prev)))
       .catch(() => {});
-    // Silent GitHub Releases update check on startup
     void api
       .checkForUpdates()
       .then((res) => setUpdateInfo(res))
       .catch(() => {});
-  }, [loadSnapshot]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
@@ -631,7 +637,7 @@ export function App() {
         <Toaster position="bottom-right" richColors closeButton />
 
         <TitleBar
-          subtitle="v2.0"
+          subtitle={`v${appVersion}`}
           onOpenPalette={() => setPaletteOpen(true)}
           rightSlot={
             updateInfo?.has_update ? (
@@ -838,6 +844,7 @@ export function App() {
                     .catch((e) => toast.error(`复制失败：${String(e)}`))
                 }
                 updateInfo={updateInfo}
+                appVersion={appVersion}
                 checkingUpdate={checkingUpdate}
                 onCheckUpdate={() => void handleCheckUpdate(false)}
                 onOpenUpdateModal={() => setUpdateModalOpen(true)}
@@ -940,7 +947,7 @@ export function App() {
           open={updateModalOpen && !!updateInfo}
           onOpenChange={setUpdateModalOpen}
           title={`发现新版本 v${updateInfo?.latest_version ?? ""}`}
-          description={`当前版本 v${updateInfo?.current_version ?? "2.0.0"}${updateInfo?.published_at ? ` · 发布于 ${updateInfo.published_at}` : ""}`}
+          description={`当前版本 v${updateInfo?.current_version ?? appVersion}${updateInfo?.published_at ? ` · 发布于 ${updateInfo.published_at}` : ""}`}
         >
           <div className="space-y-4">
             <div className="max-h-60 overflow-y-auto whitespace-pre-wrap rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-4 text-xs leading-relaxed text-[var(--text-primary)]">
@@ -952,7 +959,10 @@ export function App() {
               </Button>
               <Button
                 variant="secondary"
-                onClick={() => updateInfo && void api.openPath(updateInfo.release_url)}
+                onClick={() =>
+                  updateInfo &&
+                  void api.openPath(updateInfo.release_url).catch((e) => toast.error(String(e)))
+                }
               >
                 <ExternalLink className="h-3.5 w-3.5" />
                 查看 Release 页
@@ -960,7 +970,9 @@ export function App() {
               {updateInfo?.download_url && (
                 <Button
                   variant="accent"
-                  onClick={() => void api.openPath(updateInfo.download_url!)}
+                  onClick={() =>
+                    void api.openPath(updateInfo.download_url!).catch((e) => toast.error(String(e)))
+                  }
                 >
                   <Download className="h-3.5 w-3.5" />
                   下载 {updateInfo.asset_name ?? "新版安装包"}

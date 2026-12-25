@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -18,20 +19,74 @@ pub struct UpdateCheckResult {
     pub notes: String,
 }
 
-fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+#[derive(Debug, PartialEq, Eq)]
+struct SemVer<'a> {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Option<&'a str>,
+}
+
+fn parse_semver(raw: &str) -> Option<SemVer<'_>> {
     let cleaned = raw.trim().trim_start_matches(['v', 'V']);
-    let main = cleaned.split(['-', '+']).next()?;
-    let mut parts = main.split('.');
+    let without_build = cleaned.split('+').next()?;
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) if !p.is_empty() => (c, Some(p)),
+        Some((c, _)) => (c, None),
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
     let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    Some((major, minor, patch))
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
 }
 
+fn cmp_prerelease(a: &str, b: &str) -> Ordering {
+    let mut ia = a.split('.');
+    let mut ib = b.split('.');
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(sa), Some(sb)) => {
+                let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => sa.cmp(sb),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+/// Full SemVer 2.0 comparison supporting pre-releases (e.g. `2.0.0-beta.1 < 2.0.0-beta.2 < 2.0.0`).
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
-    match (parse_semver_tuple(current), parse_semver_tuple(latest)) {
-        (Some(cur), Some(lat)) => lat > cur,
-        _ => false,
+    let (Some(cur), Some(lat)) = (parse_semver(current), parse_semver(latest)) else {
+        return false;
+    };
+    let core_ord = (lat.major, lat.minor, lat.patch).cmp(&(cur.major, cur.minor, cur.patch));
+    if core_ord != Ordering::Equal {
+        return core_ord == Ordering::Greater;
+    }
+    match (cur.pre, lat.pre) {
+        (None, None) => false,
+        (Some(_), None) => true,  // Pre-release -> stable is an upgrade
+        (None, Some(_)) => false, // Stable -> pre-release is NOT an upgrade
+        (Some(cp), Some(lp)) => cmp_prerelease(lp, cp) == Ordering::Greater,
     }
 }
 
@@ -90,23 +145,29 @@ pub async fn check_github_release() -> Result<UpdateCheckResult, String> {
         .trim()
         .to_string();
 
+    // Prefer exact `hd2mm-windows-x64.exe`, then any `.exe`, then `.zip`
     let mut download_url = None;
     let mut asset_name = None;
     if let Some(assets) = body.get("assets").and_then(|v| v.as_array()) {
-        if let Some(exe_asset) = assets.iter().find(|a| {
-            a.get("name")
-                .and_then(|n| n.as_str())
-                .map(|n| n.to_lowercase().ends_with(".exe") || n.to_lowercase().ends_with(".zip"))
-                .unwrap_or(false)
-        }) {
-            download_url = exe_asset
-                .get("browser_download_url")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            asset_name = exe_asset
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
+        let pick = |predicate: &dyn Fn(&str) -> bool| -> Option<(String, String)> {
+            assets.iter().find_map(|a| {
+                let name = a.get("name")?.as_str()?;
+                let lower = name.to_lowercase();
+                if predicate(&lower) {
+                    let dl = a.get("browser_download_url")?.as_str()?.to_string();
+                    Some((name.to_string(), dl))
+                } else {
+                    None
+                }
+            })
+        };
+
+        if let Some((n, u)) = pick(&|s| s == "hd2mm-windows-x64.exe")
+            .or_else(|| pick(&|s| s.ends_with(".exe")))
+            .or_else(|| pick(&|s| s.ends_with(".zip")))
+        {
+            asset_name = Some(n);
+            download_url = Some(u);
         }
     }
 

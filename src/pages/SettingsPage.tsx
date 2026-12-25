@@ -67,6 +67,7 @@ export function SettingsPage({
   onClearCache,
   onCopyMcpConfig,
   updateInfo,
+  appVersion,
   checkingUpdate,
   onCheckUpdate,
   onOpenUpdateModal,
@@ -90,6 +91,7 @@ export function SettingsPage({
   onClearCache: () => void;
   onCopyMcpConfig: () => void;
   updateInfo: UpdateCheckResult | null;
+  appVersion: string;
   checkingUpdate: boolean;
   onCheckUpdate: () => void;
   onOpenUpdateModal: () => void;
@@ -305,7 +307,7 @@ export function SettingsPage({
               description={
                 updateInfo?.has_update
                   ? `发现新版本 v${updateInfo.latest_version}（当前 v${updateInfo.current_version}）`
-                  : `当前版本 v${updateInfo?.current_version ?? "2.0.0"} · 直连官方 GitHub Releases 零遥测`
+                  : `当前版本 v${updateInfo?.current_version ?? appVersion} · 直连官方 GitHub Releases 零遥测`
               }
               right={
                 <>
