@@ -251,6 +251,11 @@ export function LibraryPage({
     dirtyOrderRef.current = false;
   }, [mods]);
 
+  // Clear batch selection when switching to gallery view so hidden checkboxes don't confuse users
+  useEffect(() => {
+    if (viewMode === "grid") setSelectedIds(new Set());
+  }, [viewMode]);
+
   const categories = useMemo(() => {
     const s = new Set<string>();
     for (const m of mods) {
@@ -362,12 +367,9 @@ export function LibraryPage({
               ref={searchInputRef}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder={`搜索 ${mods.length} 个 Mod...`}
-              className="pl-8 pr-12"
+              placeholder={`筛选 ${mods.length} 个 Mod...`}
+              className="pl-8"
             />
-            <kbd className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-1.5 py-0.5 font-mono-code text-[10px] text-[var(--text-muted)]">
-              Ctrl K
-            </kbd>
           </div>
 
           <SegmentedControl

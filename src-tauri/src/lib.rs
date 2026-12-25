@@ -503,12 +503,38 @@ fn delete_profile(
 }
 
 #[tauri::command]
-fn apply_exact_enabled_set(
+async fn bisect_deploy_subset(
     state: State<'_, AppState>,
     enabled_ids: Vec<String>,
-) -> Result<LibrarySnapshot, String> {
-    profiles::apply_exact_enabled_set(&state.paths, &enabled_ids)?;
-    Ok(build_library_snapshot(&state))
+) -> Result<(DeployResult, LibrarySnapshot), String> {
+    let paths = state.paths.clone();
+    let settings = config::load_settings(&paths);
+    let install_dir = config::load_install_dir(&paths)
+        .filter(|p| p.is_dir())
+        .ok_or_else(|| "请先在「账号与设置」中配置有效的 Helldivers 2 data 目录".to_string())?;
+    let mode = settings.deploy_mode.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        // Snapshot previous enabled IDs so any deploy failure cleanly rolls back `mod.yml`
+        let prev_enabled: Vec<String> = repository::list_mods(&paths)
+            .into_iter()
+            .filter(|m| m.enabled)
+            .map(|m| m.id)
+            .collect();
+
+        profiles::apply_exact_enabled_set(&paths, &enabled_ids)?;
+        match deploy::deploy(&paths, &install_dir, &mode) {
+            Ok(dep) => Ok(dep),
+            Err(err) => {
+                let _ = profiles::apply_exact_enabled_set(&paths, &prev_enabled);
+                Err(err)
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    Ok((res, build_library_snapshot(&state)))
 }
 
 #[tauri::command]
@@ -759,7 +785,7 @@ pub fn run() {
             save_profile,
             switch_profile,
             delete_profile,
-            apply_exact_enabled_set,
+            bisect_deploy_subset,
             export_loadout_json,
             import_loadout_json,
             get_remote_files,
@@ -928,5 +954,40 @@ mod tests {
         let rep = profiles::import_loadout_json(&paths, &exported).unwrap();
         assert_eq!(rep.matched_count, 1);
         assert!(repository::get_mod(&paths, "mod_1").unwrap().enabled);
+
+        // Regression test P1-3: reject unsupported schema_version
+        let bad_ver = r#"{"schema_version": 99, "exported_at": "", "mods": []}"#;
+        assert!(profiles::import_loadout_json(&paths, bad_ver).is_err());
+
+        // Regression test P0-2: restoring empty selected_choices clears all option checkboxes
+        options::save_groups(
+            &paths,
+            "mod_1",
+            &[OptionGroup {
+                id: "g1".into(),
+                name: "组1".into(),
+                description: String::new(),
+                image: None,
+                multiple: true,
+                choices: vec![OptionChoice {
+                    id: "c1".into(),
+                    name: "项1".into(),
+                    description: String::new(),
+                    image: None,
+                    payload: Some("payloads/a".into()),
+                    selected: false,
+                    children: vec![],
+                }],
+            }],
+        )
+        .unwrap();
+        let prof_empty = profiles::save_profile(&paths, "全不勾", None).unwrap();
+        // Now check c1
+        let mut gs = options::load_groups(&paths, "mod_1");
+        gs[0].choices[0].selected = true;
+        options::save_groups(&paths, "mod_1", &gs).unwrap();
+        // Switch back to prof_empty -> c1 MUST become false!
+        profiles::switch_profile(&paths, &prof_empty.id).unwrap();
+        assert!(!options::load_groups(&paths, "mod_1")[0].choices[0].selected);
     }
 }

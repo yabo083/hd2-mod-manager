@@ -73,6 +73,18 @@
     }
   }
 
+  html[data-material="solid"],
+  html[data-material="solid"].dark {
+    --surface-alpha: 1;
+    --rail-alpha: 1;
+    --surface-card: #ffffff;
+    --surface-elevated: #ffffff;
+  }
+  html[data-material="solid"].dark {
+    --surface-card: #191b20;
+    --surface-elevated: #1b1d23;
+  }
+
   html,
   body,
   #root {

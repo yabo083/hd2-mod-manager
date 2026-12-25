@@ -268,8 +268,8 @@ export const api = {
     invoke<[ModProfile, LibrarySnapshot]>("switch_profile", { profileId }),
   deleteProfile: (profileId: string) =>
     invoke<LibrarySnapshot>("delete_profile", { profileId }),
-  applyExactEnabledSet: (enabledIds: string[]) =>
-    invoke<LibrarySnapshot>("apply_exact_enabled_set", { enabledIds }),
+  bisectDeploySubset: (enabledIds: string[]) =>
+    invoke<[DeployResult, LibrarySnapshot]>("bisect_deploy_subset", { enabledIds }),
   exportLoadoutJson: () => invoke<string>("export_loadout_json"),
   importLoadoutJson: (rawJson: string) =>
     invoke<[LoadoutImportReport, LibrarySnapshot]>("import_loadout_json", { rawJson }),

@@ -11,17 +11,19 @@ import { toast } from "sonner";
 import { api, type LibrarySnapshot, type ModMeta } from "@/lib/api";
 import { Badge, Button, Modal } from "@/components/ui/primitives";
 
-type BisectPhase = "intro" | "testing" | "found";
+type BisectPhase = "intro" | "testing" | "found" | "verifying";
 
 export function CrashBisectModal({
   open,
   onOpenChange,
   mods,
+  installDir,
   onSnapshot,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   mods: ModMeta[];
+  installDir: string | null;
   onSnapshot: (snap: LibrarySnapshot) => void;
 }) {
   const [phase, setPhase] = useState<BisectPhase>("intro");
@@ -35,37 +37,40 @@ export function CrashBisectModal({
   const enabledMods = mods.filter((m) => m.enabled);
   const estRounds = enabledMods.length > 1 ? Math.ceil(Math.log2(enabledMods.length)) : 0;
 
-  const deploySubset = async (ids: string[]) => {
+  // Transactional backend deploy: validates install_dir & rolls back mod.yml automatically on failure
+  const deploySubsetTransactional = async (ids: string[]) => {
     setBusy(true);
     try {
-      const snap1 = await api.applyExactEnabledSet(ids);
-      onSnapshot(snap1);
-      const [, snap2] = await api.deployMods();
-      onSnapshot(snap2);
+      const [, snap] = await api.bisectDeploySubset(ids);
+      onSnapshot(snap);
     } finally {
       setBusy(false);
     }
   };
 
   const startBisect = async () => {
+    if (!installDir) {
+      toast.error("请先在「账号与设置」中配置 Helldivers 2 的 data 目录");
+      return;
+    }
     const initial = enabledMods.map((m) => m.id);
     if (initial.length < 2) {
       toast.info("当前已启用 Mod 少于 2 个，无需二分排查");
       return;
     }
-    setOriginalEnabled(initial);
     const mid = Math.ceil(initial.length / 2);
     const firstHalf = initial.slice(0, mid);
-    setSuspects(initial);
-    setTestingHalf(firstHalf);
-    setRound(1);
-    setCulpritId(null);
     try {
-      await deploySubset(firstHalf);
+      await deploySubsetTransactional(firstHalf);
+      setOriginalEnabled(initial);
+      setSuspects(initial);
+      setTestingHalf(firstHalf);
+      setRound(1);
+      setCulpritId(null);
       setPhase("testing");
       toast.success(`第 1 轮已硬链接部署前 ${firstHalf.length} 个 Mod，可点击启动游戏测试`);
     } catch (e) {
-      toast.error(`部署失败：${String(e)}`);
+      toast.error(`部署失败（已自动回滚）：${String(e)}`);
     }
   };
 
@@ -83,25 +88,27 @@ export function CrashBisectModal({
 
     const mid = Math.ceil(nextSuspects.length / 2);
     const nextHalf = nextSuspects.slice(0, mid);
-    setSuspects(nextSuspects);
-    setTestingHalf(nextHalf);
-    setRound((r) => r + 1);
     try {
-      await deploySubset(nextHalf);
+      // Deploy BEFORE advancing React round state so UI never diverges from disk!
+      await deploySubsetTransactional(nextHalf);
+      setSuspects(nextSuspects);
+      setTestingHalf(nextHalf);
+      setRound((r) => r + 1);
       toast.success(`第 ${round + 1} 轮已部署 ${nextHalf.length} 个待测 Mod`);
     } catch (e) {
-      toast.error(`部署失败：${String(e)}`);
+      toast.error(`部署失败（保留当前轮次状态）：${String(e)}`);
     }
   };
 
-  const finishDisableCulprit = async () => {
-    const restored = originalEnabled.filter((id) => id !== culpritId);
+  const verifyExcludingCulprit = async () => {
+    if (!culpritId) return;
+    const withoutCulprit = originalEnabled.filter((id) => id !== culpritId);
     try {
-      await deploySubset(restored);
-      toast.success("已禁用问题 Mod 并恢复其余全部 Mod 的硬链接部署！");
-      resetAndClose();
+      await deploySubsetTransactional(withoutCulprit);
+      setPhase("verifying");
+      toast.info("已仅禁用疑似元凶并恢复其余全部 Mod，请启动游戏做最终验证！");
     } catch (e) {
-      toast.error(String(e));
+      toast.error(`部署失败：${String(e)}`);
     }
   };
 
@@ -111,16 +118,17 @@ export function CrashBisectModal({
       return;
     }
     try {
-      await deploySubset(originalEnabled);
+      await deploySubsetTransactional(originalEnabled);
       toast.info("已完整还原排查前的 Mod 启用状态");
       resetAndClose();
     } catch (e) {
-      toast.error(String(e));
+      toast.error(`还原失败：${String(e)}`);
     }
   };
 
   const resetAndClose = () => {
     setPhase("intro");
+    setOriginalEnabled([]);
     setSuspects([]);
     setTestingHalf([]);
     setRound(0);
@@ -135,8 +143,8 @@ export function CrashBisectModal({
       open={open}
       onOpenChange={(v) => {
         if (!v) {
-          if (phase === "testing") {
-            toast.warning("请先点击「还原并退出」恢复排查前的 Mod 状态");
+          if (phase === "testing" || phase === "verifying") {
+            toast.warning("请先点击「还原初始状态」或确认结果后再关闭向导");
             return;
           }
           resetAndClose();
@@ -153,7 +161,7 @@ export function CrashBisectModal({
               <Bug className="h-4 w-4 text-[var(--accent)]" />
               当前已启用 {enabledMods.length} 个 Mod · 预计最多 {estRounds} 轮定位
             </div>
-            向导会先安全快照你当前的启用状态，随后每轮自动折半硬链接部署。排查结束或中途取消均可一键无损还原。
+            向导会先安全快照你当前的启用状态，随后每轮原子折半硬链接部署（失败自动回滚）。排查结束或中途取消均可一键无损还原。
           </div>
           <div className="flex justify-end gap-2">
             <Button variant="ghost" onClick={resetAndClose}>
@@ -161,7 +169,7 @@ export function CrashBisectModal({
             </Button>
             <Button
               variant="accent"
-              disabled={busy || enabledMods.length < 2}
+              disabled={busy || enabledMods.length < 2 || !installDir}
               onClick={() => void startBisect()}
             >
               开始第 1 轮排查
@@ -187,6 +195,7 @@ export function CrashBisectModal({
           <Button
             variant="secondary"
             className="w-full"
+            disabled={busy}
             onClick={() => void api.launchGame()}
           >
             <Play className="h-3.5 w-3.5 fill-current" />
@@ -227,13 +236,13 @@ export function CrashBisectModal({
             <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-rose-500" />
             <div>
               <div className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                已定位疑似冲突 / 致崩 Mod
+                已锁定疑似冲突 / 致崩 Mod
               </div>
               <div className="mt-1 text-sm font-bold text-rose-600 dark:text-rose-400">
                 {culpritMod?.name ?? culpritId ?? "未命中单个 Mod"}
               </div>
               <div className="mt-1 text-xs text-[var(--text-secondary)]">
-                经过 {round} 轮二分排查锁定该项；你可以一键禁用它并立即恢复其余所有 Mod。
+                经过 {round} 轮二分排查锁定该项；建议点击下方按钮仅禁用该 Mod 并恢复其余全部 Mod 做一次最终验证（以排除多 Mod 组合崩溃）。
               </div>
             </div>
           </div>
@@ -242,8 +251,58 @@ export function CrashBisectModal({
             <Button variant="secondary" disabled={busy} onClick={() => void restoreOriginal()}>
               全部还原
             </Button>
-            <Button variant="accent" disabled={busy} onClick={() => void finishDisableCulprit()}>
-              禁用元凶并恢复其余 Mod
+            <Button
+              variant="accent"
+              disabled={busy || !culpritId}
+              onClick={() => void verifyExcludingCulprit()}
+            >
+              仅禁用该项并验证恢复
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {phase === "verifying" && (
+        <div className="space-y-4">
+          <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/8 p-4 text-xs leading-relaxed text-[var(--text-secondary)]">
+            <div className="mb-1 text-[13.5px] font-semibold text-[var(--text-primary)]">
+              最终验证：已禁用「{culpritMod?.name ?? culpritId}」，其余 {originalEnabled.length - 1} 个 Mod 已恢复
+            </div>
+            请启动游戏确认是否不再崩溃。如果依然崩溃，说明存在多个 Mod 组合冲突。
+          </div>
+
+          <Button
+            variant="secondary"
+            className="w-full"
+            disabled={busy}
+            onClick={() => void api.launchGame()}
+          >
+            <Play className="h-3.5 w-3.5 fill-current" />
+            启动游戏做最终验证
+          </Button>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <Button
+              variant="accent"
+              disabled={busy}
+              onClick={() => {
+                toast.success(`排障完成！已禁用「${culpritMod?.name ?? culpritId}」并保留其余全部 Mod`);
+                resetAndClose();
+              }}
+            >
+              <CheckCircle2 className="h-4 w-4" />
+              已恢复正常，完成排障
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={busy}
+              onClick={() => {
+                toast.warning("检测到疑似多 Mod 组合冲突，正在还原初始状态");
+                void restoreOriginal();
+              }}
+            >
+              <AlertTriangle className="h-4 w-4 text-amber-500" />
+              仍然崩溃（还原初始状态）
             </Button>
           </div>
         </div>
