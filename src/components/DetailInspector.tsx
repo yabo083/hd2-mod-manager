@@ -6,6 +6,7 @@ import {
   FolderOpen,
   Save,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
@@ -34,6 +35,7 @@ export function DetailInspector({
   onSaveMeta,
   onSaveOptions,
   onDelete,
+  onExport,
   onOpenDir,
   onOpenLink,
   onJumpToMod,
@@ -55,6 +57,7 @@ export function DetailInspector({
   }) => Promise<void>;
   onSaveOptions: (modId: string, nextGroups: OptionGroup[]) => Promise<void>;
   onDelete: (mod: ModMeta) => void;
+  onExport: (mod: ModMeta) => void;
   onOpenDir: (path: string) => void;
   onOpenLink: (url: string) => void;
   onJumpToMod: (modId: string) => void;
@@ -315,6 +318,10 @@ export function DetailInspector({
             <Button variant="secondary" className="flex-1" onClick={() => onOpenDir(mod.mod_dir)}>
               <FolderOpen className="h-3.5 w-3.5" />
               {t("inspector.openDir")}
+            </Button>
+            <Button variant="secondary" onClick={() => onExport(mod)}>
+              <Upload className="h-3.5 w-3.5" />
+              {t("inspector.exportMod")}
             </Button>
             <Button variant="danger-ghost" onClick={() => onDelete(mod)}>
               <Trash2 className="h-3.5 w-3.5" />

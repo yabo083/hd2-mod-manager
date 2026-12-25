@@ -59,6 +59,7 @@
     "disable": "Disable",
     "lock": "Link Group",
     "unlock": "Unlink",
+    "export": "Export",
     "dirUnset": "Game Dir Unset",
     "modeHardlink": "NTFS Hardlink",
     "modeCopy": "Cross-Drive Copy",
@@ -101,6 +102,7 @@
     "moveBottom": "Bottom",
     "moveBottomTitle": "Move to bottom of load order (highest priority)",
     "openDir": "Open Folder",
+    "exportMod": "Export",
     "deleteMod": "Delete"
   },
   "ctx": {
@@ -123,6 +125,8 @@
     "modMoveBottom": "Move to Bottom (Highest Priority)",
     "modUnlock": "Unlink Mod Group",
     "modLockBatch": "Link {{count}} Selected Mods",
+    "modExport": "Export Mod...",
+    "modExportBatch": "Batch Export Selected ({{count}})...",
     "modOpenDir": "Open Mod Folder",
     "modOpenLink": "Open Source Page",
     "modCopyName": "Copy Mod Name",
@@ -223,5 +227,29 @@
   "drop": {
     "title": "Drop to Import Mods",
     "desc": "Supports .zip / .7z / .rar archives or folders — automatically copied into your local library"
+  },
+  "export": {
+    "singleTitle": "Export Mod",
+    "batchTitle": "Batch Export {{count}} Mods",
+    "subtitle": "Emits standard manifest.json compatible with HD2MM, Arsenal, and other HD2 mod loaders",
+    "summary": "{{count}} mod(s) selected · ~{{size}}",
+    "outputModeLabel": "Export Format",
+    "modeZipTitle": "Standard Mod Archive (.zip)",
+    "modeZipDesc": "Single .zip ready to share or import directly in any compatible loader",
+    "modeFolderTitle": "Unpacked Folder",
+    "modeFolderDesc": "Export a standalone folder with manifest.json and payload files",
+    "modeSeparateTitle": "Separate Archives (.zip × {{count}})",
+    "modeSeparateDesc": "One standalone .zip per mod in the chosen folder, ready for any compatible loader",
+    "modeBundleTitle": "Single Bundle Archive (.zip)",
+    "modeBundleDesc": "One combined .zip: drop into HD2MM to batch-import all at once, or extract standalone mod folders for other loaders",
+    "payloadModeLabel": "Package Contents",
+    "payloadFull": "Full Package (all options & cover)",
+    "payloadSelected": "Selected Options Only (lightweight)",
+    "actionStart": "Choose Location & Export",
+    "exporting": "Exporting...",
+    "successSingle": "Exported \"{{name}}\"",
+    "successBatch": "Exported {{count}} mods ({{files}} files, {{size}})",
+    "copyPath": "Copy Path",
+    "pathCopied": "Export path copied"
   }
 }

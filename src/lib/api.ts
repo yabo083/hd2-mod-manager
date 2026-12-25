@@ -182,6 +182,25 @@ export interface ImportResult {
   option_count: number;
 }
 
+export type ExportOutputMode = "zip" | "folder" | "separate_zips" | "bundle_zip";
+export type ExportPayloadMode = "full" | "selected";
+
+export interface ExportResult {
+  exported_count: number;
+  output_paths: string[];
+  primary_output: string;
+  total_files: number;
+  total_bytes: number;
+  elapsed_ms: number;
+}
+
+export interface ExportProgressEvent {
+  current: number;
+  total: number;
+  mod_name: string;
+  message: string;
+}
+
 export interface RemoteFile {
   file_id: string;
   name: string;
@@ -248,6 +267,12 @@ export const api = {
   purgeMods: () => invoke<[PurgeResult, LibrarySnapshot]>("purge_mods"),
   importLocalMods: (sourcePaths: string[]) =>
     invoke<[ImportResult[], LibrarySnapshot]>("import_local_mods", { sourcePaths }),
+  exportMods: (params: {
+    modIds: string[];
+    destPath: string;
+    outputMode: ExportOutputMode;
+    payloadMode: ExportPayloadMode;
+  }) => invoke<ExportResult>("export_mods", params),
   setInstallDir: (dir: string) => invoke<LibrarySnapshot>("set_install_dir", { dir }),
   updateSettings: (params: {
     theme?: string;
