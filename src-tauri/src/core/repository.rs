@@ -8,6 +8,7 @@ use crate::core::locks;
 use crate::core::models::ModMeta;
 use crate::core::options;
 use crate::core::paths::AppPaths;
+use crate::core::safety;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct ModYml {
@@ -36,24 +37,7 @@ fn default_order() -> i64 {
 }
 
 pub fn sanitize_name(name: &str) -> String {
-    let cleaned: String = name
-        .trim()
-        .chars()
-        .map(|c| {
-            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (c as u32) < 0x20
-            {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim_end_matches(['.', ' ']).to_string();
-    if trimmed.is_empty() {
-        "unnamed_mod".to_string()
-    } else {
-        trimmed
-    }
+    safety::sanitize_windows_name(name)
 }
 
 pub fn list_mods(paths: &AppPaths) -> Vec<ModMeta> {
@@ -85,7 +69,8 @@ pub fn list_mods(paths: &AppPaths) -> Vec<ModMeta> {
 }
 
 pub fn get_mod(paths: &AppPaths, mod_id: &str) -> Option<ModMeta> {
-    let mod_dir = paths.mods_dir().join(mod_id);
+    let valid_id = safety::validate_mod_id(mod_id).ok()?;
+    let mod_dir = safety::resolve_within(&paths.mods_dir(), valid_id).ok()?;
     if !mod_dir.is_dir() {
         return None;
     }
@@ -141,7 +126,18 @@ pub fn save_order(paths: &AppPaths, ordered_ids: &[String]) -> Result<(), String
 }
 
 pub fn delete_mod(paths: &AppPaths, mod_id: &str) -> Result<bool, String> {
-    let mod_dir = paths.mods_dir().join(mod_id);
+    let valid_id = safety::validate_mod_id(mod_id)?;
+    let raw_dir = paths.mods_dir().join(valid_id);
+    if !raw_dir.exists() {
+        return Ok(false);
+    }
+    if std::fs::symlink_metadata(&raw_dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("安全拦截：禁止删除符号链接 Mod 目录".to_string());
+    }
+    let mod_dir = safety::resolve_within(&paths.mods_dir(), valid_id)?;
     if !mod_dir.is_dir() {
         return Ok(false);
     }
@@ -173,7 +169,7 @@ fn load_mod_dir(
     };
 
     let preview_abs = preview.as_ref().and_then(|rel| {
-        let p = mod_dir.join(rel.replace('\\', std::path::MAIN_SEPARATOR_STR));
+        let p = safety::resolve_within(mod_dir, rel).ok()?;
         if p.is_file() {
             Some(p.to_string_lossy().to_string())
         } else {
@@ -219,8 +215,8 @@ fn payload_stats(mod_dir: &Path) -> (f64, u64) {
     let mut latest_mtime: f64 = 0.0;
     let mut total_bytes: u64 = 0;
 
-    for entry in WalkDir::new(root).into_iter().flatten() {
-        if !entry.file_type().is_file() {
+    for entry in WalkDir::new(root).follow_links(false).into_iter().flatten() {
+        if entry.path_is_symlink() || !entry.file_type().is_file() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_lowercase();

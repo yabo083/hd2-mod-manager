@@ -12,6 +12,7 @@ use crate::core::models::{
 use crate::core::options;
 use crate::core::paths::AppPaths;
 use crate::core::repository;
+use crate::core::safety;
 
 const COMPANION_SUFFIXES: [&str; 3] = ["", ".gpu_resources", ".stream"];
 
@@ -48,6 +49,7 @@ struct DeployStateFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 struct DeployStateEntry {
     source: String,
     mod_id: String,
@@ -119,25 +121,40 @@ pub fn build_plan(paths: &AppPaths, preloaded_mods: Option<&[ModMeta]>) -> Deplo
                 BTreeMap::new();
 
             let mut candidates: Vec<PathBuf> = if root.is_file() {
-                vec![root.clone()]
+                if std::fs::symlink_metadata(&root)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    Vec::new()
+                } else {
+                    vec![root.clone()]
+                }
             } else {
                 WalkDir::new(&root)
+                    .follow_links(false)
                     .into_iter()
                     .flatten()
-                    .filter(|e| e.file_type().is_file())
+                    .filter(|e| !e.path_is_symlink() && e.file_type().is_file())
                     .map(|e| e.into_path())
                     .collect()
             };
             candidates.sort();
 
+            let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
             for item in candidates {
                 let resolved = std::fs::canonicalize(&item).unwrap_or(item);
+                if !resolved.starts_with(&canon_root) {
+                    continue;
+                }
                 if !seen_sources.insert(resolved.clone()) {
                     continue;
                 }
                 let Some(fname) = resolved.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
+                if !safety::is_safe_patch_filename(fname) {
+                    continue;
+                }
                 let Some(caps) = patch_re.captures(fname) else {
                     continue;
                 };
@@ -314,6 +331,9 @@ pub fn deploy(
 
     let mut removed_count = 0usize;
     for old_name in prev_managed {
+        if !safety::is_safe_patch_filename(&old_name) {
+            continue;
+        }
         if !desired_names.contains(old_name.as_str()) {
             let target = install_dir.join(&old_name);
             if target.exists() || target.is_symlink() {
@@ -431,16 +451,14 @@ pub fn deploy(
 
 pub fn purge_all(paths: &AppPaths, install_dir: &Path) -> Result<PurgeResult, String> {
     let t0 = Instant::now();
-    if !install_dir.is_dir() {
-        return Err(format!("游戏 data 目录不存在：{}", install_dir.display()));
-    }
+    let safe_dir = safety::validate_game_data_dir(install_dir)?;
     let mut removed = 0usize;
-    let rd = std::fs::read_dir(install_dir).map_err(|e| e.to_string())?;
+    let rd = std::fs::read_dir(&safe_dir).map_err(|e| e.to_string())?;
     for entry in rd.flatten() {
         let p = entry.path();
         if p.is_file() {
-            let name = entry.file_name().to_string_lossy().to_lowercase();
-            if name.contains(".patch_") && std::fs::remove_file(&p).is_ok() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if safety::is_safe_patch_filename(&name) && std::fs::remove_file(&p).is_ok() {
                 removed += 1;
             }
         }
@@ -498,7 +516,10 @@ fn collect_legacy_managed_targets(paths: &AppPaths) -> HashSet<String> {
     for (k, archive) in names {
         if let Some(num) = nums.get(&k) {
             for suf in COMPANION_SUFFIXES {
-                out.insert(format!("{archive}.patch_{num}{suf}"));
+                let candidate = format!("{archive}.patch_{num}{suf}");
+                if safety::is_safe_patch_filename(&candidate) {
+                    out.insert(candidate);
+                }
             }
         }
     }
