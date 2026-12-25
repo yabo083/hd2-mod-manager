@@ -1,15 +1,23 @@
 use std::cmp::Ordering;
-use std::time::Duration;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::core::safety;
 
-const GITHUB_RELEASE_HOSTS: [&str; 2] = ["github.com", "githubusercontent.com"];
-
 pub const GITHUB_REPO: &str = "yabo083/hd2-mod-manager";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const GITHUB_RELEASE_HOSTS: [&str; 2] = ["github.com", "githubusercontent.com"];
+const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
+const MIN_EXE_BYTES: u64 = 512 * 1024;
+const MAX_REDIRECT_HOPS: usize = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateCheckResult {
@@ -18,9 +26,18 @@ pub struct UpdateCheckResult {
     pub has_update: bool,
     pub release_url: String,
     pub download_url: Option<String>,
+    pub sha256_url: Option<String>,
     pub asset_name: Option<String>,
     pub published_at: String,
     pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateProgressEvent {
+    pub downloaded: u64,
+    pub total: u64,
+    pub stage: String, // "downloading" | "verifying" | "installing" | "restarting" | "error"
+    pub message: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -94,7 +111,58 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
+/// Parse a standard `sha256sum` file (`<64-hex>  <filename>`) into a lowercase 64-char hex string.
+pub fn parse_sha256_file(raw: &str) -> Option<String> {
+    let token = raw.split_whitespace().next()?.trim();
+    if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(token.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn build_no_redirect_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(12))
+        .user_agent(format!("HD2MM/{CURRENT_VERSION}"))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+async fn safe_github_get(raw_url: &str, timeout: Duration) -> Result<reqwest::Response, String> {
+    let mut current = safety::validate_https_host_allowlist(raw_url, &GITHUB_RELEASE_HOSTS)?;
+    let client = build_no_redirect_client()?;
+
+    for _ in 0..=MAX_REDIRECT_HOPS {
+        let resp = client
+            .get(current.as_str())
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| format!("连接更新服务器失败：{e}"))?;
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Ok(resp);
+            };
+            let next_raw = current
+                .join(loc.trim())
+                .map_err(|e| format!("更新重定向地址无效：{e}"))?;
+            current = safety::validate_public_https_url(next_raw.as_str())?;
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err("更新下载重定向次数过多，已中止".to_string())
+}
+
 pub async fn check_github_release() -> Result<UpdateCheckResult, String> {
+    // Hardcoded public API endpoint with no credentials attached -> standard client is safe.
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .user_agent(format!("HD2MM/{CURRENT_VERSION}"))
@@ -116,6 +184,7 @@ pub async fn check_github_release() -> Result<UpdateCheckResult, String> {
             has_update: false,
             release_url: format!("https://github.com/{GITHUB_REPO}/releases"),
             download_url: None,
+            sha256_url: None,
             asset_name: None,
             published_at: String::new(),
             notes: "当前尚无已发布的 GitHub Release，你正在使用最新版本。".to_string(),
@@ -151,8 +220,9 @@ pub async fn check_github_release() -> Result<UpdateCheckResult, String> {
         .trim()
         .to_string();
 
-    // Prefer exact `hd2mm-windows-x64.exe`, then any `.exe`, then `.zip`
+    // Prefer exact `hd2mm-windows-x64.exe`, then any `.exe`, then `.zip`; also locate `.sha256`
     let mut download_url = None;
+    let mut sha256_url = None;
     let mut asset_name = None;
     if let Some(assets) = body.get("assets").and_then(|v| v.as_array()) {
         let pick = |predicate: &dyn Fn(&str) -> bool| -> Option<(String, String)> {
@@ -179,6 +249,12 @@ pub async fn check_github_release() -> Result<UpdateCheckResult, String> {
             asset_name = Some(n);
             download_url = Some(u);
         }
+
+        if let Some((_, u)) = pick(&|s| s == "hd2mm-windows-x64.sha256")
+            .or_else(|| pick(&|s| s.ends_with(".sha256")))
+        {
+            sha256_url = Some(u);
+        }
     }
 
     Ok(UpdateCheckResult {
@@ -187,8 +263,248 @@ pub async fn check_github_release() -> Result<UpdateCheckResult, String> {
         has_update: is_newer_version(CURRENT_VERSION, &latest_clean),
         release_url,
         download_url,
+        sha256_url,
         asset_name,
         published_at,
         notes,
     })
+}
+
+struct StagedFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl StagedFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for StagedFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Stream the updated Windows `.exe` into a unique sibling staging file beside `current_exe`,
+/// checking PE magic bytes, size bounds, and cryptographic SHA-256 digest when provided.
+pub async fn download_and_stage_update<F>(
+    current_exe: &Path,
+    download_url: &str,
+    sha256_url: Option<&str>,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(UpdateProgressEvent),
+{
+    let validated_dl = safety::validate_https_host_allowlist(download_url, &GITHUB_RELEASE_HOSTS)?;
+    if !validated_dl.path().to_ascii_lowercase().ends_with(".exe") {
+        return Err("该发布包不是可直接原位替换的 .exe 文件，请点击「查看 Release 页」手动下载".to_string());
+    }
+
+    let exe_dir = current_exe
+        .parent()
+        .ok_or_else(|| "无法定位当前程序所在目录".to_string())?;
+    let exe_name = current_exe
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "hd2mm.exe".to_string());
+
+    let staged_path = exe_dir.join(format!("{exe_name}.new.{}", Uuid::new_v4().simple()));
+    let mut guard = StagedFileGuard::new(staged_path.clone());
+
+    // Quick writability check before spending bandwidth downloading ~16 MB
+    let mut file: File = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged_path)
+        .map_err(|e| {
+            format!(
+                "当前程序目录无写入权限（{}），请将 HD2MM 移至非受保护目录或点击「查看 Release 页」手动下载：{e}",
+                exe_dir.display()
+            )
+        })?;
+
+    on_progress(UpdateProgressEvent {
+        downloaded: 0,
+        total: 0,
+        stage: "downloading".to_string(),
+        message: "正在连接 GitHub Releases 下载新版程序...".to_string(),
+    });
+
+    let resp = safe_github_get(validated_dl.as_str(), Duration::from_secs(600))
+        .await?
+        .error_for_status()
+        .map_err(|e| format!("下载更新包失败：{e}"))?;
+
+    let total = resp.content_length().unwrap_or(0);
+    if total > MAX_UPDATE_BYTES {
+        return Err("安全拦截：更新包体积超出安全上限（256 MB）".to_string());
+    }
+
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut header_buf: Vec<u8> = Vec::with_capacity(2);
+    let mut last_emit = Instant::now();
+    let mut stream = resp.bytes_stream();
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| format!("下载更新流中断：{e}"))?;
+        if header_buf.len() < 2 {
+            let need = 2 - header_buf.len();
+            header_buf.extend_from_slice(&chunk[..need.min(chunk.len())]);
+        }
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded > MAX_UPDATE_BYTES {
+            return Err("安全拦截：更新包实际大小超出安全上限（256 MB）".to_string());
+        }
+        file.write_all(&chunk)
+            .map_err(|e| format!("写入更新临时文件失败：{e}"))?;
+        hasher.update(&chunk);
+
+        if last_emit.elapsed() >= Duration::from_millis(75) || (total > 0 && downloaded >= total) {
+            last_emit = Instant::now();
+            on_progress(UpdateProgressEvent {
+                downloaded,
+                total,
+                stage: "downloading".to_string(),
+                message: "正在下载新版 HD2MM...".to_string(),
+            });
+        }
+    }
+
+    file.sync_all()
+        .map_err(|e| format!("刷新更新文件到磁盘失败：{e}"))?;
+    drop(file);
+
+    if downloaded < MIN_EXE_BYTES || header_buf.as_slice() != b"MZ" {
+        return Err("安全拦截：下载的文件不是有效的 Windows 可执行程序（PE 校验失败）".to_string());
+    }
+
+    let computed_sha256 = hex::encode(hasher.finalize());
+
+    on_progress(UpdateProgressEvent {
+        downloaded,
+        total: total.max(downloaded),
+        stage: "verifying".to_string(),
+        message: "正在校验 SHA-256 完整性...".to_string(),
+    });
+
+    if let Some(hash_url) = sha256_url.filter(|s| !s.trim().is_empty()) {
+        let resp_sha = safe_github_get(hash_url, Duration::from_secs(20))
+            .await?
+            .error_for_status()
+            .map_err(|e| format!("获取 SHA-256 校验文件失败：{e}"))?;
+        let text = resp_sha
+            .text()
+            .await
+            .map_err(|e| format!("读取 SHA-256 校验文件失败：{e}"))?;
+        let expected = parse_sha256_file(&text)
+            .ok_or_else(|| "SHA-256 校验文件格式无效，已中止安装".to_string())?;
+        if computed_sha256 != expected {
+            return Err(format!(
+                "安全拦截：SHA-256 校验不匹配（期望 {}…，实际 {}…），已自动丢弃下载文件",
+                &expected[..12],
+                &computed_sha256[..12]
+            ));
+        }
+    }
+
+    guard.disarm();
+    Ok(staged_path)
+}
+
+/// Atomically swap `current_exe` -> `current_exe.old` and `staged_new` -> `current_exe`.
+/// Preserves the exact executable path so all user data, shortcuts, and `nxm://` registry
+/// bindings remain intact. Automatically rolls back `old -> current` if placing the new file fails.
+pub fn apply_staged_exe_in_place(current_exe: &Path, staged_new: &Path) -> Result<PathBuf, String> {
+    let exe_name = current_exe
+        .file_name()
+        .ok_or_else(|| "无法解析当前可执行文件名".to_string())?
+        .to_string_lossy()
+        .to_string();
+    let old_exe = current_exe.with_file_name(format!("{exe_name}.old"));
+
+    if old_exe.exists() {
+        let _ = std::fs::remove_file(&old_exe);
+    }
+
+    std::fs::rename(current_exe, &old_exe).map_err(|e| {
+        format!(
+            "无法重命名当前程序文件（{} -> {}）：{e}",
+            current_exe.display(),
+            old_exe.display()
+        )
+    })?;
+
+    if let Err(e) = std::fs::rename(staged_new, current_exe) {
+        let _ = std::fs::rename(&old_exe, current_exe);
+        return Err(format!("写入新版程序失败，已自动回滚原版本：{e}"));
+    }
+
+    Ok(old_exe)
+}
+
+/// Remove `<exe_name>.old` and any stale `<exe_name>.new.*` files left in the same folder.
+pub fn cleanup_old_exe_beside(current_exe: &Path) {
+    let Some(dir) = current_exe.parent() else {
+        return;
+    };
+    let Some(exe_name) = current_exe.file_name().map(|s| s.to_string_lossy().to_string()) else {
+        return;
+    };
+    let old_name = format!("{exe_name}.old");
+    let new_prefix = format!("{exe_name}.new.");
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.eq_ignore_ascii_case(&old_name)
+            || name
+                .to_ascii_lowercase()
+                .starts_with(&new_prefix.to_ascii_lowercase())
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+pub fn cleanup_old_exe_for_current() {
+    if let Ok(exe) = std::env::current_exe() {
+        cleanup_old_exe_beside(&exe);
+    }
+}
+
+/// Wait up to 15 seconds for the previous HD2MM process (`pid`) to exit cleanly so
+/// `tauri-plugin-single-instance` does not collide during an in-place update relaunch.
+#[cfg(windows)]
+pub fn wait_for_parent_pid(pid: u32) {
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    extern "system" {
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if handle != 0 {
+            let _ = WaitForSingleObject(handle, 15_000);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn wait_for_parent_pid(_pid: u32) {
+    std::thread::sleep(Duration::from_millis(500));
 }

@@ -7,13 +7,14 @@ export interface AccentPreset {
 export const DEFAULT_ACCENT_HEX = "#f5c518";
 
 export const ACCENT_PRESETS: readonly AccentPreset[] = [
-  { id: "super-earth", name: "超级地球金", hex: "#f5c518" },
-  { id: "orbital-blue", name: "轨道冰蓝", hex: "#38bdf8" },
-  { id: "stratagem-emerald", name: "战略翡翠", hex: "#10b981" },
-  { id: "automaton-crimson", name: "机器人绯红", hex: "#f43f5e" },
-  { id: "illuminate-violet", name: "光能者紫罗兰", hex: "#a855f7" },
-  { id: "napalm-orange", name: "战术烈橙", hex: "#f97316" },
-  { id: "neon-sakura", name: "樱花霓虹", hex: "#ec4899" },
+  { id: "chijin", name: "赤金 · 超级地球", hex: "#f5c518" },
+  { id: "tianqing", name: "天青", hex: "#6b9bb5" },
+  { id: "dailan", name: "黛蓝", hex: "#3b6998" },
+  { id: "zhuqing", name: "竹青", hex: "#5d9b7e" },
+  { id: "zhusha", name: "朱砂", hex: "#c84b3c" },
+  { id: "jiangzi", name: "绛紫", hex: "#8c5a8a" },
+  { id: "yanzhi", name: "胭脂", hex: "#c45a65" },
+  { id: "zheshi", name: "赭石", hex: "#d47a3e" },
 ] as const;
 
 export function normalizeHexColor(raw: string): string | null {
