@@ -26,6 +26,7 @@ use crate::core::options;
 use crate::core::paths::{AppPaths, STEAM_APP_ID};
 use crate::core::profiles::{self, LoadoutImportReport, ModProfile};
 use crate::core::repository;
+use crate::core::updater::{self, UpdateCheckResult};
 use crate::core::war_api;
 
 pub struct AppState {
@@ -439,6 +440,11 @@ fn get_mcp_config_snippet(state: State<'_, AppState>) -> String {
     agent::build_mcp_config_snippet(&state.paths)
 }
 
+#[tauri::command]
+async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    updater::check_github_release().await
+}
+
 // ============================================================================
 // Marketplace & Cover Cache
 // ============================================================================
@@ -787,6 +793,7 @@ pub fn run() {
             logout_ayaka,
             register_nxm,
             get_mcp_config_snippet,
+            check_for_updates,
             search_marketplace,
             toggle_favorite,
             save_profile,
@@ -1030,5 +1037,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status_resp["result"]["isError"], false);
+    }
+
+    #[test]
+    fn test_updater_semver_comparison() {
+        assert!(updater::is_newer_version("1.0.0", "1.0.1"));
+        assert!(updater::is_newer_version("1.2.0", "v2.0.0"));
+        assert!(updater::is_newer_version("1.2.0", "1.10.0"));
+        assert!(!updater::is_newer_version("2.0.0", "v2.0.0"));
+        assert!(!updater::is_newer_version("2.0.0", "1.9.9"));
     }
 }

@@ -1,4 +1,5 @@
 import {
+  ArrowUpCircle,
   Bot,
   Copy,
   ExternalLink,
@@ -14,7 +15,7 @@ import {
   Trash2,
   UserCheck,
 } from "lucide-react";
-import type { AppSettings, AuthBundle, CacheStats } from "@/lib/api";
+import type { AppSettings, AuthBundle, CacheStats, UpdateCheckResult } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
 import { PageHeaderTitle, PageShell, SectionGroup } from "@/components/layout/PageShell";
 import { Badge, Button, SegmentedControl, Select } from "@/components/ui/primitives";
@@ -65,6 +66,10 @@ export function SettingsPage({
   onOpenDataDir,
   onClearCache,
   onCopyMcpConfig,
+  updateInfo,
+  checkingUpdate,
+  onCheckUpdate,
+  onOpenUpdateModal,
 }: {
   auth: AuthBundle;
   settings: AppSettings;
@@ -84,6 +89,10 @@ export function SettingsPage({
   onOpenDataDir: () => void;
   onClearCache: () => void;
   onCopyMcpConfig: () => void;
+  updateInfo: UpdateCheckResult | null;
+  checkingUpdate: boolean;
+  onCheckUpdate: () => void;
+  onOpenUpdateModal: () => void;
 }) {
   const nexusLogged = Boolean(auth.nexus.api_key);
   const ayakaLogged = Boolean(auth.ayaka.api_key || auth.ayaka.cookie);
@@ -278,7 +287,7 @@ export function SettingsPage({
             />
           </SectionGroup>
 
-          <SectionGroup title="本地封面缓存（与 Mod 库隔离）">
+          <SectionGroup title="本地封面缓存与版本更新">
             <SettingRow
               icon={<ImageIcon className="h-4 w-4" />}
               title="市场封面缩略图缓存"
@@ -288,6 +297,31 @@ export function SettingsPage({
                   <Trash2 className="h-3.5 w-3.5" />
                   清空缓存
                 </Button>
+              }
+            />
+            <SettingRow
+              icon={<ArrowUpCircle className="h-4 w-4" />}
+              title="GitHub Releases 自动更新"
+              description={
+                updateInfo?.has_update
+                  ? `发现新版本 v${updateInfo.latest_version}（当前 v${updateInfo.current_version}）`
+                  : `当前版本 v${updateInfo?.current_version ?? "2.0.0"} · 直连官方 GitHub Releases 零遥测`
+              }
+              right={
+                <>
+                  {updateInfo?.has_update && (
+                    <Button variant="accent" onClick={onOpenUpdateModal}>
+                      查看更新 v{updateInfo.latest_version}
+                    </Button>
+                  )}
+                  <Button
+                    variant="secondary"
+                    disabled={checkingUpdate}
+                    onClick={onCheckUpdate}
+                  >
+                    {checkingUpdate ? "检查中..." : "检查更新"}
+                  </Button>
+                </>
               }
             />
           </SectionGroup>
