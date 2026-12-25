@@ -88,14 +88,14 @@ function ModListRow({
         <GripVertical className="h-3.5 w-3.5" />
       </div>
 
-      <div onClick={(e) => e.stopPropagation()}>
+      <div onClick={(e) => e.stopPropagation()} className="flex shrink-0 items-center">
         <Checkbox
           checked={isChecked}
           onCheckedChange={(v) => onToggleChecked(v === true)}
         />
       </div>
 
-      <div onClick={(e) => e.stopPropagation()}>
+      <div onClick={(e) => e.stopPropagation()} className="flex shrink-0 items-center">
         <Switch checked={mod.enabled} onCheckedChange={onToggleEnabled} />
       </div>
 
@@ -602,28 +602,54 @@ export function LibraryPage({
                             className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                           />
                         ) : (
-                          <div className="flex h-full w-full items-center justify-center text-xs font-semibold text-[var(--text-muted)]">
+                          <div className="flex h-full w-full items-center justify-center text-xs font-semibold tracking-wider text-[var(--text-muted)]">
                             MOD
                           </div>
                         )}
-                        <div
-                          onClick={(e) => e.stopPropagation()}
-                          className="absolute right-2.5 top-2.5 rounded-full bg-black/45 p-1 backdrop-blur-md"
-                        >
-                          <Switch
-                            checked={mod.enabled}
-                            onCheckedChange={(v) => onToggleMod(mod.id, v)}
-                          />
-                        </div>
-                        {mod.conflict_count > 0 && (
-                          <div className="absolute left-2.5 top-2.5">
-                            <Badge tone="warn">叠加 ×{mod.conflict_count}</Badge>
+                        {(mod.conflict_count > 0 || mod.is_locked) && (
+                          <div className="absolute left-2.5 top-2.5 flex items-center gap-1.5">
+                            {mod.is_locked && (
+                              <Badge
+                                tone="ok"
+                                className="border-emerald-500/30 bg-emerald-50/92 text-emerald-800 shadow-xs backdrop-blur-md dark:border-emerald-400/30 dark:bg-zinc-900/88 dark:text-emerald-400"
+                              >
+                                <Lock className="h-2.5 w-2.5" />
+                                联动
+                              </Badge>
+                            )}
+                            {mod.conflict_count > 0 && (
+                              <Badge
+                                tone="warn"
+                                className="border-amber-500/35 bg-amber-50/92 text-amber-800 shadow-xs backdrop-blur-md dark:border-[#f5c518]/30 dark:bg-zinc-900/88 dark:text-[#f5c518]"
+                              >
+                                <Layers className="h-2.5 w-2.5" />
+                                叠加 ×{mod.conflict_count}
+                              </Badge>
+                            )}
                           </div>
                         )}
                       </div>
                       <div className="flex flex-1 flex-col p-3">
-                        <div className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
-                          {mod.name}
+                        <div className="flex items-center justify-between gap-2.5">
+                          <div
+                            className={cn(
+                              "min-w-0 flex-1 truncate text-[13px] font-semibold",
+                              mod.enabled
+                                ? "text-[var(--text-primary)]"
+                                : "text-[var(--text-secondary)]"
+                            )}
+                          >
+                            {mod.name}
+                          </div>
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="-m-1.5 flex shrink-0 items-center p-1.5"
+                          >
+                            <Switch
+                              checked={mod.enabled}
+                              onCheckedChange={(v) => onToggleMod(mod.id, v)}
+                            />
+                          </div>
                         </div>
                         <div className="mt-0.5 truncate text-[11.5px] text-[var(--text-muted)]">
                           {mod.description.trim() || "暂无简介"}

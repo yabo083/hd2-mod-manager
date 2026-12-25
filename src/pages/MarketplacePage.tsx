@@ -663,7 +663,7 @@ export function MarketplacePage({
                         "absolute right-2.5 top-2.5 flex h-7 w-7 items-center justify-center rounded-full backdrop-blur-md transition-all active:scale-90 cursor-pointer",
                         isFav
                           ? "bg-[#18181b]/85 text-[#f5c518]"
-                          : "bg-black/45 text-white/85 opacity-0 group-hover:opacity-100 hover:bg-black/70"
+                          : "bg-black/45 text-white/85 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-black/70"
                       )}
                     >
                       <Heart className={cn("h-3.5 w-3.5", isFav && "fill-current")} />
