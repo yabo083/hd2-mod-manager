@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -16,6 +16,7 @@ const GITHUB_RELEASE_HOSTS: [&str; 2] = ["github.com", "githubusercontent.com"];
 const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
 const MIN_EXE_BYTES: u64 = 512 * 1024;
 const MAX_REDIRECT_HOPS: usize = 10;
+const MAX_UPDATE_RETRIES: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateCheckResult {
@@ -71,14 +72,20 @@ fn build_no_redirect_client() -> Result<reqwest::Client, String> {
         .map_err(|e| e.to_string())
 }
 
-async fn safe_github_get(raw_url: &str, timeout: Duration) -> Result<reqwest::Response, String> {
+async fn safe_github_get(
+    raw_url: &str,
+    timeout: Duration,
+    identity_encoding: bool,
+) -> Result<reqwest::Response, String> {
     let mut current = safety::validate_https_host_allowlist(raw_url, &GITHUB_RELEASE_HOSTS)?;
     let client = build_no_redirect_client()?;
 
     for _ in 0..=MAX_REDIRECT_HOPS {
-        let resp = client
-            .get(current.as_str())
-            .timeout(timeout)
+        let mut req = client.get(current.as_str()).timeout(timeout);
+        if identity_encoding {
+            req = req.header("Accept-Encoding", "identity");
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("连接更新服务器失败：{e}"))?;
@@ -259,58 +266,140 @@ where
         message: "正在连接 GitHub Releases 下载新版程序...".to_string(),
     });
 
-    let resp = safe_github_get(validated_dl.as_str(), Duration::from_secs(600))
-        .await?
-        .error_for_status()
-        .map_err(|e| format!("下载更新包失败：{e}"))?;
-
-    let total = resp.content_length().unwrap_or(0);
-    if total > MAX_UPDATE_BYTES {
-        return Err("安全拦截：更新包体积超出安全上限（256 MB）".to_string());
-    }
-
-    let mut hasher = Sha256::new();
-    let mut downloaded: u64 = 0;
-    let mut header_buf: Vec<u8> = Vec::with_capacity(2);
-    let mut last_emit = Instant::now();
-    let mut stream = resp.bytes_stream();
-
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| format!("下载更新流中断：{e}"))?;
-        if header_buf.len() < 2 {
-            let need = 2 - header_buf.len();
-            header_buf.extend_from_slice(&chunk[..need.min(chunk.len())]);
-        }
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-        if downloaded > MAX_UPDATE_BYTES {
-            return Err("安全拦截：更新包实际大小超出安全上限（256 MB）".to_string());
-        }
+    let mut attempt: usize = 0;
+    let (downloaded, total, computed_sha256) = loop {
+        // Ensure staged file is truncated cleanly at byte 0 before each attempt.
         staged
-            .write_all(&chunk)
-            .map_err(|e| format!("写入更新临时文件失败：{e}"))?;
-        hasher.update(&chunk);
+            .as_file()
+            .set_len(0)
+            .map_err(|e| format!("重置更新临时文件失败：{e}"))?;
+        staged
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("重置更新临时文件指针失败：{e}"))?;
 
-        if last_emit.elapsed() >= Duration::from_millis(75) || (total > 0 && downloaded >= total) {
-            last_emit = Instant::now();
+        let resp_res = safe_github_get(validated_dl.as_str(), Duration::from_secs(600), true).await;
+        let resp = match resp_res {
+            Ok(r) => r,
+            Err(err) => {
+                if attempt < MAX_UPDATE_RETRIES {
+                    attempt += 1;
+                    let wait_secs = 1u64 << (attempt - 1);
+                    on_progress(UpdateProgressEvent {
+                        downloaded: 0,
+                        total: 0,
+                        stage: "downloading".to_string(),
+                        message: format!(
+                            "连接中断，{wait_secs}s 后自动重试 ({attempt}/{MAX_UPDATE_RETRIES})..."
+                        ),
+                    });
+                    tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+
+        let status = resp.status().as_u16();
+        if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < MAX_UPDATE_RETRIES {
+            attempt += 1;
+            let wait_secs = 1u64 << (attempt - 1);
             on_progress(UpdateProgressEvent {
-                downloaded,
-                total,
+                downloaded: 0,
+                total: 0,
                 stage: "downloading".to_string(),
-                message: "正在下载新版 HD2MM...".to_string(),
+                message: format!(
+                    "更新服务器暂时繁忙 (HTTP {status})，{wait_secs}s 后自动重试 ({attempt}/{MAX_UPDATE_RETRIES})..."
+                ),
             });
+            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+            continue;
         }
-    }
+        let resp = resp
+            .error_for_status()
+            .map_err(|e| format!("下载更新包失败：{e}"))?;
 
-    staged
-        .as_file()
-        .sync_all()
-        .map_err(|e| format!("刷新更新文件到磁盘失败：{e}"))?;
+        let total = resp.content_length().unwrap_or(0);
+        if total > MAX_UPDATE_BYTES {
+            return Err("安全拦截：更新包体积超出安全上限（256 MB）".to_string());
+        }
 
-    if downloaded < MIN_EXE_BYTES || header_buf.as_slice() != b"MZ" {
-        return Err("安全拦截：下载的文件不是有效的 Windows 可执行程序（PE 校验失败）".to_string());
-    }
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+        let mut header_buf: Vec<u8> = Vec::with_capacity(2);
+        let mut last_emit = Instant::now();
+        let mut stream = resp.bytes_stream();
+        let mut stream_err: Option<String> = None;
 
-    let computed_sha256 = hex::encode(hasher.finalize());
+        while let Some(chunk_res) = stream.next().await {
+            match chunk_res {
+                Ok(chunk) => {
+                    if header_buf.len() < 2 {
+                        let need = 2 - header_buf.len();
+                        header_buf.extend_from_slice(&chunk[..need.min(chunk.len())]);
+                    }
+                    downloaded = downloaded.saturating_add(chunk.len() as u64);
+                    if downloaded > MAX_UPDATE_BYTES {
+                        return Err("安全拦截：更新包实际大小超出安全上限（256 MB）".to_string());
+                    }
+                    staged
+                        .write_all(&chunk)
+                        .map_err(|e| format!("写入更新临时文件失败：{e}"))?;
+                    hasher.update(&chunk);
+
+                    if last_emit.elapsed() >= Duration::from_millis(75)
+                        || (total > 0 && downloaded >= total)
+                    {
+                        last_emit = Instant::now();
+                        on_progress(UpdateProgressEvent {
+                            downloaded,
+                            total,
+                            stage: "downloading".to_string(),
+                            message: "正在下载新版 HD2MM...".to_string(),
+                        });
+                    }
+                }
+                Err(e) => {
+                    stream_err = Some(format!("下载更新流中断：{e}"));
+                    break;
+                }
+            }
+        }
+
+        if stream_err.is_none() && total > 0 && downloaded != total {
+            stream_err = Some(format!(
+                "下载更新包不完整（已接收 {downloaded} / {total} 字节）"
+            ));
+        }
+
+        if let Some(err) = stream_err {
+            if attempt < MAX_UPDATE_RETRIES {
+                attempt += 1;
+                let wait_secs = 1u64 << (attempt - 1);
+                on_progress(UpdateProgressEvent {
+                    downloaded: 0,
+                    total,
+                    stage: "downloading".to_string(),
+                    message: format!(
+                        "下载中断，{wait_secs}s 后自动重试 ({attempt}/{MAX_UPDATE_RETRIES})..."
+                    ),
+                });
+                tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                continue;
+            }
+            return Err(err);
+        }
+
+        staged
+            .as_file()
+            .sync_all()
+            .map_err(|e| format!("刷新更新文件到磁盘失败：{e}"))?;
+
+        if downloaded < MIN_EXE_BYTES || header_buf.as_slice() != b"MZ" {
+            return Err("安全拦截：下载的文件不是有效的 Windows 可执行程序（PE 校验失败）".to_string());
+        }
+
+        break (downloaded, total, hex::encode(hasher.finalize()));
+    };
 
     on_progress(UpdateProgressEvent {
         downloaded,
@@ -320,14 +409,39 @@ where
     });
 
     if let Some(hash_url) = sha256_url.filter(|s| !s.trim().is_empty()) {
-        let resp_sha = safe_github_get(hash_url, Duration::from_secs(20))
-            .await?
-            .error_for_status()
-            .map_err(|e| format!("获取 SHA-256 校验文件失败：{e}"))?;
-        let text = resp_sha
-            .text()
-            .await
-            .map_err(|e| format!("读取 SHA-256 校验文件失败：{e}"))?;
+        let mut sha_attempt: usize = 0;
+        let text = loop {
+            match safe_github_get(hash_url, Duration::from_secs(20), false).await {
+                Ok(resp_sha) => {
+                    let st = resp_sha.status().as_u16();
+                    if matches!(st, 429 | 500 | 502 | 503 | 504) && sha_attempt < MAX_UPDATE_RETRIES
+                    {
+                        sha_attempt += 1;
+                        tokio::time::sleep(Duration::from_secs(1u64 << (sha_attempt - 1))).await;
+                        continue;
+                    }
+                    let resp_sha = resp_sha
+                        .error_for_status()
+                        .map_err(|e| format!("获取 SHA-256 校验文件失败：{e}"))?;
+                    match resp_sha.text().await {
+                        Ok(t) => break t,
+                        Err(_) if sha_attempt < MAX_UPDATE_RETRIES => {
+                            sha_attempt += 1;
+                            tokio::time::sleep(Duration::from_secs(1u64 << (sha_attempt - 1)))
+                                .await;
+                            continue;
+                        }
+                        Err(e) => return Err(format!("读取 SHA-256 校验文件失败：{e}")),
+                    }
+                }
+                Err(_) if sha_attempt < MAX_UPDATE_RETRIES => {
+                    sha_attempt += 1;
+                    tokio::time::sleep(Duration::from_secs(1u64 << (sha_attempt - 1))).await;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        };
         let expected = parse_sha256_file(&text)
             .ok_or_else(|| "SHA-256 校验文件格式无效，已中止安装".to_string())?;
         if computed_sha256 != expected {
@@ -339,9 +453,45 @@ where
         }
     }
 
-    // Close the write handle while retaining RAII cleanup on drop.
-    Ok(staged.into_temp_path())
+    // Close the write handle while retaining RAII cleanup on drop, and strip Windows
+    // `FILE_ATTRIBUTE_TEMPORARY` set by `tempfile` so `self_replace` never copies it onto
+    // the installed `hd2mm.exe`.
+    let temp_path = staged.into_temp_path();
+    clear_temporary_attribute(&temp_path);
+    Ok(temp_path)
 }
+
+/// Strip `FILE_ATTRIBUTE_TEMPORARY` (`0x100`) on Windows so staged update binaries copied by
+/// `self-replace` never leave the installed `hd2mm.exe` marked as a temporary file.
+#[cfg(windows)]
+pub fn clear_temporary_attribute(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+
+    extern "system" {
+        fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
+        fn SetFileAttributesW(lp_file_name: *const u16, dw_file_attributes: u32) -> i32;
+    }
+    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let attrs = GetFileAttributesW(wide.as_ptr());
+        if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_TEMPORARY) != 0 {
+            let next = attrs & !FILE_ATTRIBUTE_TEMPORARY;
+            let final_attrs = if next == 0 { FILE_ATTRIBUTE_NORMAL } else { next };
+            let _ = SetFileAttributesW(wide.as_ptr(), final_attrs);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn clear_temporary_attribute(_path: &Path) {}
 
 /// Attempt to restore `target_exe` from a `self-replace` relocated backup
 /// (`.<stem>.*.__relocated__.exe`) if `self_replace::self_replace` failed mid-flight after
@@ -408,7 +558,12 @@ pub fn apply_staged_update(staged_new: &Path) -> Result<(), String> {
         .and_then(|p| p.canonicalize().ok().or(Some(p)));
 
     match self_replace::self_replace(staged_new) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            if let Some(ref exe) = exe_before {
+                clear_temporary_attribute(exe);
+            }
+            Ok(())
+        }
         Err(e) => {
             if let Some(ref exe) = exe_before {
                 if !exe.exists() {
