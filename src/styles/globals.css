@@ -273,6 +273,13 @@ input[type="range"].hd2-slider:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 /* Native Frosted-Glass Toast System (matches Obsidian / Alabaster Acrylic UI) */
 [data-sonner-toaster] {
   font-family: var(--font-sans) !important;

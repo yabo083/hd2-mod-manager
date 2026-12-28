@@ -2,6 +2,7 @@ import * as React from "react";
 import * as SwitchPrimitive from "@radix-ui/react-switch";
 import * as CheckboxPrimitive from "@radix-ui/react-checkbox";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
+import * as DropdownMenuPrimitive from "@radix-ui/react-dropdown-menu";
 import * as SelectPrimitive from "@radix-ui/react-select";
 import { Check, ChevronDown, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
@@ -372,5 +373,81 @@ export function Modal({
         )}
       </AnimatePresence>
     </DialogPrimitive.Root>
+  );
+}
+
+export const DropdownMenu = DropdownMenuPrimitive.Root;
+export const DropdownMenuTrigger = DropdownMenuPrimitive.Trigger;
+
+export function DropdownMenuContent({
+  className,
+  align = "end",
+  sideOffset = 6,
+  children,
+  ...props
+}: React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Content>) {
+  return (
+    <DropdownMenuPrimitive.Portal>
+      <DropdownMenuPrimitive.Content
+        align={align}
+        sideOffset={sideOffset}
+        collisionPadding={8}
+        className={cn(
+          "z-[60] min-w-[186px] max-w-[260px] overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface-elevated)]/96 p-1.5 shadow-[0_14px_38px_rgba(0,0,0,0.22)] backdrop-blur-2xl outline-none",
+          className
+        )}
+        {...props}
+      >
+        {children}
+      </DropdownMenuPrimitive.Content>
+    </DropdownMenuPrimitive.Portal>
+  );
+}
+
+export function DropdownMenuLabel({
+  className,
+  ...props
+}: React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Label>) {
+  return (
+    <DropdownMenuPrimitive.Label
+      className={cn(
+        "truncate px-2.5 pt-1 pb-1.5 text-[11px] font-semibold text-[var(--text-muted)]",
+        className
+      )}
+      {...props}
+    />
+  );
+}
+
+export function DropdownMenuSeparator({
+  className,
+  ...props
+}: React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Separator>) {
+  return (
+    <DropdownMenuPrimitive.Separator
+      className={cn("my-1 h-px bg-[var(--border-hairline)]", className)}
+      {...props}
+    />
+  );
+}
+
+export function DropdownMenuItem({
+  className,
+  danger,
+  ...props
+}: React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Item> & {
+  danger?: boolean;
+}) {
+  return (
+    <DropdownMenuPrimitive.Item
+      className={cn(
+        "flex h-8 w-full select-none items-center gap-2.5 rounded-lg px-2.5 text-left text-[12.5px] transition-colors outline-none cursor-pointer data-[disabled]:pointer-events-none data-[disabled]:opacity-40",
+        danger
+          ? "text-rose-600 dark:text-rose-400 data-[highlighted]:bg-rose-500/12"
+          : "text-[var(--text-primary)] data-[highlighted]:bg-[var(--surface-subtle)]",
+        className
+      )}
+      {...props}
+    />
   );
 }

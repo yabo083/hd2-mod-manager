@@ -8,6 +8,7 @@ import React, {
   useState,
 } from "react";
 import * as ContextMenuPrimitive from "@radix-ui/react-context-menu";
+import { ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/cn";
 
@@ -22,7 +23,9 @@ export interface ContextMenuItem {
   icon?: React.ReactNode;
   danger?: boolean;
   disabled?: boolean;
-  onSelect: () => void;
+  onSelect?: () => void;
+  /** Optional cascading submenu items rendered via Radix `ContextMenu.Sub`. */
+  children?: ContextMenuItem[];
 }
 
 export interface SlotContextMenuOptions {
@@ -193,36 +196,91 @@ export function ContextMenuProvider({
                       <ContextMenuPrimitive.Separator className="my-1 h-px bg-[var(--border-hairline)]" />
                     )}
                     <div className="space-y-0.5">
-                      {group.items.map((item) => (
-                        <ContextMenuPrimitive.Item
-                          key={item.id}
-                          disabled={item.disabled}
-                          onSelect={item.onSelect}
-                          className={cn(
-                            "flex h-8 w-full select-none items-center gap-2.5 rounded-lg px-2.5 text-left text-[12.5px] transition-colors outline-none cursor-pointer data-[disabled]:pointer-events-none data-[disabled]:opacity-40",
-                            item.danger
-                              ? "text-rose-600 dark:text-rose-400 data-[highlighted]:bg-rose-500/12"
-                              : "text-[var(--text-primary)] data-[highlighted]:bg-[var(--surface-subtle)]"
-                          )}
-                        >
-                          {item.icon && (
-                            <span
-                              className={cn(
-                                "flex h-4 w-4 shrink-0 items-center justify-center",
-                                item.danger ? "text-rose-500" : "text-[var(--text-secondary)]"
-                              )}
+                      {group.items.map((item) =>
+                        item.children && item.children.length > 0 ? (
+                          <ContextMenuPrimitive.Sub key={item.id}>
+                            <ContextMenuPrimitive.SubTrigger
+                              disabled={item.disabled}
+                              className="flex h-8 w-full select-none items-center gap-2.5 rounded-lg px-2.5 text-left text-[12.5px] text-[var(--text-primary)] transition-colors outline-none cursor-pointer data-[highlighted]:bg-[var(--surface-subtle)] data-[state=open]:bg-[var(--surface-subtle)] data-[disabled]:pointer-events-none data-[disabled]:opacity-40"
                             >
-                              {item.icon}
-                            </span>
-                          )}
-                          <span className="min-w-0 flex-1 truncate">{item.label}</span>
-                          {item.shortcut && (
-                            <kbd className="shrink-0 font-mono-code text-[10px] text-[var(--text-muted)]">
-                              {item.shortcut}
-                            </kbd>
-                          )}
-                        </ContextMenuPrimitive.Item>
-                      ))}
+                              {item.icon && (
+                                <span className="flex h-4 w-4 shrink-0 items-center justify-center text-[var(--text-secondary)]">
+                                  {item.icon}
+                                </span>
+                              )}
+                              <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                            </ContextMenuPrimitive.SubTrigger>
+                            <ContextMenuPrimitive.Portal>
+                              <ContextMenuPrimitive.SubContent
+                                sideOffset={6}
+                                collisionPadding={8}
+                                onContextMenu={(e) => e.preventDefault()}
+                                className="z-[46] min-w-[180px] max-w-[240px] overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface-elevated)]/96 p-1.5 shadow-[0_14px_38px_rgba(0,0,0,0.22)] backdrop-blur-2xl outline-none"
+                              >
+                                <div className="space-y-0.5">
+                                  {item.children.map((sub) => (
+                                    <ContextMenuPrimitive.Item
+                                      key={sub.id}
+                                      disabled={sub.disabled}
+                                      onSelect={() => sub.onSelect?.()}
+                                      className={cn(
+                                        "flex h-8 w-full select-none items-center gap-2.5 rounded-lg px-2.5 text-left text-[12.5px] transition-colors outline-none cursor-pointer data-[disabled]:pointer-events-none data-[disabled]:opacity-40",
+                                        sub.danger
+                                          ? "text-rose-600 dark:text-rose-400 data-[highlighted]:bg-rose-500/12"
+                                          : "text-[var(--text-primary)] data-[highlighted]:bg-[var(--surface-subtle)]"
+                                      )}
+                                    >
+                                      {sub.icon && (
+                                        <span
+                                          className={cn(
+                                            "flex h-4 w-4 shrink-0 items-center justify-center",
+                                            sub.danger
+                                              ? "text-rose-500"
+                                              : "text-[var(--text-secondary)]"
+                                          )}
+                                        >
+                                          {sub.icon}
+                                        </span>
+                                      )}
+                                      <span className="min-w-0 flex-1 truncate">{sub.label}</span>
+                                    </ContextMenuPrimitive.Item>
+                                  ))}
+                                </div>
+                              </ContextMenuPrimitive.SubContent>
+                            </ContextMenuPrimitive.Portal>
+                          </ContextMenuPrimitive.Sub>
+                        ) : (
+                          <ContextMenuPrimitive.Item
+                            key={item.id}
+                            disabled={item.disabled}
+                            onSelect={() => item.onSelect?.()}
+                            className={cn(
+                              "flex h-8 w-full select-none items-center gap-2.5 rounded-lg px-2.5 text-left text-[12.5px] transition-colors outline-none cursor-pointer data-[disabled]:pointer-events-none data-[disabled]:opacity-40",
+                              item.danger
+                                ? "text-rose-600 dark:text-rose-400 data-[highlighted]:bg-rose-500/12"
+                                : "text-[var(--text-primary)] data-[highlighted]:bg-[var(--surface-subtle)]"
+                            )}
+                          >
+                            {item.icon && (
+                              <span
+                                className={cn(
+                                  "flex h-4 w-4 shrink-0 items-center justify-center",
+                                  item.danger ? "text-rose-500" : "text-[var(--text-secondary)]"
+                                )}
+                              >
+                                {item.icon}
+                              </span>
+                            )}
+                            <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                            {item.shortcut && (
+                              <kbd className="shrink-0 font-mono-code text-[10px] text-[var(--text-muted)]">
+                                {item.shortcut}
+                              </kbd>
+                            )}
+                          </ContextMenuPrimitive.Item>
+                        )
+                      )}
                     </div>
                   </ContextMenuPrimitive.Group>
                 ))}

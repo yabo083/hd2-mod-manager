@@ -104,6 +104,10 @@ impl AppPaths {
         self.base_dir.join("profiles.json")
     }
 
+    pub fn groups_file(&self) -> PathBuf {
+        self.base_dir.join("mod_groups.json")
+    }
+
     pub fn legacy_mod_name_file(&self) -> PathBuf {
         self.mods_dir().join("mod_name.json")
     }

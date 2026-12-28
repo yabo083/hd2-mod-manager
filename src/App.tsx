@@ -29,6 +29,7 @@ import {
   api,
   type DownloadProgressEvent,
   type LibrarySnapshot,
+  type ModGroup,
   type ModMeta,
   type OptionGroup,
   type RemoteFile,
@@ -496,6 +497,130 @@ export function App() {
         }
       },
     });
+  };
+
+  const handleBatchDeleteMods = (targets: ModMeta[]) => {
+    if (targets.length === 0) return;
+    if (targets.length === 1) {
+      handleDeleteMod(targets[0]);
+      return;
+    }
+    const previewNames = targets
+      .slice(0, 4)
+      .map((m) => `「${m.name}」`)
+      .join("、");
+    const extra = targets.length > 4 ? ` 等共 ${targets.length} 个 Mod` : "";
+    setConfirmState({
+      title: `批量删除 ${targets.length} 个 Mod？`,
+      description: `将永久移除 ${previewNames}${extra} 的本地文件夹，不会影响游戏本体或其他 Mod。`,
+      confirmLabel: `确认删除 (${targets.length})`,
+      variant: "danger",
+      onConfirm: async () => {
+        try {
+          const ids = targets.map((m) => m.id);
+          const [deleted, next] = await api.batchDeleteMods(ids);
+          applyMonotonicSnapshot(next);
+          if (activeModIdRef.current && ids.includes(activeModIdRef.current)) {
+            selectMod(null);
+          }
+          toast.success(`已批量删除 ${deleted} 个 Mod`);
+        } catch (e) {
+          toast.error(String(e));
+          // Refresh snapshot in case a subset of mods succeeded before a later failure
+          void loadSnapshot().catch(() => {});
+        }
+      },
+    });
+  };
+
+  const handleCreateGroup = async (name: string, color: string) => {
+    try {
+      const [grp, next] = await api.createGroup(name, color);
+      applyMonotonicSnapshot(next);
+      toast.success(`已创建分组「${grp.name}」`);
+    } catch (e) {
+      toast.error(String(e));
+      throw e;
+    }
+  };
+
+  const handleUpdateGroup = async (params: {
+    groupId: string;
+    name?: string;
+    color?: string;
+    collapsed?: boolean;
+  }) => {
+    try {
+      const [, next] = await api.updateGroup(params);
+      applyMonotonicSnapshot(next);
+    } catch (e) {
+      toast.error(String(e));
+      throw e;
+    }
+  };
+
+  const handleDeleteGroup = (group: ModGroup) => {
+    setConfirmState({
+      title: `解散分组「${group.name}」？`,
+      description: "仅移除此分组，组内所有 Mod 会完整保留并回到「默认 · 未分组」。",
+      confirmLabel: "确认解散",
+      variant: "primary",
+      onConfirm: async () => {
+        try {
+          const next = await api.deleteGroup(group.id);
+          applyMonotonicSnapshot(next);
+          toast.success(`已解散分组「${group.name}」`);
+        } catch (e) {
+          toast.error(String(e));
+        }
+      },
+    });
+  };
+
+  const handleReorderGroups = async (orderedIds: string[]) => {
+    try {
+      const next = await api.reorderGroups(orderedIds);
+      applyMonotonicSnapshot(next);
+    } catch (e) {
+      toast.error(String(e));
+    }
+  };
+
+  const handleAssignModsToGroup = async (modIds: string[], groupId: string | null) => {
+    try {
+      const next = await api.assignModsToGroup(modIds, groupId);
+      applyMonotonicSnapshot(next);
+      const targetName = groupId
+        ? next.groups.find((g) => g.id === groupId)?.name ?? "目标分组"
+        : t("groups.defaultName");
+      toast.success(`已将 ${modIds.length} 个 Mod 移入「${targetName}」`);
+    } catch (e) {
+      toast.error(String(e));
+    }
+  };
+
+  const handleAutoCategorize = async () => {
+    try {
+      const [moved, next] = await api.autoCategorizeUngrouped();
+      applyMonotonicSnapshot(next);
+      if (moved > 0) {
+        toast.success(`已智能归类 ${moved} 个未分组 Mod`);
+      } else {
+        toast.info("当前没有可自动匹配的未分组 Mod");
+      }
+    } catch (e) {
+      toast.error(String(e));
+    }
+  };
+
+  const handleSyncOrderByGroups = async () => {
+    try {
+      const next = await api.syncLoadOrderByGroups();
+      applyMonotonicSnapshot(next);
+      toast.success("已按当前分组顺序同步 Mod 加载优先级");
+    } catch (e) {
+      toast.error(String(e));
+    }
   };
 
   /**
@@ -1258,6 +1383,7 @@ export function App() {
             ) : page === "library" ? (
               <LibraryPage
                 mods={snap.mods}
+                groups={snap.groups}
                 status={snap.status}
                 viewMode={snap.settings.library_view}
                 activeModId={activeModId}
@@ -1274,6 +1400,14 @@ export function App() {
                 onSaveModMeta={handleSaveModMeta}
                 onSaveModOptions={handleSaveModOptions}
                 onDeleteMod={(m) => void handleDeleteMod(m)}
+                onBatchDeleteMods={(targets) => handleBatchDeleteMods(targets)}
+                onCreateGroup={handleCreateGroup}
+                onUpdateGroup={handleUpdateGroup}
+                onDeleteGroup={handleDeleteGroup}
+                onReorderGroups={(ids) => void handleReorderGroups(ids)}
+                onAssignModsToGroup={(ids, gid) => void handleAssignModsToGroup(ids, gid)}
+                onAutoCategorize={() => void handleAutoCategorize()}
+                onSyncOrderByGroups={() => void handleSyncOrderByGroups()}
                 onDeploy={() => void handleDeploy()}
                 onPurge={() => void handlePurge()}
                 onImportFiles={() => void handleImportFiles()}
@@ -1449,8 +1583,14 @@ export function App() {
           open={profilesOpen}
           onOpenChange={setProfilesOpen}
           profiles={snap?.profiles ?? []}
+          localMods={snap?.mods ?? []}
           onSnapshot={applySnapshotAndRefresh}
           onDeployAfterSwitch={handleDeploy}
+          onBatchToggle={(ids, en) => void handleBatchToggle(ids, en)}
+          onLockMods={(ids) => void handleLockMods(ids)}
+          onUnlockMods={(ids) => void handleUnlockMods(ids)}
+          onExportMods={(targets) => setExportModsTarget(targets)}
+          onBatchDeleteMods={(targets) => handleBatchDeleteMods(targets)}
         />
 
         <CrashBisectModal
