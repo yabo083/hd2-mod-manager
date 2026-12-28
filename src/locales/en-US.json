@@ -211,7 +211,12 @@
     "emptyDesc": "Downloads from Marketplace or Nexus nxm:// Slow Download handoffs appear here and auto-import.",
     "statusDone": "Imported",
     "statusError": "Failed",
-    "statusRunning": "Running"
+    "statusRunning": "Running",
+    "resume": "Resume",
+    "retry": "Retry",
+    "resuming": "Resuming download...",
+    "discard": "Discard",
+    "discarded": "Task removed and partial file cleaned up"
   },
   "common": {
     "cancel": "Cancel",

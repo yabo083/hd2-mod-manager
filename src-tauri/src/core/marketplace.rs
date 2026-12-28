@@ -1,13 +1,16 @@
+use std::collections::HashSet;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use regex::Regex;
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
 use url::Url;
 use uuid::Uuid;
 
@@ -114,6 +117,25 @@ async fn send_safe_get_with_redirects(
     api_key: Option<&str>,
     auth_allowed_hosts: &[&str],
 ) -> Result<reqwest::Response, String> {
+    send_safe_get_with_redirects_headers(
+        initial_url,
+        timeout,
+        cookie,
+        api_key,
+        auth_allowed_hosts,
+        &[],
+    )
+    .await
+}
+
+async fn send_safe_get_with_redirects_headers(
+    initial_url: Url,
+    timeout: Duration,
+    cookie: Option<&str>,
+    api_key: Option<&str>,
+    auth_allowed_hosts: &[&str],
+    extra_headers: &[(&str, &str)],
+) -> Result<reqwest::Response, String> {
     let client = shared_http_client()?;
     let mut current = initial_url;
     for _ in 0..=MAX_REDIRECT_HOPS {
@@ -127,6 +149,9 @@ async fn send_safe_get_with_redirects(
             if let Some(ak) = api_key.filter(|s| !s.trim().is_empty()) {
                 req = req.header("XF-Api-Key", ak.trim());
             }
+        }
+        for (k, v) in extra_headers {
+            req = req.header(*k, *v);
         }
 
         let resp = req.send().await.map_err(|e| e.to_string())?;
@@ -1022,16 +1047,178 @@ pub async fn fetch_and_cache_cover(
         .map_err(|e| e.to_string())?
 }
 
-/// Phase 1 of a remote install: stream the archive to a unique temp file inside
-/// `temp/downloads`. Enforces HTTPS host validation and strips credentials on any
-/// cross-host redirect. Performs NO workspace mutation, so it runs WITHOUT the write lock.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PartialDownloadMeta {
+    #[serde(default)]
+    filename: String,
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(default)]
+    last_modified: Option<String>,
+    #[serde(default)]
+    total_bytes: u64,
+    #[serde(default)]
+    updated_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentRangeInfo {
+    pub start: Option<u64>,
+    pub end: Option<u64>,
+    pub total: Option<u64>,
+}
+
+/// Parse an HTTP `Content-Range` header:
+/// - `bytes <start>-<end>/<total|*>`
+/// - `bytes */<total>`
+pub fn parse_content_range(raw: &str) -> Option<ContentRangeInfo> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("bytes ")
+        .or_else(|| trimmed.strip_prefix("BYTES "))?
+        .trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        Some(total_part.trim().parse::<u64>().ok()?)
+    };
+    if range_part.trim() == "*" {
+        return Some(ContentRangeInfo {
+            start: None,
+            end: None,
+            total,
+        });
+    }
+    let (s, e) = range_part.split_once('-')?;
+    let start = s.trim().parse::<u64>().ok()?;
+    let end = e.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    Some(ContentRangeInfo {
+        start: Some(start),
+        end: Some(end),
+        total,
+    })
+}
+
+/// Deterministic partial-download key so retries and refreshed `nxm://` links for the same
+/// `(source, mod_id, file_id)` automatically resume from the existing `.part` file.
+pub fn partial_download_key(source: &str, mod_id: &str, file_id: &str) -> String {
+    let mut h = Sha1::new();
+    h.update(source.trim().to_ascii_lowercase().as_bytes());
+    h.update(b":");
+    h.update(mod_id.trim().as_bytes());
+    h.update(b":");
+    h.update(file_id.trim().as_bytes());
+    let digest = hex::encode(h.finalize());
+    format!("dl_{}", &digest[..20])
+}
+
+fn active_download_keys() -> &'static Mutex<HashSet<String>> {
+    static ACTIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub fn is_partial_key_active(key: &str) -> bool {
+    active_download_keys()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(key)
+}
+
+struct ActiveDownloadGuard {
+    key: String,
+}
+
+impl ActiveDownloadGuard {
+    fn acquire(key: &str) -> Result<Self, String> {
+        let mut set = active_download_keys()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !set.insert(key.to_string()) {
+            return Err("该 Mod 文件正在下载中，请勿重复启动".to_string());
+        }
+        Ok(Self {
+            key: key.to_string(),
+        })
+    }
+}
+
+impl Drop for ActiveDownloadGuard {
+    fn drop(&mut self) {
+        active_download_keys()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.key);
+    }
+}
+
+fn partial_paths(paths: &AppPaths, key: &str) -> (PathBuf, PathBuf) {
+    let dir = paths.downloads_dir();
+    (dir.join(format!("{key}.part")), dir.join(format!("{key}.part.json")))
+}
+
+fn load_partial_meta(meta_path: &Path) -> PartialDownloadMeta {
+    std::fs::read_to_string(meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_partial_meta(meta_path: &Path, meta: &PartialDownloadMeta) {
+    if let Ok(json) = serde_json::to_string(meta) {
+        let _ = store::atomic_write_text(meta_path, &json);
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Remove the `.part` and `.part.json` files for a paused/failed download.
+pub fn discard_partial_download(
+    paths: &AppPaths,
+    source: &str,
+    mod_id: &str,
+    file_id: &str,
+) -> Result<bool, String> {
+    let key = partial_download_key(source, mod_id, file_id);
+    if is_partial_key_active(&key) {
+        return Err("该下载任务仍在进行中，请稍后再清理".to_string());
+    }
+    let (part_path, meta_path) = partial_paths(paths, &key);
+    let mut removed = false;
+    if part_path.exists() {
+        std::fs::remove_file(&part_path).map_err(|e| format!("删除未完成分片失败：{e}"))?;
+        removed = true;
+    }
+    if meta_path.exists() {
+        let _ = std::fs::remove_file(&meta_path);
+        removed = true;
+    }
+    Ok(removed)
+}
+
+const MAX_TRANSIENT_RETRIES: usize = 3;
+
+/// Phase 1 of a remote install: stream the archive with HTTP `Range` resumable download into
+/// `temp/downloads/<key>.part` (preserving partial progress across transient drops, proxy
+/// switches, or expired `nxm://` links) and finalize into a uniquely named archive once complete.
+/// Enforces HTTPS host validation and strips credentials on cross-host redirects.
+/// Performs NO workspace mutation, so it runs WITHOUT the write lock.
 pub async fn download_archive_to_temp<F>(
     paths: &AppPaths,
     download_url: &str,
     remote_mod: &RemoteMod,
+    file_id: &str,
     cookie_header: Option<&str>,
     api_key_header: Option<&str>,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<(PathBuf, String), String>
 where
     F: FnMut(u64, u64, &str),
@@ -1045,56 +1232,420 @@ where
     };
     let auth_hosts: &[&str] = if has_ayaka_creds { &AYAKA_HOSTS } else { &[] };
 
-    std::fs::create_dir_all(paths.downloads_dir()).map_err(|e| e.to_string())?;
-    let resp = send_safe_get_with_redirects(
+    download_archive_resumable_core(
+        paths,
         validated_url,
-        Duration::from_secs(1800),
+        download_url,
+        remote_mod,
+        file_id,
         cookie_header,
         api_key_header,
         auth_hosts,
+        true,
+        on_progress,
     )
-    .await?;
-    if matches!(resp.status().as_u16(), 401 | 403) {
-        return Err("下载被站点拒绝，请检查账号授权或登录状态".to_string());
-    }
-    let resp = resp.error_for_status().map_err(|e| e.to_string())?;
-    let ct = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_lowercase();
-    if ct.contains("text/html") {
-        return Err("站点返回了网页而非压缩包（可能需要先在系统浏览器完成登录或验证）".to_string());
-    }
+    .await
+}
 
-    let filename = infer_filename(&resp, download_url, &remote_mod.name);
-    // Unique sibling name: two concurrent downloads of the same file must never overwrite
-    // or delete each other's temp archive.
-    let dl_name = format!("{}_{}", Uuid::new_v4().simple(), filename);
-    let dest = paths.downloads_dir().join(&dl_name);
-    let total = resp.content_length().unwrap_or(0);
-    let mut downloaded = 0u64;
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download_archive_resumable_for_test<F>(
+    paths: &AppPaths,
+    local_url: Url,
+    remote_mod: &RemoteMod,
+    file_id: &str,
+    on_progress: F,
+) -> Result<(PathBuf, String), String>
+where
+    F: FnMut(u64, u64, &str),
+{
+    let raw = local_url.to_string();
+    download_archive_resumable_core(
+        paths,
+        local_url,
+        &raw,
+        remote_mod,
+        file_id,
+        None,
+        None,
+        &[],
+        false,
+        on_progress,
+    )
+    .await
+}
 
-    let stream_res: Result<(), String> = async {
-        let mut out = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.map_err(|e| e.to_string())?;
-            out.write_all(&chunk).map_err(|e| e.to_string())?;
-            downloaded += chunk.len() as u64;
-            on_progress(downloaded, total, &format!("下载中：{filename}"));
+#[allow(clippy::too_many_arguments)]
+async fn download_archive_resumable_core<F>(
+    paths: &AppPaths,
+    validated_url: Url,
+    raw_download_url: &str,
+    remote_mod: &RemoteMod,
+    file_id: &str,
+    cookie_header: Option<&str>,
+    api_key_header: Option<&str>,
+    auth_hosts: &[&str],
+    enforce_https_redirects: bool,
+    mut on_progress: F,
+) -> Result<(PathBuf, String), String>
+where
+    F: FnMut(u64, u64, &str),
+{
+    std::fs::create_dir_all(paths.downloads_dir()).map_err(|e| e.to_string())?;
+    let key = partial_download_key(&remote_mod.source, &remote_mod.remote_id, file_id);
+    let _active_guard = ActiveDownloadGuard::acquire(&key)?;
+    let (part_path, meta_path) = partial_paths(paths, &key);
+
+    let mut meta = load_partial_meta(&meta_path);
+    let mut attempt: usize = 0;
+
+    loop {
+        let existing_len = std::fs::metadata(&part_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if existing_len > 0 {
+            on_progress(
+                existing_len,
+                meta.total_bytes,
+                &format!(
+                    "检测到本地未完成分片，正在尝试断点续传 ({})...",
+                    if meta.filename.is_empty() {
+                        remote_mod.name.as_str()
+                    } else {
+                        meta.filename.as_str()
+                    }
+                ),
+            );
         }
-        Ok(())
-    }
-    .await;
-    if let Err(err) = stream_res {
-        let _ = std::fs::remove_file(&dest);
-        return Err(err);
-    }
 
+        let range_val = format!("bytes={existing_len}-");
+        // RFC 9110 §13.1.5: weak ETags (`W/...`) are invalid in `If-Range`; fall back to Last-Modified.
+        let strong_etag = meta
+            .etag
+            .as_deref()
+            .filter(|e| !e.starts_with("W/") && !e.starts_with("w/"));
+        let if_range_val = strong_etag
+            .or(meta.last_modified.as_deref())
+            .map(str::to_string);
+
+        let mut headers: Vec<(&str, &str)> = vec![("Accept-Encoding", "identity")];
+        if existing_len > 0 {
+            headers.push(("Range", range_val.as_str()));
+            if let Some(ref ir) = if_range_val {
+                headers.push(("If-Range", ir.as_str()));
+            }
+        }
+
+        let resp_res = if enforce_https_redirects {
+            send_safe_get_with_redirects_headers(
+                validated_url.clone(),
+                Duration::from_secs(1800),
+                cookie_header,
+                api_key_header,
+                auth_hosts,
+                &headers,
+            )
+            .await
+        } else {
+            let mut req = shared_http_client()?
+                .get(validated_url.as_str())
+                .timeout(Duration::from_secs(30));
+            for (k, v) in &headers {
+                req = req.header(*k, *v);
+            }
+            req.send().await.map_err(|e| e.to_string())
+        };
+
+        let resp = match resp_res {
+            Ok(r) => r,
+            Err(err) => {
+                if attempt < MAX_TRANSIENT_RETRIES {
+                    attempt += 1;
+                    let wait_secs = 1u64 << (attempt - 1);
+                    on_progress(
+                        existing_len,
+                        meta.total_bytes,
+                        &format!("连接中断，{wait_secs}s 后自动续传重试 ({attempt}/{MAX_TRANSIENT_RETRIES})..."),
+                    );
+                    tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                    continue;
+                }
+                return Err(format_download_failure(&remote_mod.source, &err, existing_len));
+            }
+        };
+
+        let status = resp.status().as_u16();
+        if matches!(status, 401 | 403 | 410) {
+            if remote_mod.source == "nexus" {
+                let tail = if existing_len > 0 {
+                    "（已保留本地断点分片，请回 Nexus 页面重新点一次 Slow Download 即可自动续传）"
+                } else {
+                    "（Nexus 签名下载链接可能已过期，请回 Nexus 页面重新点一次 Slow Download）"
+                };
+                return Err(format!("下载链接被拒绝或已过期 (HTTP {status}){tail}"));
+            }
+            return Err(format!(
+                "下载被站点拒绝 (HTTP {status})，请检查账号授权或登录状态"
+            ));
+        }
+
+        // Handle 416 Range Not Satisfiable (either already 100% downloaded or stale local part)
+        if status == 416 {
+            let cr = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range);
+            if existing_len > 0 && cr.and_then(|c| c.total) == Some(existing_len) {
+                let fname = if meta.filename.is_empty() {
+                    infer_filename(&resp, raw_download_url, &remote_mod.name)
+                } else {
+                    meta.filename.clone()
+                };
+                return finalize_partial_file(paths, &part_path, &meta_path, &fname, &mut on_progress);
+            }
+            // Local partial file length exceeds remote length: reset cleanly and retry from byte 0
+            let _ = std::fs::remove_file(&part_path);
+            let _ = std::fs::remove_file(&meta_path);
+            meta = PartialDownloadMeta::default();
+            if attempt < MAX_TRANSIENT_RETRIES {
+                attempt += 1;
+                continue;
+            }
+            return Err("远端文件大小已变更，请重试下载".to_string());
+        }
+
+        if status != 200 && status != 206 {
+            let err_msg = format!("下载服务器返回异常状态码 HTTP {status}");
+            if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < MAX_TRANSIENT_RETRIES {
+                attempt += 1;
+                let wait_secs = 1u64 << (attempt - 1);
+                on_progress(
+                    existing_len,
+                    meta.total_bytes,
+                    &format!("服务器暂时繁忙 (HTTP {status})，{wait_secs}s 后重试 ({attempt}/{MAX_TRANSIENT_RETRIES})..."),
+                );
+                tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                continue;
+            }
+            return Err(format_download_failure(&remote_mod.source, &err_msg, existing_len));
+        }
+
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_lowercase();
+        if ct.contains("text/html") {
+            return Err(
+                "站点返回了网页而非压缩包（可能需要先在系统浏览器完成登录或验证）".to_string(),
+            );
+        }
+
+        let resp_etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let resp_last_mod = resp
+            .headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let (append_mode, start_offset, total) = if status == 206 {
+            let cr = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range);
+            let start_ok = existing_len > 0 && cr.and_then(|c| c.start) == Some(existing_len);
+            let tot = cr
+                .and_then(|c| c.total)
+                .or_else(|| resp.content_length().map(|cl| existing_len.saturating_add(cl)))
+                .unwrap_or(meta.total_bytes);
+            let size_ok = meta.total_bytes == 0 || tot == 0 || tot == meta.total_bytes;
+            let etag_ok = match (&meta.etag, &resp_etag) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+            let lm_ok = match (&meta.last_modified, &resp_last_mod) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+
+            if start_ok && size_ok && etag_ok && lm_ok {
+                (true, existing_len, tot)
+            } else {
+                // Mismatched range, changed remote file validator/size, or unexpected 206 on byte 0:
+                // reset local partial cleanly and restart from byte 0 to prevent archive corruption.
+                let _ = std::fs::remove_file(&part_path);
+                let _ = std::fs::remove_file(&meta_path);
+                meta = PartialDownloadMeta::default();
+                if attempt < MAX_TRANSIENT_RETRIES {
+                    attempt += 1;
+                    continue;
+                }
+                return Err("远端文件已变更或断点区间不匹配，已重置分片，请重试下载".to_string());
+            }
+        } else {
+            // 200 OK (fresh download, server lacks Range support, or remote file changed):
+            // truncate cleanly and write from byte 0.
+            let tot = resp.content_length().unwrap_or(0);
+            (false, 0u64, tot)
+        };
+
+        // Preserve original filename (including `.7z`/`.rar` extension) on resumed 206 responses
+        // where CDN replies may omit Content-Disposition.
+        let filename = if append_mode && !meta.filename.is_empty() {
+            meta.filename.clone()
+        } else {
+            infer_filename(&resp, raw_download_url, &remote_mod.name)
+        };
+
+        meta = PartialDownloadMeta {
+            filename: filename.clone(),
+            etag: resp_etag.or(meta.etag),
+            last_modified: resp_last_mod.or(meta.last_modified),
+            total_bytes: total,
+            updated_at: now_unix_secs(),
+        };
+        save_partial_meta(&meta_path, &meta);
+
+        let mut downloaded = start_offset;
+        let mut last_emit = Instant::now();
+        let start_msg = if append_mode {
+            format!("断点续传中：{filename}")
+        } else {
+            format!("下载中：{filename}")
+        };
+        on_progress(downloaded, total, &start_msg);
+
+        let stream_res: Result<(), String> = async {
+            let mut out = if append_mode {
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&part_path)
+                    .map_err(|e| e.to_string())?
+            } else {
+                std::fs::File::create(&part_path).map_err(|e| e.to_string())?
+            };
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk_res) = stream.next().await {
+                let chunk = chunk_res.map_err(|e| e.to_string())?;
+                out.write_all(&chunk).map_err(|e| e.to_string())?;
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                if last_emit.elapsed() >= Duration::from_millis(80)
+                    || (total > 0 && downloaded >= total)
+                {
+                    last_emit = Instant::now();
+                    on_progress(downloaded, total, &format!("下载中：{filename}"));
+                }
+            }
+            out.flush().map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        .await;
+
+        meta.updated_at = now_unix_secs();
+        save_partial_meta(&meta_path, &meta);
+
+        // Reset transient retry budget whenever forward byte progress was made.
+        if downloaded > start_offset {
+            attempt = 0;
+        }
+
+        match stream_res {
+            Ok(()) => {
+                if total > 0 && downloaded > total {
+                    // Server delivered more bytes than expected total -> reset corrupt part.
+                    let _ = std::fs::remove_file(&part_path);
+                    let _ = std::fs::remove_file(&meta_path);
+                    return Err(format!(
+                        "下载校验失败：接收字节 ({downloaded}) 超过预期总大小 ({total})，已清理分片，请重试"
+                    ));
+                }
+                if total > 0 && downloaded < total {
+                    // Server closed TCP early without sending remaining bytes
+                    if attempt < MAX_TRANSIENT_RETRIES {
+                        attempt += 1;
+                        let wait_secs = 1u64 << (attempt - 1);
+                        on_progress(
+                            downloaded,
+                            total,
+                            &format!("下载流提前断开，{wait_secs}s 后自动断点续传 ({attempt}/{MAX_TRANSIENT_RETRIES})..."),
+                        );
+                        tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                        continue;
+                    }
+                    return Err(format_download_failure(
+                        &remote_mod.source,
+                        &format!("下载未完成（已接收 {downloaded} / {total} 字节）"),
+                        downloaded,
+                    ));
+                }
+                return finalize_partial_file(
+                    paths,
+                    &part_path,
+                    &meta_path,
+                    &filename,
+                    &mut on_progress,
+                );
+            }
+            Err(err) => {
+                // Keep `.part` + `.part.json` intact and retry automatically with Range!
+                if attempt < MAX_TRANSIENT_RETRIES {
+                    attempt += 1;
+                    let wait_secs = 1u64 << (attempt - 1);
+                    on_progress(
+                        downloaded,
+                        total,
+                        &format!("传输中断，{wait_secs}s 后自动断点续传 ({attempt}/{MAX_TRANSIENT_RETRIES})..."),
+                    );
+                    tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                    continue;
+                }
+                return Err(format_download_failure(&remote_mod.source, &err, downloaded));
+            }
+        }
+    }
+}
+
+fn finalize_partial_file<F>(
+    paths: &AppPaths,
+    part_path: &Path,
+    meta_path: &Path,
+    filename: &str,
+    on_progress: &mut F,
+) -> Result<(PathBuf, String), String>
+where
+    F: FnMut(u64, u64, &str),
+{
+    let dl_name = format!("{}_{}", Uuid::new_v4().simple(), filename);
+    let final_dest = paths.downloads_dir().join(dl_name);
+    std::fs::rename(part_path, &final_dest)
+        .map_err(|e| format!("封装已下载压缩包失败：{e}"))?;
+    let _ = std::fs::remove_file(meta_path);
     on_progress(1, 1, "下载完成，正在解压并复制到本地 Mod 库...");
-    Ok((dest, filename))
+    Ok((final_dest, filename.to_string()))
+}
+
+fn format_download_failure(source: &str, raw_err: &str, saved_bytes: u64) -> String {
+    if saved_bytes > 0 {
+        if source == "nexus" {
+            format!(
+                "{raw_err}（已保留本地断点分片，恢复网络/代理后点「继续下载」，若链接过期则重点一次 Slow Download 即可自动续传）"
+            )
+        } else {
+            format!("{raw_err}（已保留本地断点分片，恢复网络/代理后点击「继续下载」即可断点续传）")
+        }
+    } else {
+        raw_err.to_string()
+    }
 }
 
 /// Phase 2: import an already downloaded archive into the local mod library and enrich its
@@ -1146,6 +1697,7 @@ where
         paths,
         download_url,
         remote_mod,
+        download_url,
         cookie_header,
         api_key_header,
         on_progress,

@@ -1,8 +1,19 @@
-import { CheckCircle2, Download, Trash2, XCircle } from "lucide-react";
+import { CheckCircle2, Download, RotateCw, Trash2, XCircle } from "lucide-react";
+import type { RemoteFile, RemoteMod } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
 import { useTranslation } from "react-i18next";
 import { EmptyState, PageHeaderTitle, PageShell } from "@/components/layout/PageShell";
 import { Badge, Button } from "@/components/ui/primitives";
+
+export type DownloadRetryPayload =
+  | { kind: "remote"; modItem: RemoteMod; file: RemoteFile }
+  | { kind: "nxm"; uri: string };
+
+export interface DownloadPartialKey {
+  source: string;
+  modId: string;
+  fileId: string;
+}
 
 export interface DownloadTaskItem {
   id: string;
@@ -12,16 +23,22 @@ export interface DownloadTaskItem {
   total: number;
   message: string;
   status: "running" | "done" | "error";
+  retryPayload?: DownloadRetryPayload;
+  partialKey?: DownloadPartialKey;
 }
 
 export function DownloadsPage({
   tasks,
   nxmRegistered,
   onClearCompleted,
+  onRetryTask,
+  onDiscardTask,
 }: {
   tasks: DownloadTaskItem[];
   nxmRegistered: boolean;
   onClearCompleted: () => void;
+  onRetryTask: (task: DownloadTaskItem) => void;
+  onDiscardTask: (task: DownloadTaskItem) => void;
 }) {
   const { t } = useTranslation();
 
@@ -106,9 +123,11 @@ export function DownloadsPage({
                     )}
                   </div>
 
-                  <div className="mt-2 flex items-center justify-between text-xs text-[var(--text-secondary)]">
-                    <span className="truncate">{task.message}</span>
-                    {task.status === "running" && task.current > 0 && (
+                  <div className="mt-2 flex items-start justify-between gap-3 text-xs text-[var(--text-secondary)]">
+                    <span className="min-w-0 flex-1 break-words leading-relaxed">
+                      {task.message}
+                    </span>
+                    {task.current > 0 && task.status !== "done" && (
                       <span className="shrink-0 font-mono-code text-[11px] tabular-nums">
                         {task.total > 0
                           ? `${formatBytes(task.current)} / ${formatBytes(task.total)}`
@@ -116,6 +135,29 @@ export function DownloadsPage({
                       </span>
                     )}
                   </div>
+
+                  {task.status === "error" && (task.retryPayload || task.partialKey) && (
+                    <div className="mt-3 flex items-center justify-end gap-2 border-t border-[var(--border-hairline)] pt-2.5">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => onDiscardTask(task)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        {t("downloads.discard")}
+                      </Button>
+                      {task.retryPayload && (
+                        <Button
+                          size="sm"
+                          variant="accent"
+                          onClick={() => onRetryTask(task)}
+                        >
+                          <RotateCw className="h-3.5 w-3.5" />
+                          {task.current > 0 ? t("downloads.resume") : t("downloads.retry")}
+                        </Button>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}

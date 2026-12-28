@@ -119,6 +119,74 @@ impl AppPaths {
         std::fs::create_dir_all(self.cover_cache_dir())?;
         Ok(())
     }
+
+    /// Sweep orphaned `temp/extract_*` & `temp/stage_*` directories older than `extract_max_age`
+    /// and stale partial/orphaned download files in `temp/downloads` older than `partial_max_age`.
+    /// Returns `(removed_dirs, removed_files)`.
+    pub fn sweep_stale_temp(
+        &self,
+        extract_max_age: std::time::Duration,
+        partial_max_age: std::time::Duration,
+    ) -> (usize, usize) {
+        let now = std::time::SystemTime::now();
+        let mut removed_dirs = 0usize;
+        let mut removed_files = 0usize;
+
+        if let Ok(rd) = std::fs::read_dir(self.temp_dir()) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !(name.starts_with("extract_") || name.starts_with("stage_")) {
+                    continue;
+                }
+                let age = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .unwrap_or_default();
+                if age >= extract_max_age && std::fs::remove_dir_all(&path).is_ok() {
+                    removed_dirs += 1;
+                }
+            }
+        }
+
+        if let Ok(rd) = std::fs::read_dir(self.downloads_dir()) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let key_opt = name
+                    .strip_suffix(".part.json")
+                    .or_else(|| name.strip_suffix(".part"));
+                if let Some(key) = key_opt {
+                    if crate::core::marketplace::is_partial_key_active(key) {
+                        continue;
+                    }
+                }
+                let age = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .unwrap_or_default();
+                if age >= partial_max_age && std::fs::remove_file(&path).is_ok() {
+                    removed_files += 1;
+                }
+            }
+        }
+
+        (removed_dirs, removed_files)
+    }
 }
 
 /// Auto-discover local Steam library roots via Windows Registry + `libraryfolders.vdf`.
