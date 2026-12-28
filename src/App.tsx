@@ -28,6 +28,8 @@ import { Toaster, toast } from "sonner";
 import {
   api,
   type DownloadProgressEvent,
+  type DuplicateImportAction,
+  type ImportConflictItem,
   type LibrarySnapshot,
   type ModGroup,
   type ModMeta,
@@ -51,6 +53,7 @@ import { CommandPalette } from "@/components/CommandPalette";
 import { ProfilesModal } from "@/components/ProfilesModal";
 import { CrashBisectModal } from "@/components/CrashBisectModal";
 import { ExportModsModal } from "@/components/ExportModsModal";
+import { ImportConflictModal } from "@/components/ImportConflictModal";
 import { LibraryPage } from "@/pages/LibraryPage";
 import {
   MarketplacePage,
@@ -80,6 +83,10 @@ export function App() {
   const [profilesOpen, setProfilesOpen] = useState(false);
   const [bisectOpen, setBisectOpen] = useState(false);
   const [exportModsTarget, setExportModsTarget] = useState<ModMeta[] | null>(null);
+  const [pendingImport, setPendingImport] = useState<{
+    paths: string[];
+    conflicts: ImportConflictItem[];
+  } | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -676,13 +683,40 @@ export function App() {
     });
   };
 
-  const handleImportPaths = async (paths: string[]) => {
+  const executeImportPaths = async (
+    paths: string[],
+    opts?: {
+      conflictActions?: Record<string, DuplicateImportAction>;
+      defaultAction?: DuplicateImportAction;
+    }
+  ) => {
     setBusy(true);
     try {
-      const [results, next] = await api.importLocalMods(paths);
-      applyMonotonicSnapshot(next);
+      const [results, next] = await api.importLocalMods(paths, opts);
+      applySnapshotAndRefresh(next);
+      const overwritten = results.filter((r) => r.updated_existing);
+      const added = results.length - overwritten.length;
       if (results.length === 1) {
-        toast.success(`已复制到本地 Mod 库：${results[0].mod_name}（${results[0].option_count} 个选项）`);
+        if (results[0].updated_existing) {
+          toast.success(
+            t("importConflict.toastOverwrittenSingle", { name: results[0].mod_name })
+          );
+        } else {
+          toast.success(
+            `已复制到本地 Mod 库：${results[0].mod_name}（${results[0].option_count} 个选项）`
+          );
+        }
+      } else if (overwritten.length > 0 && added === 0) {
+        toast.success(
+          t("importConflict.toastOverwrittenBatch", { count: overwritten.length })
+        );
+      } else if (overwritten.length > 0) {
+        toast.success(
+          t("importConflict.toastMixedBatch", {
+            added,
+            overwritten: overwritten.length,
+          })
+        );
       } else {
         toast.success(`已成功导入 ${results.length} 个 Mod 到本地库`);
       }
@@ -691,6 +725,42 @@ export function App() {
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleImportPaths = async (paths: string[]) => {
+    const policy = snap?.settings.duplicate_import_policy ?? "ask";
+    if (policy === "overwrite" || policy === "keep_both") {
+      await executeImportPaths(paths, { defaultAction: policy });
+      return;
+    }
+    try {
+      const conflicts = await api.checkImportConflicts(paths);
+      if (conflicts.length > 0) {
+        setPendingImport({ paths, conflicts });
+        return;
+      }
+    } catch {
+      // Pre-flight check is best-effort; proceed directly on transient failure
+    }
+    await executeImportPaths(paths, { defaultAction: "keep_both" });
+  };
+
+  const handleResolveImportConflicts = async (
+    actions: Record<string, DuplicateImportAction>,
+    rememberAsDefault: DuplicateImportAction | null
+  ) => {
+    const current = pendingImport;
+    setPendingImport(null);
+    if (!current) return;
+    if (rememberAsDefault) {
+      await handleDuplicatePolicyChange(rememberAsDefault);
+    }
+    // Always scope Overwrite strictly to conflicts reviewed in the modal; unreviewed items in
+    // this batch (e.g. bundles or non-zip files that didn't trigger preflight) stay KeepBoth.
+    await executeImportPaths(current.paths, {
+      conflictActions: actions,
+      defaultAction: "keep_both",
+    });
   };
 
   const handleImportFiles = async () => {
@@ -860,6 +930,17 @@ export function App() {
       applyMonotonicSnapshot(next);
     } catch (e) {
       toast.error(`保存部署方式失败：${String(e)}`);
+    }
+  };
+
+  const handleDuplicatePolicyChange = async (
+    duplicateImportPolicy: "ask" | "overwrite" | "keep_both"
+  ) => {
+    try {
+      const next = await api.updateSettings({ duplicateImportPolicy });
+      applyMonotonicSnapshot(next);
+    } catch (e) {
+      toast.error(String(e));
     }
   };
 
@@ -1484,6 +1565,7 @@ export function App() {
                 onMaterialChange={(m) => void handleMaterialChange(m)}
                 onOpacityChange={(o) => void handleOpacityChange(o)}
                 onDeployModeChange={(m) => void handleDeployModeChange(m)}
+                onDuplicatePolicyChange={(p) => void handleDuplicatePolicyChange(p)}
                 onSelectGameDir={() => void handleSelectGameDir()}
                 onOpenDataDir={() =>
                   void api.openLocalDir(snap.status.base_dir).catch((e) => toast.error(String(e)))
@@ -1753,6 +1835,15 @@ export function App() {
         <ExportModsModal
           mods={exportModsTarget}
           onClose={() => setExportModsTarget(null)}
+        />
+
+        <ImportConflictModal
+          open={!!pendingImport}
+          conflicts={pendingImport?.conflicts ?? []}
+          onCancel={() => setPendingImport(null)}
+          onResolve={(actions, remember) =>
+            void handleResolveImportConflicts(actions, remember)
+          }
         />
 
         <Modal

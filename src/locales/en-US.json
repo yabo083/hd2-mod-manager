@@ -190,6 +190,11 @@
     "deployAuto": "Auto (NTFS Hardlink)",
     "deployHardlink": "Force Hardlink",
     "deployCopy": "Force Copy",
+    "dupPolicyTitle": "Duplicate Mod Import Policy",
+    "dupPolicyDesc": "When importing a same-name mod without a matching GUID, overwrite in place while preserving order, group & options",
+    "dupPolicyAsk": "Ask Every Time (Recommended)",
+    "dupPolicyOverwrite": "Auto-Overwrite Existing",
+    "dupPolicyKeepBoth": "Always Keep Both",
     "gameDirTitle": "Game data Directory",
     "gameDirUnset": "Helldivers 2 data directory not configured",
     "changeDir": "Browse",
@@ -302,5 +307,24 @@
     "profileUnlockAll": "Unlink Profile's Active Mods",
     "profileExportAll": "Batch Export Profile's Active Mods...",
     "profileDeleteAll": "Batch Delete Profile's Active Mods..."
+  },
+  "importConflict": {
+    "singleTitle": "Duplicate Mod Found",
+    "batchTitle": "{{count}} Duplicate Mods Found",
+    "subtitle": "A mod with the same name already exists in your library. Choose whether to overwrite or keep both.",
+    "safetyNote": "Overwrite replaces mod files transactionally (auto-rollback on error) while preserving enabled state, load order, group, lock group, and selected options.",
+    "listLabel": "{{count}} name conflicts",
+    "allOverwrite": "Overwrite All",
+    "allKeepBoth": "Keep All as Copies",
+    "existingMeta": "Installed · {{size}}",
+    "overwriteShort": "Overwrite",
+    "keepBothShort": "Keep Both",
+    "overwriteBtn": "Overwrite Existing",
+    "keepBothBtn": "Keep Both (Copy)",
+    "confirmBatchBtn": "Import with Selections",
+    "rememberDefault": "Remember this choice as default (changeable in Settings)",
+    "toastOverwrittenSingle": "Overwrote \"{{name}}\" in place (order, group & options preserved)",
+    "toastOverwrittenBatch": "Overwrote {{count}} mods in place (order, groups & options preserved)",
+    "toastMixedBatch": "Imported {{added}} new mods and overwrote {{overwritten}} existing mods"
   }
 }

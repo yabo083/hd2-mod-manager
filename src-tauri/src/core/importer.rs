@@ -4,6 +4,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -18,6 +19,35 @@ const IMAGE_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 pub const MAX_ARCHIVE_ENTRIES: usize = 4_096;
 pub const MAX_ARCHIVE_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_ARCHIVE_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_MANIFEST_INSPECT_BYTES: u64 = 512 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicateImportAction {
+    /// Overwrite an existing same-name Mod transactionally (preserving order/enabled/group/options).
+    Overwrite,
+    /// Keep both Mods by creating a new suffixed ID (`Name_2`, etc.).
+    KeepBoth,
+}
+
+impl DuplicateImportAction {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "overwrite" => Self::Overwrite,
+            _ => Self::KeepBoth,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportConflictItem {
+    pub source_path: String,
+    pub incoming_name: String,
+    pub existing_mod_id: String,
+    pub existing_mod_name: String,
+    pub existing_category: String,
+    pub existing_bytes: u64,
+}
 
 struct TempDirGuard {
     path: Option<PathBuf>,
@@ -152,14 +182,160 @@ pub fn import_mod(
     source_path: &Path,
     category: &str,
 ) -> Result<ImportResult, String> {
-    import_mod_with_limits(
+    import_mod_with_options(
+        paths,
+        source_path,
+        category,
+        DuplicateImportAction::KeepBoth,
+        None,
+    )
+}
+
+pub fn import_mod_with_options(
+    paths: &AppPaths,
+    source_path: &Path,
+    category: &str,
+    on_duplicate: DuplicateImportAction,
+    name_hint: Option<&str>,
+) -> Result<ImportResult, String> {
+    import_mod_with_limits_and_options(
         paths,
         source_path,
         category,
         MAX_ARCHIVE_ENTRIES,
         MAX_ARCHIVE_FILE_BYTES,
         MAX_ARCHIVE_TOTAL_BYTES,
+        on_duplicate,
+        name_hint,
     )
+}
+
+/// Fast read-only pre-flight check that inspects incoming folders and `.zip` manifests without
+/// extracting large `.patch_*` payloads, returning Mods that would collide by name (without
+/// matching GUID) against locally installed Mods.
+pub fn inspect_import_conflicts(
+    paths: &AppPaths,
+    source_paths: &[PathBuf],
+) -> Vec<ImportConflictItem> {
+    let mut conflicts = Vec::new();
+    for sp in source_paths {
+        if !sp.exists() {
+            continue;
+        }
+        let fallback_name = sp
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if fallback_name.trim().is_empty() {
+            continue;
+        }
+
+        let (is_bundle, manifest_val) = peek_source_manifest(sp);
+        if is_bundle {
+            continue;
+        }
+
+        let (guid, incoming_name, _, _, _, _) =
+            parse_manifest_meta(manifest_val.as_ref(), &fallback_name);
+
+        // Same-GUID updates are always unambiguous in-place upgrades (no prompt needed).
+        if !guid.is_empty() && repository::find_by_guid(paths, &guid).is_some() {
+            continue;
+        }
+
+        if let Some(existing) = repository::find_by_name(paths, &incoming_name) {
+            conflicts.push(ImportConflictItem {
+                source_path: sp.to_string_lossy().to_string(),
+                incoming_name,
+                existing_mod_id: existing.id,
+                existing_mod_name: existing.name,
+                existing_category: existing.category,
+                existing_bytes: existing.total_bytes,
+            });
+        }
+    }
+    conflicts
+}
+
+/// Peek `manifest.json` (and detect `hd2mm_bundle.json`) from a folder or `.zip` without
+/// extracting payload files. Returns `(is_bundle, manifest_json)`.
+fn peek_source_manifest(source: &Path) -> (bool, Option<serde_json::Value>) {
+    if source.is_dir() {
+        let root = unwrap_single_folder(source);
+        if root.join(crate::core::exporter::BUNDLE_MANIFEST_FILE).is_file() {
+            return (true, None);
+        }
+        return (false, load_manifest(&root));
+    }
+
+    let ext = source
+        .extension()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "zip" {
+        return (false, None);
+    }
+
+    let Ok(file) = File::open(source) else {
+        return (false, None);
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return (false, None);
+    };
+
+    let mut best_manifest_idx: Option<(usize, usize)> = None; // (depth, entry_index)
+    for i in 0..archive.len().min(MAX_ARCHIVE_ENTRIES) {
+        let Ok(entry) = archive.by_index(i) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let norm = entry.name().replace('\\', "/");
+        let trimmed = norm.trim_matches('/');
+        if trimmed.starts_with("__MACOSX/") {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        let Some(fname) = parts.last() else {
+            continue;
+        };
+        if fname.eq_ignore_ascii_case(crate::core::exporter::BUNDLE_MANIFEST_FILE)
+            && parts.len() <= 2
+        {
+            return (true, None);
+        }
+        if fname.eq_ignore_ascii_case("manifest.json") && parts.len() <= 5 {
+            let depth = parts.len();
+            if best_manifest_idx.map(|(d, _)| depth < d).unwrap_or(true) {
+                best_manifest_idx = Some((depth, i));
+            }
+        }
+    }
+
+    let Some((_, idx)) = best_manifest_idx else {
+        return (false, None);
+    };
+    let Ok(entry) = archive.by_index(idx) else {
+        return (false, None);
+    };
+    if entry.size() > MAX_MANIFEST_INSPECT_BYTES {
+        return (false, None);
+    }
+    let mut raw = Vec::new();
+    if entry
+        .take(MAX_MANIFEST_INSPECT_BYTES + 1)
+        .read_to_end(&mut raw)
+        .is_err()
+        || raw.len() as u64 > MAX_MANIFEST_INSPECT_BYTES
+    {
+        return (false, None);
+    }
+    let Ok(text) = String::from_utf8(raw) else {
+        return (false, None);
+    };
+    let parsed = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')).ok();
+    (false, parsed)
 }
 
 /// Import either a standard single Mod archive/folder OR an HD2MM batch bundle archive/folder
@@ -168,6 +344,30 @@ pub fn import_mods_or_bundle(
     paths: &AppPaths,
     source_path: &Path,
     category: &str,
+) -> Result<Vec<ImportResult>, String> {
+    import_mods_or_bundle_with_policy(
+        paths,
+        source_path,
+        category,
+        DuplicateImportAction::KeepBoth,
+    )
+}
+
+pub fn import_mods_or_bundle_with_policy(
+    paths: &AppPaths,
+    source_path: &Path,
+    category: &str,
+    on_duplicate: DuplicateImportAction,
+) -> Result<Vec<ImportResult>, String> {
+    import_mods_or_bundle_with_exclusions(paths, source_path, category, on_duplicate, None)
+}
+
+pub fn import_mods_or_bundle_with_exclusions(
+    paths: &AppPaths,
+    source_path: &Path,
+    category: &str,
+    on_duplicate: DuplicateImportAction,
+    exclude_overwrite_ids: Option<&std::collections::HashSet<String>>,
 ) -> Result<Vec<ImportResult>, String> {
     if !source_path.exists() {
         return Err(format!("导入源不存在：{}", source_path.display()));
@@ -229,47 +429,76 @@ pub fn import_mods_or_bundle(
             } else {
                 entry.category.as_str()
             };
-            results.push(import_mod(paths, &mod_src, cat)?);
+            results.push(import_mod_from_extracted(
+                paths,
+                &mod_src,
+                &mod_src,
+                cat,
+                on_duplicate,
+                None,
+                exclude_overwrite_ids,
+            )?);
         }
         return Ok(results);
     }
 
     // Standard single Mod (reuse already-extracted `work_root` when archive, or `source_path`
     // for original fallback filename stem).
-    if source_path.is_dir() {
-        Ok(vec![import_mod(paths, source_path, category)?])
-    } else {
-        Ok(vec![import_mod_from_extracted(
-            paths,
-            source_path,
-            &work_root,
-            category,
-        )?])
-    }
+    Ok(vec![import_mod_from_extracted(
+        paths,
+        source_path,
+        &work_root,
+        category,
+        on_duplicate,
+        None,
+        exclude_overwrite_ids,
+    )?])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn import_mod_from_extracted(
     paths: &AppPaths,
     source_path: &Path,
     work_root: &Path,
     category: &str,
+    on_duplicate: DuplicateImportAction,
+    name_hint: Option<&str>,
+    exclude_overwrite_ids: Option<&std::collections::HashSet<String>>,
 ) -> Result<ImportResult, String> {
     let manifest_val = load_manifest(work_root);
-    let fallback_name = source_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
+    let fallback_name = name_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            source_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+        })
         .unwrap_or_else(|| "未命名Mod".to_string());
 
-    let (guid, raw_name, author, description, link, manifest_icon) =
+    let (mut guid, raw_name, mut author, mut description, mut link, manifest_icon) =
         parse_manifest_meta(manifest_val.as_ref(), &fallback_name);
 
     let existing = if !guid.is_empty() {
         repository::find_by_guid(paths, &guid)
     } else {
         None
-    };
+    }
+    .or_else(|| {
+        if on_duplicate == DuplicateImportAction::Overwrite {
+            repository::find_by_name(paths, &raw_name).filter(|m| {
+                // Never let two identically-named files in the SAME batch silently overwrite each other
+                exclude_overwrite_ids
+                    .map(|ex| !ex.contains(&m.id))
+                    .unwrap_or(true)
+            })
+        } else {
+            None
+        }
+    });
 
-    let (mod_id, mod_dir, old_groups, updated_existing, order, enabled, final_category) =
+    let (mod_id, mod_dir, old_groups, old_preview, updated_existing, order, enabled, final_category) =
         if let Some(ex) = existing {
             let valid_id = safety::validate_mod_id(&ex.id)?.to_string();
             let dir = safety::resolve_within(&paths.mods_dir(), &valid_id)?;
@@ -279,7 +508,21 @@ fn import_mod_from_extracted(
             } else {
                 ex.category.clone()
             };
-            (valid_id, dir, og, true, ex.order, ex.enabled, cat)
+            // Preserve existing metadata fields when the replacement archive omits them
+            // (e.g. overwriting a manifest-less `.patch_0` pack preserves user-edited author/link/desc).
+            if guid.is_empty() {
+                guid = ex.guid.clone();
+            }
+            if author.is_empty() {
+                author = ex.author.clone();
+            }
+            if description.is_empty() {
+                description = ex.description.clone();
+            }
+            if link.is_empty() {
+                link = ex.link.clone();
+            }
+            (valid_id, dir, og, ex.preview.clone(), true, ex.order, ex.enabled, cat)
         } else {
             let id = unique_mod_id(paths, &sanitize_name(&raw_name));
             safety::validate_mod_id(&id)?;
@@ -293,6 +536,7 @@ fn import_mod_from_extracted(
                 id,
                 dir,
                 Vec::new(),
+                None,
                 false,
                 max_order + 1,
                 false,
@@ -351,7 +595,12 @@ fn import_mod_from_extracted(
         restore_option_selection(&mut groups, &old_groups);
     }
     copy_option_images(&stage_path, work_root, &mut groups);
-    let preview_rel = copy_preview(&stage_path, work_root, &manifest_icon);
+    let mut preview_rel = copy_preview(&stage_path, work_root, &manifest_icon);
+    let stage_imgs = stage_path.join("images");
+    let preserve_existing_images = updated_existing && !stage_imgs.exists();
+    if preserve_existing_images && preview_rel.is_none() {
+        preview_rel = old_preview;
+    }
     let opt_count = options::count_choices(&groups);
 
     let meta = ModMeta {
@@ -394,10 +643,16 @@ fn import_mod_from_extracted(
             mod_dir.join("payloads"),
             mod_dir.join(format!("payloads.bak.{swap_token}")),
         )?;
-        let images_guard = SwapRollbackGuard::begin(
-            mod_dir.join("images"),
-            mod_dir.join(format!("images.bak.{swap_token}")),
-        )?;
+        // Only swap/replace `images/` when the incoming archive actually shipped replacement images;
+        // otherwise preserve the existing cover & option thumbnails intact!
+        let images_guard = if preserve_existing_images {
+            None
+        } else {
+            Some(SwapRollbackGuard::begin(
+                mod_dir.join("images"),
+                mod_dir.join(format!("images.bak.{swap_token}")),
+            )?)
+        };
 
         let new_payloads = stage_path.join("payloads");
         if new_payloads.exists()
@@ -405,8 +660,10 @@ fn import_mod_from_extracted(
         {
             copy_dir_tree(&new_payloads, &mod_dir.join("payloads"))?;
         }
-        let stage_imgs = stage_path.join("images");
-        if stage_imgs.exists() && std::fs::rename(&stage_imgs, mod_dir.join("images")).is_err() {
+        if !preserve_existing_images
+            && stage_imgs.exists()
+            && std::fs::rename(&stage_imgs, mod_dir.join("images")).is_err()
+        {
             copy_dir_tree(&stage_imgs, &mod_dir.join("images"))?;
         }
 
@@ -414,7 +671,9 @@ fn import_mod_from_extracted(
         repository::save_meta(&meta)?;
 
         payloads_guard.commit();
-        images_guard.commit();
+        if let Some(ig) = images_guard {
+            ig.commit();
+        }
     }
 
     Ok(ImportResult {
@@ -433,6 +692,29 @@ pub fn import_mod_with_limits(
     max_file_bytes: u64,
     max_total_bytes: u64,
 ) -> Result<ImportResult, String> {
+    import_mod_with_limits_and_options(
+        paths,
+        source_path,
+        category,
+        max_entries,
+        max_file_bytes,
+        max_total_bytes,
+        DuplicateImportAction::KeepBoth,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_mod_with_limits_and_options(
+    paths: &AppPaths,
+    source_path: &Path,
+    category: &str,
+    max_entries: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+    on_duplicate: DuplicateImportAction,
+    name_hint: Option<&str>,
+) -> Result<ImportResult, String> {
     if !source_path.exists() {
         return Err(format!("导入源不存在：{}", source_path.display()));
     }
@@ -447,7 +729,15 @@ pub fn import_mod_with_limits(
     )?;
 
     let work_root = unwrap_single_folder(&work_raw);
-    import_mod_from_extracted(paths, source_path, &work_root, category)
+    import_mod_from_extracted(
+        paths,
+        source_path,
+        &work_root,
+        category,
+        on_duplicate,
+        name_hint,
+        None,
+    )
 }
 
 fn copy_dir_tree(src: &Path, dst: &Path) -> Result<(), String> {

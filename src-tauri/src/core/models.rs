@@ -79,6 +79,8 @@ pub struct AppSettings {
     pub accent_color: String,
     #[serde(default = "default_language")]
     pub language: String,
+    #[serde(default = "default_duplicate_import_policy")]
+    pub duplicate_import_policy: String,
     #[serde(default = "default_width")]
     pub window_width: u32,
     #[serde(default = "default_height")]
@@ -106,6 +108,9 @@ fn default_accent_color() -> String {
 fn default_language() -> String {
     "system".to_string()
 }
+fn default_duplicate_import_policy() -> String {
+    "ask".to_string()
+}
 fn default_width() -> u32 {
     1340
 }
@@ -123,6 +128,7 @@ impl Default for AppSettings {
             library_view: default_library_view(),
             accent_color: default_accent_color(),
             language: default_language(),
+            duplicate_import_policy: default_duplicate_import_policy(),
             window_width: default_width(),
             window_height: default_height(),
         }

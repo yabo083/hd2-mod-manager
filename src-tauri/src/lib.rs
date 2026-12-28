@@ -17,7 +17,7 @@ use crate::core::exporter::{self, ExportOutputMode, ExportPayloadMode, ExportRes
 use crate::core::favorites;
 use crate::core::groups::{self, ModGroup};
 use crate::core::image_cache::ImageCacheService;
-use crate::core::importer;
+use crate::core::importer::{self, DuplicateImportAction, ImportConflictItem};
 use crate::core::locks;
 use crate::core::marketplace::{self, NexusSearchQuery, RemoteFile, RemoteMod, SearchPage};
 use crate::core::models::{
@@ -472,14 +472,50 @@ async fn purge_mods(state: State<'_, AppState>) -> Result<(PurgeResult, LibraryS
 }
 
 #[tauri::command]
+async fn check_import_conflicts(
+    state: State<'_, AppState>,
+    source_paths: Vec<String>,
+) -> Result<Vec<ImportConflictItem>, String> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        let srcs: Vec<PathBuf> = source_paths.into_iter().map(PathBuf::from).collect();
+        importer::inspect_import_conflicts(&paths, &srcs)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn import_local_mods(
     state: State<'_, AppState>,
     source_paths: Vec<String>,
+    conflict_actions: Option<HashMap<String, String>>,
+    default_action: Option<String>,
 ) -> Result<(Vec<ImportResult>, LibrarySnapshot), String> {
     let results = with_write_lock_blocking(&state, move |paths| {
+        let saved_policy = config::load_settings(&paths).duplicate_import_policy;
+        let fallback_raw = default_action.as_deref().unwrap_or(&saved_policy);
+        let fallback_action = DuplicateImportAction::parse(fallback_raw);
+        let overrides = conflict_actions.unwrap_or_default();
+
         let mut out = Vec::new();
+        let mut batch_touched_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for sp in source_paths {
-            let batch = importer::import_mods_or_bundle(&paths, &PathBuf::from(sp), "")?;
+            let action = overrides
+                .get(&sp)
+                .map(|v| DuplicateImportAction::parse(v))
+                .unwrap_or(fallback_action);
+            let batch = importer::import_mods_or_bundle_with_exclusions(
+                &paths,
+                &PathBuf::from(&sp),
+                "",
+                action,
+                Some(&batch_touched_ids),
+            )?;
+            for r in &batch {
+                batch_touched_ids.insert(r.mod_id.clone());
+            }
             out.extend(batch);
         }
         Ok(out)
@@ -559,6 +595,7 @@ async fn update_settings(
     library_view: Option<String>,
     accent_color: Option<String>,
     language: Option<String>,
+    duplicate_import_policy: Option<String>,
 ) -> Result<LibrarySnapshot, String> {
     let valid_theme = theme.filter(|t| matches!(t.as_str(), "system" | "dark" | "light"));
     let valid_deploy_mode =
@@ -571,6 +608,8 @@ async fn update_settings(
         .as_deref()
         .and_then(config::normalize_hex_color);
     let valid_language = language.filter(|l| matches!(l.as_str(), "system" | "zh-CN" | "en-US"));
+    let valid_dup_policy = duplicate_import_policy
+        .filter(|p| matches!(p.as_str(), "ask" | "overwrite" | "keep_both"));
 
     // Clone the sanitised payload into the blocking task so the YAML write stays off the
     // async runtime thread; the window material/theme apply happens back on the async side.
@@ -581,6 +620,7 @@ async fn update_settings(
         let valid_library_view = valid_library_view.clone();
         let valid_accent = valid_accent.clone();
         let valid_language = valid_language.clone();
+        let valid_dup_policy = valid_dup_policy.clone();
         with_write_lock_async(&state, move |paths| {
             // Apply ONLY the requested partial fields onto fresh disk state so concurrent
             // partial updates (e.g. debounced opacity + theme toggle) never clobber each other.
@@ -605,6 +645,9 @@ async fn update_settings(
             }
             if let Some(ref lang) = valid_language {
                 fresh.language = lang.clone();
+            }
+            if let Some(ref dp) = valid_dup_policy {
+                fresh.duplicate_import_policy = dp.clone();
             }
             config::save_settings(paths, &fresh)?;
             Ok(fresh)
@@ -1350,6 +1393,7 @@ pub fn run() {
             sync_load_order_by_groups,
             deploy_mods,
             purge_mods,
+            check_import_conflicts,
             import_local_mods,
             export_mods,
             set_install_dir,
@@ -3208,5 +3252,152 @@ mod tests {
         std::fs::write(p2.groups_file(), "{corrupt json").unwrap();
         assert!(groups::create_group(&p2, "ShouldFail", "#6b9bb5").is_err());
         assert!(p2.groups_file().with_extension("json.bak").is_file());
+    }
+
+    #[test]
+    fn test_same_name_overwrite_conflict_detection_and_metadata_preservation() {
+        use std::io::Write;
+
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        paths.ensure_runtime_dirs().unwrap();
+
+        // 1. Import initial bare `.patch_0` zip (NO manifest.json, NO GUID)
+        let v1_zip = tmp.path().join("CustomRifle.zip");
+        {
+            let f = std::fs::File::create(&v1_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("9ba626afa44a3aa3.patch_0", opts).unwrap();
+            zw.write_all(b"V1_PATCH").unwrap();
+            zw.finish().unwrap();
+        }
+        let imp1 = importer::import_mod(&paths, &v1_zip, "武器外观").unwrap();
+        assert_eq!(imp1.mod_id, "CustomRifle");
+        assert!(!imp1.updated_existing);
+
+        // User enables it, adds a cover image, edits author/link/description, and assigns a category
+        let mut m = repository::get_mod(&paths, &imp1.mod_id).unwrap();
+        let img_dir = PathBuf::from(&m.mod_dir).join("images");
+        std::fs::create_dir_all(&img_dir).unwrap();
+        std::fs::write(img_dir.join("preview.png"), b"EXISTING_COVER_PNG").unwrap();
+        m.preview = Some("images/preview.png".into());
+        m.enabled = true;
+        m.order = 5;
+        m.author = "ModAuthor".into();
+        m.link = "https://example.com/rifle".into();
+        m.description = "User note".into();
+        repository::save_meta(&m).unwrap();
+
+        // 2. Prepare a v2 zip with the SAME name (still no GUID)
+        let v2_dir = tmp.path().join("v2_src");
+        std::fs::create_dir_all(&v2_dir).unwrap();
+        let v2_zip = v2_dir.join("CustomRifle.zip");
+        {
+            let f = std::fs::File::create(&v2_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("9ba626afa44a3aa3.patch_0", opts).unwrap();
+            zw.write_all(b"V2_PATCH_UPDATED").unwrap();
+            zw.finish().unwrap();
+        }
+
+        // Pre-flight conflict check detects the same-name collision without extracting
+        let conflicts = importer::inspect_import_conflicts(&paths, std::slice::from_ref(&v2_zip));
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].existing_mod_id, "CustomRifle");
+
+        // 3. Overwrite mode replaces payload transactionally while preserving enabled/order/category/meta!
+        let imp2 = importer::import_mod_with_options(
+            &paths,
+            &v2_zip,
+            "",
+            DuplicateImportAction::Overwrite,
+            None,
+        )
+        .unwrap();
+        assert_eq!(imp2.mod_id, "CustomRifle");
+        assert!(imp2.updated_existing);
+        assert_eq!(repository::list_mods(&paths).len(), 1);
+
+        let updated = repository::get_mod(&paths, "CustomRifle").unwrap();
+        assert!(updated.enabled, "enabled state must be preserved on same-name overwrite");
+        assert_eq!(updated.order, 5, "load order must be preserved");
+        assert_eq!(updated.category, "武器外观", "category must be preserved");
+        assert_eq!(updated.author, "ModAuthor", "author must be preserved");
+        assert_eq!(updated.link, "https://example.com/rifle", "link must be preserved");
+        assert_eq!(updated.description, "User note", "description must be preserved");
+        assert_eq!(
+            updated.preview.as_deref(),
+            Some("images/preview.png"),
+            "existing cover image must survive overwrite when replacement ships none"
+        );
+        assert_eq!(
+            std::fs::read(PathBuf::from(&updated.mod_dir).join("images").join("preview.png")).unwrap(),
+            b"EXISTING_COVER_PNG"
+        );
+        let roots = options::selected_payload_roots(&paths, "CustomRifle");
+        assert_eq!(
+            std::fs::read(roots[0].join("9ba626afa44a3aa3.patch_0")).unwrap(),
+            b"V2_PATCH_UPDATED"
+        );
+
+        // 4. Failed same-name overwrite (empty zip) leaves existing V2 payload 100% intact
+        let bad_zip = tmp.path().join("bad_src").join("CustomRifle.zip");
+        std::fs::create_dir_all(bad_zip.parent().unwrap()).unwrap();
+        {
+            let f = std::fs::File::create(&bad_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("README.txt", opts).unwrap();
+            zw.write_all(b"no patches").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(importer::import_mod_with_options(
+            &paths,
+            &bad_zip,
+            "",
+            DuplicateImportAction::Overwrite,
+            None,
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read(roots[0].join("9ba626afa44a3aa3.patch_0")).unwrap(),
+            b"V2_PATCH_UPDATED"
+        );
+
+        // 5. KeepBoth mode creates a distinct `CustomRifle_2` copy without touching original
+        let imp3 = importer::import_mod_with_options(
+            &paths,
+            &v2_zip,
+            "",
+            DuplicateImportAction::KeepBoth,
+            None,
+        )
+        .unwrap();
+        assert_eq!(imp3.mod_id, "CustomRifle_2");
+        assert!(!imp3.updated_existing);
+        assert_eq!(repository::list_mods(&paths).len(), 2);
+
+        // 6. Batch exclusion guard prevents two same-name files in one drop from overwriting each other
+        let mut batch_touched = std::collections::HashSet::new();
+        batch_touched.insert("CustomRifle".to_string());
+        let imp4 = importer::import_mods_or_bundle_with_exclusions(
+            &paths,
+            &v2_zip,
+            "",
+            DuplicateImportAction::Overwrite,
+            Some(&batch_touched),
+        )
+        .unwrap();
+        assert_eq!(imp4[0].mod_id, "CustomRifle_3");
+        assert!(!imp4[0].updated_existing);
+
+        // 7. duplicate_import_policy persists cleanly in settings.yml
+        let mut s = config::load_settings(&paths);
+        assert_eq!(s.duplicate_import_policy, "ask");
+        s.duplicate_import_policy = "overwrite".into();
+        config::save_settings(&paths, &s).unwrap();
+        assert_eq!(config::load_settings(&paths).duplicate_import_policy, "overwrite");
     }
 }

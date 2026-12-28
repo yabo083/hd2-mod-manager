@@ -89,6 +89,25 @@ pub fn find_by_guid(paths: &AppPaths, guid: &str) -> Option<ModMeta> {
         .find(|m| !m.guid.trim().is_empty() && m.guid.trim().to_lowercase() == target)
 }
 
+/// Find an existing installed Mod matching `name` (case-insensitive exact display name first,
+/// falling back to case-insensitive sanitized folder ID).
+pub fn find_by_name(paths: &AppPaths, name: &str) -> Option<ModMeta> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mods = list_mods(paths);
+    if let Some(exact) = mods
+        .iter()
+        .find(|m| m.name.trim().eq_ignore_ascii_case(trimmed))
+    {
+        return Some(exact.clone());
+    }
+    let safe_id = sanitize_name(trimmed);
+    mods.into_iter()
+        .find(|m| m.id.eq_ignore_ascii_case(&safe_id))
+}
+
 pub fn save_meta(mod_meta: &ModMeta) -> Result<(), String> {
     let mod_dir = PathBuf::from(&mod_meta.mod_dir);
     std::fs::create_dir_all(&mod_dir).map_err(|e| e.to_string())?;

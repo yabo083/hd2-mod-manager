@@ -81,6 +81,12 @@ pub fn load_settings(paths: &AppPaths) -> AppSettings {
     if matches!(parsed.language.as_str(), "system" | "zh-CN" | "en-US") {
         settings.language = parsed.language;
     }
+    if matches!(
+        parsed.duplicate_import_policy.as_str(),
+        "ask" | "overwrite" | "keep_both"
+    ) {
+        settings.duplicate_import_policy = parsed.duplicate_import_policy;
+    }
     if parsed.window_width >= 800 && parsed.window_height >= 520 {
         settings.window_width = parsed.window_width;
         settings.window_height = parsed.window_height;

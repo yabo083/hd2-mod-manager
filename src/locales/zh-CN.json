@@ -190,6 +190,11 @@
     "deployAuto": "自动（同盘 NTFS 硬链接）",
     "deployHardlink": "强制硬链接",
     "deployCopy": "强制物理复制",
+    "dupPolicyTitle": "同名 Mod 导入策略",
+    "dupPolicyDesc": "拖入或下载不含 GUID 的同名 Mod 时，支持事务级原地覆盖更新（保留排序、分组与选项）",
+    "dupPolicyAsk": "每次询问（推荐）",
+    "dupPolicyOverwrite": "自动覆盖更新",
+    "dupPolicyKeepBoth": "总是保留副本",
     "gameDirTitle": "游戏 data 目录",
     "gameDirUnset": "未配置 Helldivers 2 data 目录",
     "changeDir": "更改目录",
@@ -302,5 +307,24 @@
     "profileUnlockAll": "解除方案已启用 Mod 联动",
     "profileExportAll": "批量导出方案已启用 Mod...",
     "profileDeleteAll": "批量删除方案已启用 Mod..."
+  },
+  "importConflict": {
+    "singleTitle": "发现同名 Mod",
+    "batchTitle": "发现 {{count}} 个同名 Mod",
+    "subtitle": "本地库中已存在同名 Mod，请选择直接覆盖更新或保留为副本。",
+    "safetyNote": "「覆盖更新」会事务性替换 Mod 文件（失败自动回滚不损旧包），并完整保留原有的启用状态、加载顺序、分组、联动锁定和差分选项勾选。",
+    "listLabel": "共 {{count}} 项同名冲突",
+    "allOverwrite": "全部覆盖",
+    "allKeepBoth": "全部保留副本",
+    "existingMeta": "本地现有包 · {{size}}",
+    "overwriteShort": "覆盖更新",
+    "keepBothShort": "保留副本",
+    "overwriteBtn": "覆盖替换旧版",
+    "keepBothBtn": "保留两者（副本）",
+    "confirmBatchBtn": "按以上策略导入",
+    "rememberDefault": "记住此选择为默认策略（可随时在设置中修改）",
+    "toastOverwrittenSingle": "已原地覆盖更新「{{name}}」（保留排序、分组与选项）",
+    "toastOverwrittenBatch": "已原地覆盖更新 {{count}} 个 Mod（保留原有排序、分组与选项）",
+    "toastMixedBatch": "已新增 {{added}} 个 Mod，原地覆盖更新 {{overwritten}} 个 Mod"
   }
 }

@@ -1656,7 +1656,15 @@ pub fn import_downloaded_archive(
     archive_path: &Path,
     remote_mod: &RemoteMod,
 ) -> Result<ImportResult, String> {
-    let imp_res = importer::import_mod(paths, archive_path, "");
+    let settings = crate::core::config::load_settings(paths);
+    let dup_action = importer::DuplicateImportAction::parse(&settings.duplicate_import_policy);
+    let name_hint = if remote_mod.name.trim().is_empty() {
+        None
+    } else {
+        Some(remote_mod.name.as_str())
+    };
+    let imp_res =
+        importer::import_mod_with_options(paths, archive_path, "", dup_action, name_hint);
     let _ = std::fs::remove_file(archive_path);
     let imp = imp_res?;
 

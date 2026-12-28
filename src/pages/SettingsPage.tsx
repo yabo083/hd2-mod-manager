@@ -14,6 +14,7 @@ import {
   LogOut,
   Palette,
   Pipette,
+  RefreshCw,
   SlidersHorizontal,
   Sparkles,
   Terminal,
@@ -78,6 +79,7 @@ export function SettingsPage({
   onMaterialChange,
   onOpacityChange,
   onDeployModeChange,
+  onDuplicatePolicyChange,
   onSelectGameDir,
   onOpenDataDir,
   onClearCache,
@@ -104,6 +106,7 @@ export function SettingsPage({
   onMaterialChange: (material: "mica" | "mica_alt" | "acrylic" | "solid") => void;
   onOpacityChange: (opacity: number) => void;
   onDeployModeChange: (mode: "auto" | "hardlink" | "copy") => void;
+  onDuplicatePolicyChange: (policy: "ask" | "overwrite" | "keep_both") => void;
   onSelectGameDir: () => void;
   onOpenDataDir: () => void;
   onClearCache: () => void;
@@ -396,6 +399,25 @@ export function SettingsPage({
                     { value: "auto", label: t("settings.deployAuto") },
                     { value: "hardlink", label: t("settings.deployHardlink") },
                     { value: "copy", label: t("settings.deployCopy") },
+                  ]}
+                  className="w-52"
+                />
+              }
+            />
+            <SettingRow
+              icon={<RefreshCw className="h-4 w-4" />}
+              title={t("settings.dupPolicyTitle")}
+              description={t("settings.dupPolicyDesc")}
+              right={
+                <Select
+                  value={settings.duplicate_import_policy ?? "ask"}
+                  onValueChange={(v) =>
+                    onDuplicatePolicyChange(v as "ask" | "overwrite" | "keep_both")
+                  }
+                  options={[
+                    { value: "ask", label: t("settings.dupPolicyAsk") },
+                    { value: "overwrite", label: t("settings.dupPolicyOverwrite") },
+                    { value: "keep_both", label: t("settings.dupPolicyKeepBoth") },
                   ]}
                   className="w-52"
                 />
