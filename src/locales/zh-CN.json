@@ -211,7 +211,12 @@
     "emptyDesc": "在「探索市场」选择 A 网 Mod 可直接应用内流式下载入库；N 网免费账号通过 nxm:// 授权页点 Slow Download 也会自动回到此处下载并入库。",
     "statusDone": "已入库",
     "statusError": "失败",
-    "statusRunning": "进行中"
+    "statusRunning": "进行中",
+    "resume": "继续下载",
+    "retry": "重试下载",
+    "resuming": "正在尝试断点续传...",
+    "discard": "清理残留",
+    "discarded": "已移除任务并清理未完成分片"
   },
   "common": {
     "cancel": "取消",

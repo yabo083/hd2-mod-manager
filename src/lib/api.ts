@@ -343,6 +343,11 @@ export const api = {
     nxmKey?: string | null;
     nxmExpires?: string | null;
   }) => invoke<[ImportResult, LibrarySnapshot]>("start_remote_download", params),
+  discardPartialDownload: (params: {
+    source: string;
+    modId: string;
+    fileId: string;
+  }) => invoke<boolean>("discard_partial_download", params),
   handleNxmUri: (uri: string, taskId: string) =>
     invoke<[ImportResult, LibrarySnapshot]>("handle_nxm_uri", { uri, taskId }),
   takePendingNxm: () => invoke<string[]>("take_pending_nxm"),

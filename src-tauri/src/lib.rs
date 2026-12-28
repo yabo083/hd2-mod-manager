@@ -953,12 +953,13 @@ async fn start_remote_download(
 
     let app_clone = app.clone();
     let tid = task_id.clone();
-    // Phase 1 (streaming download) runs WITHOUT the workspace write lock: the archive only
-    // lands in `temp/downloads/<uuid>_<name>`, so no workspace state is mutated.
+    // Phase 1 (streaming HTTP Range resumable download) runs WITHOUT the workspace write lock:
+    // partial bytes land in `temp/downloads/<key>.part`, so no workspace state is mutated.
     let download_res = marketplace::download_archive_to_temp(
         &state.paths,
         &dl_url,
         &mod_item,
+        &file.file_id,
         cookie.as_deref(),
         api_key.as_deref(),
         move |cur, tot, msg| {
@@ -1051,6 +1052,21 @@ async fn start_remote_download(
 }
 
 #[tauri::command]
+async fn discard_partial_download(
+    state: State<'_, AppState>,
+    source: String,
+    mod_id: String,
+    file_id: String,
+) -> Result<bool, String> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        marketplace::discard_partial_download(&paths, &source, &mod_id, &file_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn handle_nxm_uri(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1100,10 +1116,16 @@ pub fn run() {
     let _ = paths.ensure_runtime_dirs();
     let image_cache = Arc::new(ImageCacheService::default_at(paths.cover_cache_dir()));
 
-    // Startup background cache prune (keeps disk usage bounded <= 120MB & 14-day TTL)
+    // Startup background cache prune (<= 120MB & 14-day TTL) + orphan temp sweep
+    // (extract_*/stage_* older than 2h, stale .part downloads older than 7 days).
     let prune_cache = Arc::clone(&image_cache);
+    let sweep_paths = paths.clone();
     std::thread::spawn(move || {
         prune_cache.prune();
+        let _ = sweep_paths.sweep_stale_temp(
+            std::time::Duration::from_secs(2 * 3600),
+            std::time::Duration::from_secs(7 * 24 * 3600),
+        );
     });
 
     // Lossless `nxm://` handoff: the URI arriving as a CLI argument is queued BEFORE the
@@ -1210,6 +1232,7 @@ pub fn run() {
             cache_cover_image,
             clear_image_cache,
             start_remote_download,
+            discard_partial_download,
             handle_nxm_uri,
             take_pending_nxm,
         ])
@@ -2678,5 +2701,197 @@ mod tests {
         let err2 = importer::import_mod(&paths, &empty_zip, "").unwrap_err();
         assert!(err2.contains("空壳"), "unexpected error: {err2}");
         assert!(repository::list_mods(&paths).is_empty(), "must not leave empty shell mod dir");
+    }
+
+    #[test]
+    fn test_resumable_download_range_206_200_fallback_and_temp_sweeper() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomOrd};
+
+        // 1. Content-Range parser coverage
+        let cr = marketplace::parse_content_range("bytes 100-199/500").unwrap();
+        assert_eq!(cr.start, Some(100));
+        assert_eq!(cr.end, Some(199));
+        assert_eq!(cr.total, Some(500));
+        let cr416 = marketplace::parse_content_range("bytes */500").unwrap();
+        assert_eq!(cr416.start, None);
+        assert_eq!(cr416.total, Some(500));
+        assert!(marketplace::parse_content_range("bytes 200-100/500").is_none());
+
+        // Build a valid payload bytes buffer (a real small ZIP)
+        let payload = {
+            let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut cursor);
+                let opts = zip::write::SimpleFileOptions::default();
+                zw.start_file("9ba626afa44a3aa3.patch_0", opts).unwrap();
+                zw.write_all(&vec![b'H'; 4096]).unwrap();
+                zw.finish().unwrap();
+            }
+            cursor.into_inner()
+        };
+        let split_at = payload.len() / 2;
+
+        // 2. Local HTTP server that intentionally cuts off the first request mid-body, then
+        // honors `Range: bytes=<split_at>-` with `206 Partial Content` on the second request.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let payload_srv = payload.clone();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+        let server_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&req_buf[..n]).to_string();
+                let idx = req_count_srv.fetch_add(1, AtomOrd::SeqCst);
+
+                if idx == 0 {
+                    // Send Content-Length = full size, write only half, then close connection
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nContent-Disposition: attachment; filename=\"resumable.zip\"\r\nConnection: close\r\n\r\n",
+                        payload_srv.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes());
+                    let _ = sock.write_all(&payload_srv[..split_at]);
+                    let _ = sock.flush();
+                } else {
+                    let req_low = req_text.to_ascii_lowercase();
+                    let expected_range = format!("range: bytes={split_at}-");
+                    assert!(
+                        req_low.contains(&expected_range),
+                        "expected Range header in retry request, got:\n{req_text}"
+                    );
+                    assert!(
+                        req_low.contains("if-range: \"v1\""),
+                        "expected If-Range header in retry request, got:\n{req_text}"
+                    );
+                    assert!(
+                        req_low.contains("accept-encoding: identity"),
+                        "expected identity Accept-Encoding header, got:\n{req_text}"
+                    );
+                    // Intentionally omit Content-Disposition on 206 to verify saved filename preservation
+                    let rest = &payload_srv[split_at..];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                        rest.len(),
+                        split_at,
+                        payload_srv.len() - 1,
+                        payload_srv.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes());
+                    let _ = sock.write_all(rest);
+                    let _ = sock.flush();
+                }
+            }
+        });
+
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        paths.ensure_runtime_dirs().unwrap();
+        let remote_mod = marketplace::RemoteMod {
+            source: "nexus".into(),
+            remote_id: "2329".into(),
+            name: "Warhammer".into(),
+            author: String::new(),
+            summary: String::new(),
+            version: String::new(),
+            picture_url: String::new(),
+            cached_cover_path: None,
+            page_url: String::new(),
+            downloads: 0,
+            endorsements: 0,
+            updated_at: String::new(),
+            category: String::new(),
+            adult_content: false,
+        };
+        let url = url::Url::parse(&format!("http://127.0.0.1:{port}/resumable.zip")).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (final_archive, fname) = rt
+            .block_on(marketplace::download_archive_resumable_for_test(
+                &paths,
+                url,
+                &remote_mod,
+                "58013",
+                |_, _, _| {},
+            ))
+            .unwrap();
+        server_thread.join().unwrap();
+
+        assert_eq!(req_count.load(AtomOrd::SeqCst), 2);
+        assert_eq!(fname, "resumable.zip");
+        assert_eq!(std::fs::read(&final_archive).unwrap(), payload);
+        // The resumed ZIP imports cleanly
+        let imp = importer::import_mod(&paths, &final_archive, "").unwrap();
+        assert!(imp.mod_id.ends_with("_resumable"), "unexpected mod_id: {}", imp.mod_id);
+
+        // 2b. Server returning 200 OK instead of 206 truncates stale `.part` cleanly (no corruption)
+        let key2 = marketplace::partial_download_key("nexus", "2329", "99999");
+        std::fs::write(paths.downloads_dir().join(format!("{key2}.part")), b"STALE_PREFIX").unwrap();
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let payload_srv2 = payload.clone();
+        let srv2 = std::thread::spawn(move || {
+            let (mut sock, _) = listener2.accept().unwrap();
+            let mut req_buf = [0u8; 2048];
+            let _ = sock.read(&mut req_buf);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"fresh.zip\"\r\nConnection: close\r\n\r\n",
+                payload_srv2.len()
+            );
+            let _ = sock.write_all(hdr.as_bytes());
+            let _ = sock.write_all(&payload_srv2);
+            let _ = sock.flush();
+        });
+        let url2 = url::Url::parse(&format!("http://127.0.0.1:{port2}/opaque")).unwrap();
+        let (final_archive2, fname2) = rt
+            .block_on(marketplace::download_archive_resumable_for_test(
+                &paths,
+                url2,
+                &remote_mod,
+                "99999",
+                |_, _, _| {},
+            ))
+            .unwrap();
+        srv2.join().unwrap();
+        assert_eq!(fname2, "fresh.zip");
+        assert_eq!(std::fs::read(&final_archive2).unwrap(), payload);
+
+        // 3. discard_partial_download removes existing .part/.part.json cleanly
+        let key = marketplace::partial_download_key("nexus", "999", "111");
+        let part_file = paths.downloads_dir().join(format!("{key}.part"));
+        let meta_file = paths.downloads_dir().join(format!("{key}.part.json"));
+        std::fs::write(&part_file, b"PARTIAL").unwrap();
+        std::fs::write(&meta_file, b"{}").unwrap();
+        assert!(marketplace::discard_partial_download(&paths, "nexus", "999", "111").unwrap());
+        assert!(!part_file.exists());
+        assert!(!meta_file.exists());
+
+        // 4. Startup orphan temp sweeper cleans stale extract_*/stage_* and old .part files
+        let orphan_extract = paths.temp_dir().join("extract_old_test");
+        let orphan_stage = paths.temp_dir().join("stage_old_test");
+        let keep_dir = paths.temp_dir().join("unrelated_keep");
+        std::fs::create_dir_all(&orphan_extract).unwrap();
+        std::fs::create_dir_all(&orphan_stage).unwrap();
+        std::fs::create_dir_all(&keep_dir).unwrap();
+        let stale_part = paths.downloads_dir().join("dl_stale.part");
+        std::fs::write(&stale_part, b"OLD").unwrap();
+
+        let (rd, rf) = paths.sweep_stale_temp(
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        );
+        assert!(rd >= 2);
+        assert!(rf >= 1);
+        assert!(!orphan_extract.exists());
+        assert!(!orphan_stage.exists());
+        assert!(!stale_part.exists());
+        assert!(keep_dir.is_dir(), "non-orphan dirs must never be swept");
     }
 }

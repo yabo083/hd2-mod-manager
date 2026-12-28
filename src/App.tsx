@@ -91,6 +91,7 @@ export function App() {
   const opacitySaveTimerRef = useRef<number | null>(null);
   const accentSaveTimerRef = useRef<number | null>(null);
   const activeOptReqRef = useRef(0);
+  const taskActionLockRef = useRef<Set<string>>(new Set());
   // Highest `snapshot_seq` applied so far. Any snapshot minted earlier than this is stale
   // (e.g. a slow disk walk that lost a race with a mutation) and MUST be dropped.
   const lastSnapSeqRef = useRef(0);
@@ -207,6 +208,10 @@ export function App() {
   const handleNxmUri = useCallback(
     (uri: string) => {
       const taskId = `nxm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const nxmMatch = uri.match(/^nxm:\/\/[^/]+\/mods\/(\d+)\/files\/(\d+)/i);
+      const partialKey = nxmMatch
+        ? { source: "nexus", modId: nxmMatch[1], fileId: nxmMatch[2] }
+        : undefined;
       setTasks((prev) => [
         {
           id: taskId,
@@ -216,6 +221,8 @@ export function App() {
           total: 0,
           message: "正在通过 nxm:// 解析并开始应用内下载...",
           status: "running",
+          retryPayload: { kind: "nxm", uri },
+          partialKey,
         },
         ...prev,
       ]);
@@ -325,11 +332,17 @@ export function App() {
     const unlistenProgress = listen<DownloadProgressEvent>("download-progress", (ev) => {
       const p = ev.payload;
       setTasks((prev) =>
-        prev.map((t) =>
-          t.id === p.task_id
-            ? { ...t, current: p.current, total: p.total, message: p.message, status: p.status }
-            : t
-        )
+        prev.map((t) => {
+          if (t.id !== p.task_id) return t;
+          const keepBytes = p.status === "error" && p.current === 0 && p.total === 0;
+          return {
+            ...t,
+            current: keepBytes ? t.current : p.current,
+            total: keepBytes ? t.total : p.total,
+            message: p.message,
+            status: p.status,
+          };
+        })
       );
     });
 
@@ -777,6 +790,8 @@ export function App() {
         total: file.size_bytes,
         message: "正在连接服务器...",
         status: "running",
+        retryPayload: { kind: "remote", modItem: mod, file },
+        partialKey: { source: mod.source, modId: mod.remote_id, fileId: file.file_id },
       },
       ...prev,
     ]);
@@ -795,6 +810,54 @@ export function App() {
       const message = String(e);
       markTaskFailed(taskId, message);
       toast.error(`下载失败：${message}`);
+    }
+  };
+
+  const handleRetryDownloadTask = async (task: DownloadTaskItem) => {
+    if (!task.retryPayload || task.status === "running" || taskActionLockRef.current.has(task.id)) {
+      return;
+    }
+    taskActionLockRef.current.add(task.id);
+    setTasks((prev) =>
+      prev.map((item) =>
+        item.id === task.id
+          ? { ...item, status: "running", message: t("downloads.resuming") }
+          : item
+      )
+    );
+    try {
+      const [imp, nextSnap] =
+        task.retryPayload.kind === "remote"
+          ? await api.startRemoteDownload({
+              taskId: task.id,
+              modItem: task.retryPayload.modItem,
+              file: task.retryPayload.file,
+            })
+          : await api.handleNxmUri(task.retryPayload.uri, task.id);
+      applyMonotonicSnapshot(nextSnap);
+      toast.success(`下载并入库完成：${imp.mod_name}`);
+    } catch (e) {
+      const message = String(e);
+      markTaskFailed(task.id, message);
+      toast.error(`下载失败：${message}`);
+    } finally {
+      taskActionLockRef.current.delete(task.id);
+    }
+  };
+
+  const handleDiscardDownloadTask = async (task: DownloadTaskItem) => {
+    if (task.status === "running" || taskActionLockRef.current.has(task.id)) return;
+    taskActionLockRef.current.add(task.id);
+    try {
+      if (task.partialKey) {
+        await api.discardPartialDownload(task.partialKey);
+      }
+      setTasks((prev) => prev.filter((item) => item.id !== task.id));
+      toast.success(t("downloads.discarded"));
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      taskActionLockRef.current.delete(task.id);
     }
   };
 
@@ -1240,6 +1303,8 @@ export function App() {
                 onClearCompleted={() =>
                   setTasks((prev) => prev.filter((t) => t.status === "running"))
                 }
+                onRetryTask={(task) => void handleRetryDownloadTask(task)}
+                onDiscardTask={(task) => void handleDiscardDownloadTask(task)}
               />
             ) : (
               <SettingsPage
