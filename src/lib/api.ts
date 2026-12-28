@@ -136,6 +136,15 @@ export interface ModProfile {
   mods: ProfileModState[];
 }
 
+export interface ModGroup {
+  id: string;
+  name: string;
+  color: string;
+  order: number;
+  collapsed: boolean;
+  mod_ids: string[];
+}
+
 export interface LoadoutImportReport {
   matched_count: number;
   missing_mods: string[];
@@ -154,6 +163,7 @@ export interface LibrarySnapshot {
   cache_stats: CacheStats;
   favorites: RemoteMod[];
   profiles: ModProfile[];
+  groups: ModGroup[];
 }
 
 export interface DeployResult {
@@ -263,6 +273,30 @@ export const api = {
     description: string;
   }) => invoke<LibrarySnapshot>("update_mod_meta", { payload }),
   deleteMod: (modId: string) => invoke<LibrarySnapshot>("delete_mod", { modId }),
+  batchDeleteMods: (modIds: string[]) =>
+    invoke<[number, LibrarySnapshot]>("batch_delete_mods", { modIds }),
+  createGroup: (name: string, color: string) =>
+    invoke<[ModGroup, LibrarySnapshot]>("create_group", { name, color }),
+  updateGroup: (params: {
+    groupId: string;
+    name?: string | null;
+    color?: string | null;
+    collapsed?: boolean | null;
+  }) =>
+    invoke<[ModGroup, LibrarySnapshot]>("update_group", {
+      groupId: params.groupId,
+      name: params.name ?? null,
+      color: params.color ?? null,
+      collapsed: params.collapsed ?? null,
+    }),
+  deleteGroup: (groupId: string) => invoke<LibrarySnapshot>("delete_group", { groupId }),
+  reorderGroups: (orderedIds: string[]) =>
+    invoke<LibrarySnapshot>("reorder_groups", { orderedIds }),
+  assignModsToGroup: (modIds: string[], groupId: string | null) =>
+    invoke<LibrarySnapshot>("assign_mods_to_group", { modIds, groupId }),
+  autoCategorizeUngrouped: () =>
+    invoke<[number, LibrarySnapshot]>("auto_categorize_ungrouped"),
+  syncLoadOrderByGroups: () => invoke<LibrarySnapshot>("sync_load_order_by_groups"),
   deployMods: () => invoke<[DeployResult, LibrarySnapshot]>("deploy_mods"),
   purgeMods: () => invoke<[PurgeResult, LibrarySnapshot]>("purge_mods"),
   importLocalMods: (sourcePaths: string[]) =>

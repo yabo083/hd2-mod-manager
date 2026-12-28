@@ -4,6 +4,7 @@ pub mod config;
 pub mod deploy;
 pub mod exporter;
 pub mod favorites;
+pub mod groups;
 pub mod image_cache;
 pub mod importer;
 pub mod locks;

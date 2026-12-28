@@ -15,6 +15,7 @@ use crate::core::config;
 use crate::core::deploy;
 use crate::core::exporter::{self, ExportOutputMode, ExportPayloadMode, ExportResult};
 use crate::core::favorites;
+use crate::core::groups::{self, ModGroup};
 use crate::core::image_cache::ImageCacheService;
 use crate::core::importer;
 use crate::core::locks;
@@ -94,6 +95,7 @@ struct LibrarySnapshot {
     cache_stats: CacheStats,
     favorites: Vec<RemoteMod>,
     profiles: Vec<ModProfile>,
+    groups: Vec<ModGroup>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -150,6 +152,8 @@ fn build_library_snapshot_inner(
         conflicts: plan.conflicts,
     };
 
+    let mod_groups = groups::list_groups(paths, Some(&mods));
+
     LibrarySnapshot {
         snapshot_seq,
         mods,
@@ -162,6 +166,7 @@ fn build_library_snapshot_inner(
         cache_stats: image_cache.stats(),
         favorites: favorites::load_favorites(paths),
         profiles: profiles::list_profiles(paths),
+        groups: mod_groups,
     }
 }
 
@@ -282,7 +287,10 @@ async fn update_mod_meta(
         };
         meta.author = payload.author.trim().chars().take(128).collect();
         meta.link = payload.link.trim().chars().take(2048).collect();
-        meta.category = payload.category.trim().chars().take(64).collect();
+        let requested_cat: String = payload.category.trim().chars().take(64).collect();
+        let id_copy = meta.id.clone();
+        let canonical_cat = groups::sync_mod_category(paths, &id_copy, &requested_cat)?;
+        meta.category = canonical_cat;
         meta.description = payload.description.trim().chars().take(16_384).collect();
         repository::save_meta(&meta)
     })
@@ -302,9 +310,141 @@ async fn delete_mod(
             .map(|m| m.id)
             .collect();
         locks::prune(paths, &valid);
+        groups::prune(paths, &valid);
         Ok(())
     })
     .await?;
+    build_snapshot_async(&state).await
+}
+
+/// Delete multiple mods by ID, pruning `mod_locks.yml` and `mod_groups.json` even if a
+/// subset fails (e.g. symlink guard or busy handle), so disk state stays consistent.
+fn delete_mods_batch_inner(paths: &AppPaths, mod_ids: &[String]) -> Result<usize, String> {
+    if mod_ids.is_empty() {
+        return Ok(0);
+    }
+    let mut unique_ids = Vec::with_capacity(mod_ids.len());
+    let mut seen = std::collections::HashSet::new();
+    for raw in mod_ids {
+        let valid = safety::validate_mod_id(raw)?;
+        if seen.insert(valid.to_string()) {
+            unique_ids.push(valid.to_string());
+        }
+    }
+    let mut count = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    for id in &unique_ids {
+        match repository::delete_mod(paths, id) {
+            Ok(true) => count += 1,
+            Ok(false) => {}
+            Err(e) => errors.push(format!("{id}: {e}")),
+        }
+    }
+    let valid: std::collections::HashSet<String> = repository::list_mods(paths)
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    locks::prune(paths, &valid);
+    groups::prune(paths, &valid);
+    if !errors.is_empty() {
+        return Err(format!(
+            "已删除 {count} 个 Mod，但部分删除失败：{}",
+            errors.join("；")
+        ));
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+async fn batch_delete_mods(
+    state: State<'_, AppState>,
+    mod_ids: Vec<String>,
+) -> Result<(usize, LibrarySnapshot), String> {
+    let deleted = with_write_lock_blocking(&state, move |paths| {
+        delete_mods_batch_inner(&paths, &mod_ids)
+    })
+    .await?;
+    Ok((deleted, build_snapshot_async(&state).await?))
+}
+
+#[tauri::command]
+async fn create_group(
+    state: State<'_, AppState>,
+    name: String,
+    color: String,
+) -> Result<(ModGroup, LibrarySnapshot), String> {
+    let group = with_write_lock_async(&state, move |paths| {
+        groups::create_group(paths, &name, &color)
+    })
+    .await?;
+    Ok((group, build_snapshot_async(&state).await?))
+}
+
+#[tauri::command]
+async fn update_group(
+    state: State<'_, AppState>,
+    group_id: String,
+    name: Option<String>,
+    color: Option<String>,
+    collapsed: Option<bool>,
+) -> Result<(ModGroup, LibrarySnapshot), String> {
+    let group = with_write_lock_async(&state, move |paths| {
+        groups::update_group(
+            paths,
+            &group_id,
+            name.as_deref(),
+            color.as_deref(),
+            collapsed,
+        )
+    })
+    .await?;
+    Ok((group, build_snapshot_async(&state).await?))
+}
+
+#[tauri::command]
+async fn delete_group(
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<LibrarySnapshot, String> {
+    with_write_lock_async(&state, move |paths| groups::delete_group(paths, &group_id)).await?;
+    build_snapshot_async(&state).await
+}
+
+#[tauri::command]
+async fn reorder_groups(
+    state: State<'_, AppState>,
+    ordered_ids: Vec<String>,
+) -> Result<LibrarySnapshot, String> {
+    with_write_lock_async(&state, move |paths| groups::reorder_groups(paths, &ordered_ids)).await?;
+    build_snapshot_async(&state).await
+}
+
+#[tauri::command]
+async fn assign_mods_to_group(
+    state: State<'_, AppState>,
+    mod_ids: Vec<String>,
+    group_id: Option<String>,
+) -> Result<LibrarySnapshot, String> {
+    with_write_lock_async(&state, move |paths| {
+        groups::assign_mods_to_group(paths, &mod_ids, group_id.as_deref())
+    })
+    .await?;
+    build_snapshot_async(&state).await
+}
+
+#[tauri::command]
+async fn auto_categorize_ungrouped(
+    state: State<'_, AppState>,
+) -> Result<(usize, LibrarySnapshot), String> {
+    let count = with_write_lock_async(&state, groups::auto_categorize_ungrouped).await?;
+    Ok((count, build_snapshot_async(&state).await?))
+}
+
+#[tauri::command]
+async fn sync_load_order_by_groups(
+    state: State<'_, AppState>,
+) -> Result<LibrarySnapshot, String> {
+    with_write_lock_async(&state, groups::sync_load_order_by_groups).await?;
     build_snapshot_async(&state).await
 }
 
@@ -1200,6 +1340,14 @@ pub fn run() {
             reorder_mods,
             update_mod_meta,
             delete_mod,
+            batch_delete_mods,
+            create_group,
+            update_group,
+            delete_group,
+            reorder_groups,
+            assign_mods_to_group,
+            auto_categorize_ungrouped,
+            sync_load_order_by_groups,
             deploy_mods,
             purge_mods,
             import_local_mods,
@@ -2893,5 +3041,152 @@ mod tests {
         assert!(!orphan_stage.exists());
         assert!(!stale_part.exists());
         assert!(keep_dir.is_dir(), "non-orphan dirs must never be swept");
+    }
+
+    #[test]
+    fn test_mod_groups_lifecycle_auto_categorize_sync_order_and_prune() {
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        paths.ensure_runtime_dirs().unwrap();
+
+        for (id, order, name, desc) in [
+            ("mod_voice", 0, "Megumin Voice Pack", "Explosion audio sfx"),
+            ("mod_gun", 1, "Desert Eagle GS-17", "Pistol weapon skin"),
+            ("mod_armor", 2, "Sifria O-3 Armor", "Full armor outfit"),
+        ] {
+            let mdir = paths.mods_dir().join(id);
+            let pdir = mdir.join("payloads").join("default");
+            std::fs::create_dir_all(&pdir).unwrap();
+            std::fs::write(pdir.join("9ba626afa44a3aa3.patch_0"), b"X").unwrap();
+            repository::save_meta(&ModMeta {
+                id: id.into(),
+                guid: String::new(),
+                name: name.into(),
+                author: String::new(),
+                link: String::new(),
+                order,
+                enabled: true,
+                description: desc.into(),
+                category: String::new(),
+                preview: None,
+                mod_dir: mdir.to_string_lossy().to_string(),
+                preview_abs: None,
+                payload_mtime: 0.0,
+                total_bytes: 0,
+                is_locked: false,
+                conflict_count: 0,
+                option_count: 1,
+            })
+            .unwrap();
+        }
+
+        // 1. Starter groups seeded on first load without mutating disk
+        let initial = groups::list_groups(&paths, None);
+        assert_eq!(initial.len(), 4);
+        assert!(!paths.groups_file().exists());
+
+        // 2. Smart auto-categorize assigns all 3 into matching starter groups & updates category
+        let moved = groups::auto_categorize_ungrouped(&paths).unwrap();
+        assert_eq!(moved, 3);
+        let after_auto = groups::list_groups(&paths, None);
+        assert!(after_auto.iter().find(|g| g.id == "grp_audio").unwrap().mod_ids.contains(&"mod_voice".to_string()));
+        assert!(after_auto.iter().find(|g| g.id == "grp_weapon").unwrap().mod_ids.contains(&"mod_gun".to_string()));
+        assert!(after_auto.iter().find(|g| g.id == "grp_armor").unwrap().mod_ids.contains(&"mod_armor".to_string()));
+
+        // 3. Create custom group, move mods into it (one-to-one invariant), rename & reorder
+        let custom = groups::create_group(&paths, "战术精选", "#d47a3e").unwrap();
+        groups::assign_mods_to_group(&paths, &["mod_gun".into(), "mod_armor".into()], Some(&custom.id)).unwrap();
+        let after_assign = groups::list_groups(&paths, None);
+        assert!(after_assign.iter().find(|g| g.id == "grp_weapon").unwrap().mod_ids.is_empty());
+        assert_eq!(after_assign.iter().find(|g| g.id == custom.id).unwrap().mod_ids.len(), 2);
+
+        groups::update_group(&paths, &custom.id, Some("核心配装"), Some("#3b6998"), Some(true)).unwrap();
+        assert_eq!(repository::get_mod(&paths, "mod_gun").unwrap().category, "核心配装");
+
+        groups::reorder_groups(&paths, &[custom.id.clone(), "grp_audio".into()]).unwrap();
+        groups::sync_load_order_by_groups(&paths).unwrap();
+        let sorted_mods = repository::list_mods(&paths);
+        // `custom` (mod_gun, mod_armor) comes before `grp_audio` (mod_voice)
+        assert_eq!(sorted_mods[2].id, "mod_voice");
+
+        // 4. Deleting a group preserves its member mods and resets their category
+        groups::delete_group(&paths, &custom.id).unwrap();
+        assert!(repository::get_mod(&paths, "mod_gun").is_some());
+        assert_eq!(repository::get_mod(&paths, "mod_gun").unwrap().category, "");
+
+        // 5. Batch delete removes mods and prunes both locks & groups (tolerates nonexistent IDs)
+        locks::lock_ids(&paths, &["mod_voice".into(), "mod_gun".into()]).unwrap();
+        let deleted = delete_mods_batch_inner(
+            &paths,
+            &["mod_voice".into(), "nonexistent_mod".into()],
+        )
+        .unwrap();
+        assert_eq!(deleted, 1);
+        assert!(groups::list_groups(&paths, None)
+            .iter()
+            .find(|g| g.id == "grp_audio")
+            .unwrap()
+            .mod_ids
+            .is_empty());
+        assert!(locks::load_groups(&paths).is_empty());
+
+        // 6. Deleted starter group does NOT resurrect on reload
+        groups::delete_group(&paths, "grp_audio").unwrap();
+        assert!(!groups::list_groups(&paths, None)
+            .iter()
+            .any(|g| g.id == "grp_audio"));
+
+        // 7. sync_mod_category normalizes case and clears on empty
+        let canon = groups::sync_mod_category(&paths, "mod_gun", "武器外观").unwrap();
+        assert_eq!(canon, "武器外观");
+        assert!(groups::list_groups(&paths, None)
+            .iter()
+            .find(|g| g.id == "grp_weapon")
+            .unwrap()
+            .mod_ids
+            .contains(&"mod_gun".to_string()));
+        let cleared = groups::sync_mod_category(&paths, "mod_gun", "").unwrap();
+        assert!(cleared.is_empty());
+
+        // 8. Legacy category migration produces deterministic stable IDs across snapshots & writes
+        let tmp2 = tempdir().unwrap();
+        let p2 = AppPaths::new(tmp2.path().join("HD2MM2"));
+        p2.ensure_runtime_dirs().unwrap();
+        let mdir = p2.mods_dir().join("legacy_m");
+        std::fs::create_dir_all(mdir.join("payloads").join("default")).unwrap();
+        std::fs::write(mdir.join("payloads").join("default").join("9ba626afa44a3aa3.patch_0"), b"X").unwrap();
+        repository::save_meta(&ModMeta {
+            id: "legacy_m".into(),
+            guid: String::new(),
+            name: "Legacy Mod".into(),
+            author: String::new(),
+            link: String::new(),
+            order: 0,
+            enabled: true,
+            description: String::new(),
+            category: "CustomLegacyCat".into(),
+            preview: None,
+            mod_dir: mdir.to_string_lossy().to_string(),
+            preview_abs: None,
+            payload_mtime: 0.0,
+            total_bytes: 0,
+            is_locked: false,
+            conflict_count: 0,
+            option_count: 1,
+        })
+        .unwrap();
+        let snap1 = groups::list_groups(&p2, None);
+        let snap2 = groups::list_groups(&p2, None);
+        let id1 = snap1.iter().find(|g| g.name == "CustomLegacyCat").unwrap().id.clone();
+        let id2 = snap2.iter().find(|g| g.name == "CustomLegacyCat").unwrap().id.clone();
+        assert_eq!(id1, id2, "migrated legacy group ID must be deterministic across snapshots");
+        // Updating the migrated group by its snapshot ID succeeds on the first write!
+        groups::update_group(&p2, &id1, Some("RenamedLegacy"), None, None).unwrap();
+        assert_eq!(repository::get_mod(&p2, "legacy_m").unwrap().category, "RenamedLegacy");
+
+        // 9. Corrupt mod_groups.json is backed up and never silently wiped on write
+        std::fs::write(p2.groups_file(), "{corrupt json").unwrap();
+        assert!(groups::create_group(&p2, "ShouldFail", "#6b9bb5").is_err());
+        assert!(p2.groups_file().with_extension("json.bak").is_file());
     }
 }
