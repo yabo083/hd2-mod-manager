@@ -47,6 +47,7 @@ export interface AppSettings {
   library_view: "list" | "grid";
   accent_color: string;
   language: "system" | "zh-CN" | "en-US";
+  duplicate_import_policy: "ask" | "overwrite" | "keep_both";
   window_width: number;
   window_height: number;
 }
@@ -192,6 +193,17 @@ export interface ImportResult {
   option_count: number;
 }
 
+export type DuplicateImportAction = "overwrite" | "keep_both";
+
+export interface ImportConflictItem {
+  source_path: string;
+  incoming_name: string;
+  existing_mod_id: string;
+  existing_mod_name: string;
+  existing_category: string;
+  existing_bytes: number;
+}
+
 export type ExportOutputMode = "zip" | "folder" | "separate_zips" | "bundle_zip";
 export type ExportPayloadMode = "full" | "selected";
 
@@ -299,8 +311,20 @@ export const api = {
   syncLoadOrderByGroups: () => invoke<LibrarySnapshot>("sync_load_order_by_groups"),
   deployMods: () => invoke<[DeployResult, LibrarySnapshot]>("deploy_mods"),
   purgeMods: () => invoke<[PurgeResult, LibrarySnapshot]>("purge_mods"),
-  importLocalMods: (sourcePaths: string[]) =>
-    invoke<[ImportResult[], LibrarySnapshot]>("import_local_mods", { sourcePaths }),
+  checkImportConflicts: (sourcePaths: string[]) =>
+    invoke<ImportConflictItem[]>("check_import_conflicts", { sourcePaths }),
+  importLocalMods: (
+    sourcePaths: string[],
+    opts?: {
+      conflictActions?: Record<string, DuplicateImportAction>;
+      defaultAction?: DuplicateImportAction;
+    }
+  ) =>
+    invoke<[ImportResult[], LibrarySnapshot]>("import_local_mods", {
+      sourcePaths,
+      conflictActions: opts?.conflictActions ?? null,
+      defaultAction: opts?.defaultAction ?? null,
+    }),
   exportMods: (params: {
     modIds: string[];
     destPath: string;
@@ -316,6 +340,7 @@ export const api = {
     libraryView?: string;
     accentColor?: string;
     language?: string;
+    duplicateImportPolicy?: "ask" | "overwrite" | "keep_both";
   }) =>
     invoke<LibrarySnapshot>("update_settings", {
       theme: params.theme,
@@ -325,6 +350,7 @@ export const api = {
       libraryView: params.libraryView,
       accentColor: params.accentColor,
       language: params.language,
+      duplicateImportPolicy: params.duplicateImportPolicy,
     }),
   refreshWarStatus: () => invoke<string>("refresh_war_status"),
   launchGame: () => invoke<void>("launch_game"),
