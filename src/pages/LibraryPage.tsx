@@ -73,6 +73,7 @@ const DEFAULT_GROUP_ID = "__default__";
 
 function ModListRow({
   mod,
+  batchMode,
   canDragReorder,
   canPointerDragToGroup,
   isActive,
@@ -86,12 +87,13 @@ function ModListRow({
   onPointerGroupDragStart,
 }: {
   mod: ModMeta;
+  batchMode: boolean;
   canDragReorder: boolean;
   canPointerDragToGroup: boolean;
   isActive: boolean;
   isChecked: boolean;
   groupColor?: string;
-  onSelect: () => void;
+  onSelect: (e: React.MouseEvent) => void;
   onContextMenu: (e: React.MouseEvent) => void;
   onToggleEnabled: (enabled: boolean) => void;
   onToggleChecked: (checked: boolean, shiftKey: boolean) => void;
@@ -109,11 +111,15 @@ function ModListRow({
       onContextMenu={onContextMenu}
       className={cn(
         "group relative flex items-center gap-3 rounded-xl px-3 py-2.5 transition-colors duration-150 cursor-pointer",
-        isActive ? "bg-[var(--surface-selected)]" : "hover:bg-[var(--surface-card-hover)]"
+        batchMode && isChecked
+          ? "bg-[var(--surface-selected)]"
+          : isActive
+            ? "bg-[var(--surface-selected)]"
+            : "hover:bg-[var(--surface-card-hover)]"
       )}
     >
       {/* Active left bar */}
-      {isActive && (
+      {(isActive || (batchMode && isChecked)) && (
         <span className="absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-r-full bg-[var(--accent)]" />
       )}
 
@@ -149,24 +155,26 @@ function ModListRow({
         <GripVertical className="h-3.5 w-3.5" />
       </div>
 
-      {/* Generous 44x44px hit-zone label for multi-select checkbox (supports Shift+Click range select) */}
-      <label
-        onClickCapture={(e) => {
-          if (e.shiftKey) {
-            e.preventDefault();
-            e.stopPropagation();
-            onToggleChecked(!isChecked, true);
-          }
-        }}
-        onClick={(e) => e.stopPropagation()}
-        className="-my-2 -mx-1.5 flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition-colors hover:bg-[var(--surface-subtle)] cursor-pointer"
-      >
-        <Checkbox
-          aria-label={mod.name}
-          checked={isChecked}
-          onCheckedChange={(v) => onToggleChecked(v === true, false)}
-        />
-      </label>
+      {/* Multi-select checkbox shown only in Batch Management mode (clean UI by default) */}
+      {batchMode && (
+        <label
+          onClickCapture={(e) => {
+            if (e.shiftKey) {
+              e.preventDefault();
+              e.stopPropagation();
+              onToggleChecked(!isChecked, true);
+            }
+          }}
+          onClick={(e) => e.stopPropagation()}
+          className="-my-2 -mx-1.5 flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition-colors hover:bg-[var(--surface-subtle)] cursor-pointer"
+        >
+          <Checkbox
+            aria-label={mod.name}
+            checked={isChecked}
+            onCheckedChange={(v) => onToggleChecked(v === true, false)}
+          />
+        </label>
+      )}
 
       <div
         onClick={(e) => e.stopPropagation()}
@@ -265,9 +273,9 @@ function ModListRow({
 
 function ModGridCard({
   mod,
+  batchMode,
   isActive,
   isChecked,
-  anySelected,
   canPointerDragToGroup,
   onSelect,
   onContextMenu,
@@ -276,11 +284,11 @@ function ModGridCard({
   onPointerGroupDragStart,
 }: {
   mod: ModMeta;
+  batchMode: boolean;
   isActive: boolean;
   isChecked: boolean;
-  anySelected: boolean;
   canPointerDragToGroup: boolean;
-  onSelect: () => void;
+  onSelect: (e: React.MouseEvent) => void;
   onContextMenu: (e: React.MouseEvent) => void;
   onToggleEnabled: (enabled: boolean) => void;
   onToggleChecked: (checked: boolean, shiftKey: boolean) => void;
@@ -298,7 +306,7 @@ function ModGridCard({
         "group flex flex-col overflow-hidden rounded-xl border transition-all duration-150 cursor-pointer",
         isActive
           ? "border-[var(--accent)] bg-[var(--surface-selected)] shadow-md"
-          : isChecked
+          : batchMode && isChecked
             ? "border-[var(--accent-border)] bg-[var(--surface-selected)]/70"
             : "border-[var(--border-hairline)] bg-[var(--surface-card)] hover:-translate-y-0.5 hover:border-[var(--border-strong)] hover:shadow-md"
       )}
@@ -318,7 +326,7 @@ function ModGridCard({
           </div>
         )}
 
-        {/* Top-right hover/checked controls: drag-to-group handle + multi-select checkbox */}
+        {/* Top-right hover/batch controls: drag-to-group handle + Batch Mode checkbox */}
         <div
           onClick={(e) => e.stopPropagation()}
           className="absolute right-2 top-2 flex items-center gap-1"
@@ -336,25 +344,24 @@ function ModGridCard({
               <GripVertical className="h-3.5 w-3.5" />
             </div>
           )}
-          <label
-            onClickCapture={(e) => {
-              if (e.shiftKey) {
-                e.preventDefault();
-                e.stopPropagation();
-                onToggleChecked(!isChecked, true);
-              }
-            }}
-            className={cn(
-              "flex h-7 w-7 items-center justify-center rounded-lg border border-white/15 bg-black/45 backdrop-blur-md transition-opacity cursor-pointer",
-              isChecked || anySelected ? "opacity-100" : "opacity-0 group-hover:opacity-100"
-            )}
-          >
-            <Checkbox
-              aria-label={mod.name}
-              checked={isChecked}
-              onCheckedChange={(v) => onToggleChecked(v === true, false)}
-            />
-          </label>
+          {batchMode && (
+            <label
+              onClickCapture={(e) => {
+                if (e.shiftKey) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onToggleChecked(!isChecked, true);
+                }
+              }}
+              className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/15 bg-black/45 backdrop-blur-md cursor-pointer"
+            >
+              <Checkbox
+                aria-label={mod.name}
+                checked={isChecked}
+                onCheckedChange={(v) => onToggleChecked(v === true, false)}
+              />
+            </label>
+          )}
         </div>
 
         {(mod.conflict_count > 0 || mod.is_locked) && (
@@ -499,6 +506,7 @@ export function LibraryPage({
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const [layoutMode, setLayoutMode] = useState<LayoutMode>("grouped");
   const [groupFilter, setGroupFilter] = useState<string>("__ALL__");
+  const [batchMode, setBatchMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [importMenuOpen, setImportMenuOpen] = useState(false);
   const [defaultCollapsed, setDefaultCollapsed] = useState(false);
@@ -515,8 +523,50 @@ export function LibraryPage({
     y: number;
   } | null>(null);
   const [dropTargetGroupId, setDropTargetGroupId] = useState<string | null>(null);
+  const isModDragging = pointerDrag !== null;
   const onAssignModsToGroupRef = useRef(onAssignModsToGroup);
   onAssignModsToGroupRef.current = onAssignModsToGroup;
+
+  // Pointer-event drag-to-reorder groups state
+  const [groupReorderDrag, setGroupReorderDrag] = useState<{
+    groupId: string;
+    name: string;
+    color: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [groupReorderTarget, setGroupReorderTarget] = useState<{
+    groupId: string;
+    position: "before" | "after";
+  } | null>(null);
+  const groupsRef = useRef(groups);
+  groupsRef.current = groups;
+  const onReorderGroupsRef = useRef(onReorderGroups);
+  onReorderGroupsRef.current = onReorderGroups;
+
+  const exitBatchMode = () => {
+    setBatchMode(false);
+    setSelectedIds(new Set());
+    lastCheckedIdRef.current = null;
+  };
+
+  // Exit batch selection mode on Escape (only when no modal, menu, or detail drawer is open)
+  useEffect(() => {
+    if (!batchMode) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (activeModId) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"][data-state="open"]')) {
+        return;
+      }
+      e.preventDefault();
+      setBatchMode(false);
+      setSelectedIds(new Set());
+      lastCheckedIdRef.current = null;
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [batchMode, activeModId]);
 
   const [orderedMods, setOrderedMods] = useState<ModMeta[]>(mods);
   const dirtyOrderRef = useRef(false);
@@ -650,7 +700,7 @@ export function LibraryPage({
       (groupFilter === "__ALL__" || groupFilter === DEFAULT_GROUP_ID) &&
       (visUngrouped.length > 0 ||
         (!hasActiveTextOrStatusFilter && allUngrouped.length > 0) ||
-        pointerDrag !== null ||
+        isModDragging ||
         groups.length === 0);
 
     if (showDefault) {
@@ -674,7 +724,7 @@ export function LibraryPage({
     groupFilter,
     search,
     filterMode,
-    pointerDrag,
+    isModDragging,
     defaultCollapsed,
     t,
   ]);
@@ -694,22 +744,22 @@ export function LibraryPage({
     return status.conflicts.filter((c) => c.entries.some((e) => e.mod_id === activeModId));
   }, [status.conflicts, activeModId]);
 
-  // Visible order for Shift+Click range select matches rendered order
-  const visibleIds = useMemo(() => {
+  // All matching IDs across ALL groups (including collapsed groups) for Select All!
+  const allMatchingIds = useMemo(() => {
     if (layoutMode === "grouped") {
-      return groupedSections.flatMap((s) => (s.collapsed ? [] : s.mods.map((m) => m.id)));
+      return groupedSections.flatMap((s) => s.mods.map((m) => m.id));
     }
     return filteredMods.map((m) => m.id);
   }, [layoutMode, groupedSections, filteredMods]);
 
-  const selectedVisibleCount = useMemo(
-    () => visibleIds.filter((id) => selectedIds.has(id)).length,
-    [visibleIds, selectedIds]
+  const selectedMatchingCount = useMemo(
+    () => allMatchingIds.filter((id) => selectedIds.has(id)).length,
+    [allMatchingIds, selectedIds]
   );
   const selectAllState: boolean | "indeterminate" =
-    visibleIds.length > 0 && selectedVisibleCount === visibleIds.length
+    allMatchingIds.length > 0 && selectedMatchingCount === allMatchingIds.length
       ? true
-      : selectedVisibleCount > 0
+      : selectedMatchingCount > 0
         ? "indeterminate"
         : false;
 
@@ -721,16 +771,18 @@ export function LibraryPage({
 
   const toggleSelectAll = (checked: boolean) => {
     lastCheckedIdRef.current = null;
+    if (checked && !batchMode) setBatchMode(true);
     setSelectedIds((prev) => {
       const next = new Set(prev);
-      if (checked) visibleIds.forEach((id) => next.add(id));
-      else visibleIds.forEach((id) => next.delete(id));
+      if (checked) allMatchingIds.forEach((id) => next.add(id));
+      else allMatchingIds.forEach((id) => next.delete(id));
       return next;
     });
   };
 
   const toggleSelectGroup = (groupMods: ModMeta[], checked: boolean) => {
     lastCheckedIdRef.current = null;
+    if (checked && !batchMode) setBatchMode(true);
     setSelectedIds((prev) => {
       const next = new Set(prev);
       for (const m of groupMods) {
@@ -744,16 +796,17 @@ export function LibraryPage({
   const toggleSelectOne = (id: string, checked: boolean, shiftKey: boolean) => {
     const anchor = lastCheckedIdRef.current;
     lastCheckedIdRef.current = id;
+    if (checked && !batchMode) setBatchMode(true);
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (shiftKey && anchor) {
-        const startIdx = visibleIds.indexOf(anchor);
-        const endIdx = visibleIds.indexOf(id);
+        const startIdx = allMatchingIds.indexOf(anchor);
+        const endIdx = allMatchingIds.indexOf(id);
         if (startIdx !== -1 && endIdx !== -1) {
           const [lo, hi] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
           for (let i = lo; i <= hi; i++) {
-            if (checked) next.add(visibleIds[i]);
-            else next.delete(visibleIds[i]);
+            if (checked) next.add(allMatchingIds[i]);
+            else next.delete(allMatchingIds[i]);
           }
           return next;
         }
@@ -762,6 +815,21 @@ export function LibraryPage({
       else next.delete(id);
       return next;
     });
+  };
+
+  const handleRowClick = (e: React.MouseEvent, mod: ModMeta) => {
+    if (batchMode) {
+      toggleSelectOne(mod.id, !selectedIds.has(mod.id), e.shiftKey);
+      return;
+    }
+    // Industry-standard shortcut: Ctrl/Cmd+Click or Shift+Click enters Batch Mode smoothly
+    if (e.ctrlKey || e.metaKey || e.shiftKey) {
+      e.preventDefault();
+      setBatchMode(true);
+      toggleSelectOne(mod.id, true, e.shiftKey);
+      return;
+    }
+    onSelectMod(mod.id);
   };
 
   const handleReorderLive = (nextOrder: ModMeta[]) => {
@@ -842,6 +910,89 @@ export function LibraryPage({
     const onCancel = () => cleanup();
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") cleanup();
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("keydown", onKeyDown);
+  };
+
+  const handlePointerGroupReorderStart = (e: React.PointerEvent, grp: ModGroup) => {
+    if (e.button !== 0 || groupsRef.current.length < 2) return;
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let active = false;
+    let currentTarget: { groupId: string; position: "before" | "after" } | null = null;
+
+    const hitTestReorder = (
+      x: number,
+      y: number
+    ): { groupId: string; position: "before" | "after" } | null => {
+      const el = document
+        .elementFromPoint(x, y)
+        ?.closest<HTMLElement>("[data-reorder-group-id]");
+      const targetId = el?.getAttribute("data-reorder-group-id");
+      if (!el || !targetId || targetId === grp.id) return null;
+      const rect = el.getBoundingClientRect();
+      const position = y < rect.top + rect.height / 2 ? "before" : "after";
+      return { groupId: targetId, position };
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("keydown", onKeyDown);
+      setGroupReorderDrag(null);
+      setGroupReorderTarget(null);
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      if (!active) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return;
+        active = true;
+      }
+      setGroupReorderDrag({
+        groupId: grp.id,
+        name: grp.name,
+        color: grp.color,
+        x: ev.clientX,
+        y: ev.clientY,
+      });
+      const hit = hitTestReorder(ev.clientX, ev.clientY);
+      if (
+        hit?.groupId !== currentTarget?.groupId ||
+        hit?.position !== currentTarget?.position
+      ) {
+        currentTarget = hit;
+        setGroupReorderTarget(hit);
+      }
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      const hit = active ? hitTestReorder(ev.clientX, ev.clientY) : null;
+      cleanup();
+      if (!hit) return;
+      const currentIds = groupsRef.current.map((g) => g.id);
+      const without = currentIds.filter((id) => id !== grp.id);
+      const targetIdx = without.indexOf(hit.groupId);
+      if (targetIdx === -1) return;
+      const insertAt = hit.position === "before" ? targetIdx : targetIdx + 1;
+      without.splice(insertAt, 0, grp.id);
+      const changed = without.some((id, idx) => id !== currentIds[idx]);
+      if (changed) {
+        onReorderGroupsRef.current(without);
+      }
+    };
+
+    const onCancel = () => cleanup();
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        cleanup();
+      }
     };
 
     window.addEventListener("pointermove", onMove);
@@ -1322,23 +1473,37 @@ export function LibraryPage({
       subbar={
         <div className="flex w-full items-center justify-between gap-3 text-xs">
           <div className="flex min-w-0 flex-1 items-center gap-3">
-            <label className="-ml-2 inline-flex h-9 shrink-0 items-center gap-2 rounded-lg px-2 cursor-pointer text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)]">
-              <Checkbox
-                checked={selectAllState}
-                onCheckedChange={(v) => toggleSelectAll(v === true)}
-              />
-              <span>{t("library.selectAll")}</span>
-            </label>
+            {batchMode ? (
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <label className="-ml-2 inline-flex h-8 shrink-0 items-center gap-2 rounded-lg px-2 cursor-pointer text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)]">
+                  <Checkbox
+                    aria-label={t("library.selectAll")}
+                    checked={selectAllState}
+                    onCheckedChange={(v) => toggleSelectAll(v === true)}
+                  />
+                  <span>{t("library.selectAll")}</span>
+                </label>
 
-            {selectedArray.length > 0 ? (
-              <div className="flex min-w-0 flex-wrap items-center gap-1">
-                <Badge tone="accent" className="min-w-[60px] justify-center tabular-nums">
+                <Badge
+                  tone={selectedArray.length > 0 ? "accent" : "neutral"}
+                  className="min-w-[60px] justify-center tabular-nums"
+                >
                   {t("library.selectedCount", { count: selectedArray.length })}
                 </Badge>
-                <Button size="sm" variant="ghost" onClick={() => onBatchToggle(selectedArray, true)}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={selectedArray.length === 0}
+                  onClick={() => onBatchToggle(selectedArray, true)}
+                >
                   {t("library.enable")}
                 </Button>
-                <Button size="sm" variant="ghost" onClick={() => onBatchToggle(selectedArray, false)}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={selectedArray.length === 0}
+                  onClick={() => onBatchToggle(selectedArray, false)}
+                >
                   {t("library.disable")}
                 </Button>
                 <Button
@@ -1350,7 +1515,12 @@ export function LibraryPage({
                   <Lock className="h-3 w-3" />
                   {t("library.lock")}
                 </Button>
-                <Button size="sm" variant="ghost" onClick={() => onUnlockMods(selectedArray)}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={selectedArray.length === 0}
+                  onClick={() => onUnlockMods(selectedArray)}
+                >
                   <Unlock className="h-3 w-3" />
                   {t("library.unlock")}
                 </Button>
@@ -1358,7 +1528,7 @@ export function LibraryPage({
                 {/* Batch Move to Group Dropdown */}
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
-                    <Button size="sm" variant="ghost">
+                    <Button size="sm" variant="ghost" disabled={selectedArray.length === 0}>
                       <FolderInput className="h-3 w-3" />
                       {t("library.moveToGroup")}
                     </Button>
@@ -1394,13 +1564,19 @@ export function LibraryPage({
                   </DropdownMenuContent>
                 </DropdownMenu>
 
-                <Button size="sm" variant="ghost" onClick={() => onExportMods(selectedMods)}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={selectedArray.length === 0}
+                  onClick={() => onExportMods(selectedMods)}
+                >
                   <Upload className="h-3 w-3" />
                   {t("library.export")}
                 </Button>
                 <Button
                   size="sm"
                   variant="danger-ghost"
+                  disabled={selectedArray.length === 0}
                   onClick={() => onBatchDeleteMods(selectedMods)}
                 >
                   <Trash2 className="h-3 w-3" />
@@ -1434,14 +1610,31 @@ export function LibraryPage({
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            <Button size="sm" variant="ghost" onClick={onOpenProfiles}>
-              <Bookmark className="h-3.5 w-3.5" />
-              {t("library.profiles")}
-            </Button>
-            <Button size="sm" variant="ghost" onClick={onOpenBisect}>
-              <Bug className="h-3.5 w-3.5" />
-              {t("library.bisect")}
-            </Button>
+            {batchMode ? (
+              <Button size="sm" variant="secondary" onClick={exitBatchMode}>
+                {t("library.batchDone")}
+              </Button>
+            ) : (
+              <>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={mods.length === 0}
+                  onClick={() => setBatchMode(true)}
+                >
+                  <CheckSquare className="h-3.5 w-3.5" />
+                  {t("library.batchManage")}
+                </Button>
+                <Button size="sm" variant="ghost" onClick={onOpenProfiles}>
+                  <Bookmark className="h-3.5 w-3.5" />
+                  {t("library.profiles")}
+                </Button>
+                <Button size="sm" variant="ghost" onClick={onOpenBisect}>
+                  <Bug className="h-3.5 w-3.5" />
+                  {t("library.bisect")}
+                </Button>
+              </>
+            )}
           </div>
         </div>
       }
@@ -1583,35 +1776,67 @@ export function LibraryPage({
                   const isDropTarget = dropTargetGroupId === section.id;
                   const grp = section.group;
                   const grpIdx = grp ? groups.findIndex((g) => g.id === grp.id) : -1;
+                  const isBeingReordered = grp !== null && groupReorderDrag?.groupId === grp.id;
+                  const insertBefore =
+                    grp !== null &&
+                    groupReorderTarget?.groupId === grp.id &&
+                    groupReorderTarget.position === "before";
+                  const insertAfter =
+                    grp !== null &&
+                    groupReorderTarget?.groupId === grp.id &&
+                    groupReorderTarget.position === "after";
 
                   return (
                     <section
                       key={section.id}
                       data-drop-group={section.id}
+                      data-reorder-group-id={grp ? grp.id : undefined}
                       className={cn(
-                        "overflow-hidden rounded-2xl border transition-all duration-150",
+                        "relative overflow-hidden rounded-2xl border transition-all duration-150",
+                        isBeingReordered && "opacity-45 scale-[0.99]",
                         isDropTarget
                           ? "border-[var(--accent)] bg-[var(--accent-soft)]/30 ring-2 ring-[var(--accent)]/40"
                           : "border-[var(--border-hairline)] bg-[var(--surface-card)]/55"
                       )}
                     >
+                      {insertBefore && (
+                        <div className="pointer-events-none absolute inset-x-3 top-0 z-20 h-[2.5px] rounded-full bg-[var(--accent)] shadow-[0_0_8px_var(--accent)]" />
+                      )}
+                      {insertAfter && (
+                        <div className="pointer-events-none absolute inset-x-3 bottom-0 z-20 h-[2.5px] rounded-full bg-[var(--accent)] shadow-[0_0_8px_var(--accent)]" />
+                      )}
+
                       {/* Clean, serene Group Header */}
                       <div
                         onContextMenu={() => openGroupContextMenu(section)}
-                        className="flex items-center justify-between gap-3 px-3 py-2 bg-[var(--surface-rail)]/45 border-b border-[var(--border-hairline)]/70"
+                        className="group/hdr flex items-center justify-between gap-3 px-3 py-2 bg-[var(--surface-rail)]/45 border-b border-[var(--border-hairline)]/70"
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-2">
-                          <label
-                            onClick={(e) => e.stopPropagation()}
-                            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg hover:bg-[var(--surface-subtle)] cursor-pointer"
-                          >
-                            <Checkbox
-                              aria-label={section.name}
-                              disabled={totalInGroup === 0}
-                              checked={groupCheckState}
-                              onCheckedChange={(v) => toggleSelectGroup(groupMods, v === true)}
-                            />
-                          </label>
+                          {/* Direct Pointer Drag Handle to Reorder Groups */}
+                          {grp && groups.length >= 2 && (
+                            <div
+                              onPointerDown={(e) => handlePointerGroupReorderStart(e, grp)}
+                              onClick={(e) => e.stopPropagation()}
+                              title={t("groups.dragGroupHint")}
+                              className="flex h-6 w-4 shrink-0 items-center justify-center rounded text-[var(--text-muted)] opacity-35 transition-opacity group-hover/hdr:opacity-90 cursor-grab active:cursor-grabbing touch-none"
+                            >
+                              <GripVertical className="h-3.5 w-3.5" />
+                            </div>
+                          )}
+
+                          {batchMode && (
+                            <label
+                              onClick={(e) => e.stopPropagation()}
+                              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg hover:bg-[var(--surface-subtle)] cursor-pointer"
+                            >
+                              <Checkbox
+                                aria-label={section.name}
+                                disabled={totalInGroup === 0}
+                                checked={groupCheckState}
+                                onCheckedChange={(v) => toggleSelectGroup(groupMods, v === true)}
+                              />
+                            </label>
+                          )}
 
                           <button
                             type="button"
@@ -1804,11 +2029,11 @@ export function LibraryPage({
                                 <ModGridCard
                                   key={mod.id}
                                   mod={mod}
+                                  batchMode={batchMode}
                                   isActive={mod.id === activeModId}
                                   isChecked={selectedIds.has(mod.id)}
-                                  anySelected={selectedIds.size > 0}
                                   canPointerDragToGroup={true}
-                                  onSelect={() => onSelectMod(mod.id)}
+                                  onSelect={(e) => handleRowClick(e, mod)}
                                   onContextMenu={() => openModContextMenu(mod)}
                                   onToggleEnabled={(v) => onToggleMod(mod.id, v)}
                                   onToggleChecked={(v, shift) => toggleSelectOne(mod.id, v, shift)}
@@ -1822,12 +2047,13 @@ export function LibraryPage({
                                 <ModListRow
                                   key={mod.id}
                                   mod={mod}
+                                  batchMode={batchMode}
                                   canDragReorder={false}
                                   canPointerDragToGroup={true}
                                   isActive={mod.id === activeModId}
                                   isChecked={selectedIds.has(mod.id)}
                                   groupColor={section.color}
-                                  onSelect={() => onSelectMod(mod.id)}
+                                  onSelect={(e) => handleRowClick(e, mod)}
                                   onContextMenu={() => openModContextMenu(mod)}
                                   onToggleEnabled={(v) => onToggleMod(mod.id, v)}
                                   onToggleChecked={(v, shift) => toggleSelectOne(mod.id, v, shift)}
@@ -1849,11 +2075,11 @@ export function LibraryPage({
                   <ModGridCard
                     key={mod.id}
                     mod={mod}
+                    batchMode={batchMode}
                     isActive={mod.id === activeModId}
                     isChecked={selectedIds.has(mod.id)}
-                    anySelected={selectedIds.size > 0}
                     canPointerDragToGroup={false}
-                    onSelect={() => onSelectMod(mod.id)}
+                    onSelect={(e) => handleRowClick(e, mod)}
                     onContextMenu={() => openModContextMenu(mod)}
                     onToggleEnabled={(v) => onToggleMod(mod.id, v)}
                     onToggleChecked={(v, shift) => toggleSelectOne(mod.id, v, shift)}
@@ -1871,12 +2097,13 @@ export function LibraryPage({
                   <ModListRow
                     key={mod.id}
                     mod={mod}
+                    batchMode={batchMode}
                     canDragReorder={true}
                     canPointerDragToGroup={false}
                     isActive={mod.id === activeModId}
                     isChecked={selectedIds.has(mod.id)}
                     groupColor={modToGroup.get(mod.id)?.color}
-                    onSelect={() => onSelectMod(mod.id)}
+                    onSelect={(e) => handleRowClick(e, mod)}
                     onContextMenu={() => openModContextMenu(mod)}
                     onToggleEnabled={(v) => onToggleMod(mod.id, v)}
                     onToggleChecked={(v, shift) => toggleSelectOne(mod.id, v, shift)}
@@ -1890,12 +2117,13 @@ export function LibraryPage({
                   <ModListRow
                     key={mod.id}
                     mod={mod}
+                    batchMode={batchMode}
                     canDragReorder={false}
                     canPointerDragToGroup={false}
                     isActive={mod.id === activeModId}
                     isChecked={selectedIds.has(mod.id)}
                     groupColor={modToGroup.get(mod.id)?.color}
-                    onSelect={() => onSelectMod(mod.id)}
+                    onSelect={(e) => handleRowClick(e, mod)}
                     onContextMenu={() => openModContextMenu(mod)}
                     onToggleEnabled={(v) => onToggleMod(mod.id, v)}
                     onToggleChecked={(v, shift) => toggleSelectOne(mod.id, v, shift)}
@@ -1973,6 +2201,20 @@ export function LibraryPage({
           >
             <FolderInput className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
             <span className="truncate">{pointerDrag.label}</span>
+          </div>
+        )}
+
+        {/* Floating frosted-glass drag badge for pointer-event drag-to-reorder groups */}
+        {groupReorderDrag && (
+          <div
+            style={{ left: `${groupReorderDrag.x + 14}px`, top: `${groupReorderDrag.y + 14}px` }}
+            className="pointer-events-none fixed z-[80] flex max-w-[240px] items-center gap-2 rounded-xl border border-[var(--accent-border)] bg-[var(--surface-elevated)]/95 px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] shadow-xl backdrop-blur-xl"
+          >
+            <span
+              className="h-2.5 w-2.5 shrink-0 rounded-full"
+              style={{ backgroundColor: groupReorderDrag.color }}
+            />
+            <span className="truncate">{groupReorderDrag.name}</span>
           </div>
         )}
       </div>
