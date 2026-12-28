@@ -2520,6 +2520,26 @@ mod tests {
         assert!(updater::recover_relocated_exe(&exe_path, &[tmp.path().to_path_buf()]));
         assert_eq!(std::fs::read(&exe_path).unwrap(), b"ORIGINAL_BINARY");
         assert!(!relocated.exists());
+
+        // Windows FILE_ATTRIBUTE_TEMPORARY clearing on staged tempfile
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
+
+            let tf = tempfile::Builder::new()
+                .prefix("hd2mm.exe.new.")
+                .tempfile_in(tmp.path())
+                .unwrap();
+            let tp = tf.into_temp_path();
+            updater::clear_temporary_attribute(&tp);
+            let attrs = std::fs::metadata(&tp).unwrap().file_attributes();
+            assert_eq!(
+                attrs & FILE_ATTRIBUTE_TEMPORARY,
+                0,
+                "FILE_ATTRIBUTE_TEMPORARY must be cleared before self-replace copy"
+            );
+        }
     }
 
     #[test]
