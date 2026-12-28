@@ -5,7 +5,7 @@ import * as DialogPrimitive from "@radix-ui/react-dialog";
 import * as DropdownMenuPrimitive from "@radix-ui/react-dropdown-menu";
 import * as SelectPrimitive from "@radix-ui/react-select";
 import { Check, ChevronDown, X } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
+import { motion } from "motion/react";
 import { cn } from "@/lib/cn";
 
 export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
@@ -326,63 +326,68 @@ export function Modal({
 }) {
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
-      <AnimatePresence>
-        {open && (
-          <DialogPrimitive.Portal forceMount>
-            <DialogPrimitive.Overlay asChild>
-              <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.16 }}
-                className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[4px]"
-              />
-            </DialogPrimitive.Overlay>
-            <DialogPrimitive.Content asChild>
-              <motion.div
-                initial={{ opacity: 0, scale: 0.96, y: 8 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 0.97, y: 6 }}
-                transition={{ type: "spring", stiffness: 420, damping: 32 }}
-                className={cn(
-                  "fixed left-1/2 top-1/2 z-50 w-[92vw] -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-5 shadow-2xl focus:outline-none",
-                  maxWidth
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Overlay asChild>
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            transition={{ duration: 0.14 }}
+            className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[4px]"
+          />
+        </DialogPrimitive.Overlay>
+        <DialogPrimitive.Content asChild>
+          <motion.div
+            initial={{ opacity: 0, scale: 0.96, y: 8 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            transition={{ type: "spring", stiffness: 460, damping: 34 }}
+            className={cn(
+              "fixed left-1/2 top-1/2 z-50 w-[92vw] -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-5 shadow-2xl focus:outline-none",
+              maxWidth
+            )}
+          >
+            <div className="mb-4 flex items-start justify-between gap-4">
+              <div className="min-w-0 flex-1">
+                <DialogPrimitive.Title className="truncate text-[15.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+                  {title}
+                </DialogPrimitive.Title>
+                {description && (
+                  <DialogPrimitive.Description className="mt-1 text-xs text-[var(--text-secondary)]">
+                    {description}
+                  </DialogPrimitive.Description>
                 )}
-              >
-                <div className="mb-4 flex items-start justify-between gap-4">
-                  <div className="min-w-0 flex-1">
-                    <DialogPrimitive.Title className="truncate text-[15.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
-                      {title}
-                    </DialogPrimitive.Title>
-                    {description && (
-                      <DialogPrimitive.Description className="mt-1 text-xs text-[var(--text-secondary)]">
-                        {description}
-                      </DialogPrimitive.Description>
-                    )}
-                  </div>
-                  <DialogPrimitive.Close asChild>
-                    <Button variant="ghost" size="icon" className="shrink-0" aria-label="关闭">
-                      <X className="h-4 w-4" />
-                    </Button>
-                  </DialogPrimitive.Close>
-                </div>
-                {children}
-              </motion.div>
-            </DialogPrimitive.Content>
-          </DialogPrimitive.Portal>
-        )}
-      </AnimatePresence>
+              </div>
+              <DialogPrimitive.Close asChild>
+                <Button variant="ghost" size="icon" className="shrink-0" aria-label="关闭">
+                  <X className="h-4 w-4" />
+                </Button>
+              </DialogPrimitive.Close>
+            </div>
+            {children}
+          </motion.div>
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
     </DialogPrimitive.Root>
   );
 }
 
-export const DropdownMenu = DropdownMenuPrimitive.Root;
+/**
+ * Default to `modal={false}` (matching `ContextMenu`) so launching a Radix `<Modal>` from a
+ * `DropdownMenuItem` `onSelect` never races with `DismissableLayer`'s `body { pointer-events: none }`
+ * lock and permanently freezes the window.
+ */
+export function DropdownMenu({
+  modal = false,
+  ...props
+}: React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Root>) {
+  return <DropdownMenuPrimitive.Root modal={modal} {...props} />;
+}
 export const DropdownMenuTrigger = DropdownMenuPrimitive.Trigger;
 
 export function DropdownMenuContent({
   className,
   align = "end",
   sideOffset = 6,
+  onCloseAutoFocus,
   children,
   ...props
 }: React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Content>) {
@@ -392,6 +397,14 @@ export function DropdownMenuContent({
         align={align}
         sideOffset={sideOffset}
         collisionPadding={8}
+        onCloseAutoFocus={(e) => {
+          onCloseAutoFocus?.(e);
+          // Only suppress trigger refocus when selecting a menu item opened a blocking Dialog,
+          // preserving normal keyboard focus return for non-dialog items and Escape dismissal.
+          if (document.querySelector('[role="dialog"], [role="alertdialog"]')) {
+            e.preventDefault();
+          }
+        }}
         className={cn(
           "z-[60] min-w-[186px] max-w-[260px] overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface-elevated)]/96 p-1.5 shadow-[0_14px_38px_rgba(0,0,0,0.22)] backdrop-blur-2xl outline-none",
           className
