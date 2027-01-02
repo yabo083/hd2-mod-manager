@@ -321,6 +321,33 @@ pub fn update_group(
     Ok(updated)
 }
 
+/// Fast-path collapse toggle that mutates ONLY `mod_groups.json` without scanning every Mod
+/// directory on disk once `mod_groups.json` has been initialized. Falls back to `update_group`
+/// on first-run or uninitialized files so starter groups & migrations are persisted cleanly.
+pub fn set_group_collapsed(
+    paths: &AppPaths,
+    group_id: &str,
+    collapsed: bool,
+) -> Result<(), String> {
+    if !paths.groups_file().is_file() {
+        let _ = update_group(paths, group_id, None, None, Some(collapsed))?;
+        return Ok(());
+    }
+    let mut file = load_groups_file_strict(paths)?;
+    if !file.initialized {
+        let _ = update_group(paths, group_id, None, None, Some(collapsed))?;
+        return Ok(());
+    }
+    let Some(grp) = file.groups.iter_mut().find(|g| g.id == group_id) else {
+        return Err(format!("未找到分组：{group_id}"));
+    };
+    if grp.collapsed != collapsed {
+        grp.collapsed = collapsed;
+        persist_groups_file(paths, &file)?;
+    }
+    Ok(())
+}
+
 /// Delete a group container; all member Mods remain installed and return to Default/Ungrouped.
 pub fn delete_group(paths: &AppPaths, group_id: &str) -> Result<(), String> {
     let (mut file, mods) = load_or_init_for_write(paths)?;

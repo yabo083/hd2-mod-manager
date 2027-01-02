@@ -84,16 +84,34 @@ export interface ArchiveConflict {
   entries: ArchiveConflictEntry[];
 }
 
+export interface DeployDiffSummary {
+  state: "unconfigured" | "synced" | "dirty";
+  added_or_updated: number;
+  removed: number;
+  disk_modified: number;
+  mode_changed: number;
+  game_dir_drifted: number;
+  reasons: string[];
+  last_deployed_at: number | null;
+}
+
 export interface DeployStatusSummary {
   install_dir: string | null;
   base_dir: string;
   can_hardlink: boolean;
   is_dirty: boolean;
+  diff: DeployDiffSummary;
   enabled_mod_count: number;
   total_mod_count: number;
   total_patch_files: number;
   total_bytes: number;
   conflicts: ArchiveConflict[];
+}
+
+export interface WorkspaceDiskChangedEvent {
+  kind: "mods" | "game_data" | "config";
+  kinds: Array<"mods" | "game_data" | "config">;
+  paths: string[];
 }
 
 export interface CacheStats {
@@ -301,6 +319,8 @@ export const api = {
       color: params.color ?? null,
       collapsed: params.collapsed ?? null,
     }),
+  setGroupCollapsed: (groupId: string, collapsed: boolean) =>
+    invoke<number>("set_group_collapsed", { groupId, collapsed }),
   deleteGroup: (groupId: string) => invoke<LibrarySnapshot>("delete_group", { groupId }),
   reorderGroups: (orderedIds: string[]) =>
     invoke<LibrarySnapshot>("reorder_groups", { orderedIds }),

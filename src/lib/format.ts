@@ -17,6 +17,24 @@ export function formatDateShort(unixSeconds: number): string {
   return `${yy}/${mm}/${dd}`;
 }
 
+export function formatTimeShort(unixSeconds: number): string {
+  if (!unixSeconds || unixSeconds <= 0) return "";
+  const d = new Date(unixSeconds * 1000);
+  const now = new Date();
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  if (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  ) {
+    return `${hh}:${mi}`;
+  }
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${mm}/${dd} ${hh}:${mi}`;
+}
+
 export function toAssetUrl(localPath: string | null | undefined): string | null {
   if (!localPath) return null;
   try {

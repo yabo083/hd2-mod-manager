@@ -20,6 +20,14 @@ Project-level engineering guidelines for AI coding agents working on this reposi
    - Verify zero personal paths, emails, tokens, cookies, or local credentials exist in tracked files or commit metadata.
    - Squash-merge via `gh pr merge --squash --delete-branch` and sync local `main`.
 
+## Independent Reviewer Subagent Convention
+
+When the user asks for **"主写子审"**, **"子审"**, or mentions the short alias **`ds4.1`**, invoke the Powertools external subagent (`agy-powertools_external` -> `external_worker_run`) with:
+- `target`: `"mod:omp::r4/deepseek-v4.1-flash"` (also configured as the default OMP worker target)
+- `reasoningEffort`: `"high"`
+- `permission`: `"read-only"`
+- Perform an independent diff/logic/security/i18n review before merging each PR.
+
 ## Architecture & Invariants
 
 - **Desktop Host & Core Engine**: Tauri 2 + pure Rust (`src-tauri/src/core/`), Windows 11 native WebView2 (DirectWrite GPU + Mica).

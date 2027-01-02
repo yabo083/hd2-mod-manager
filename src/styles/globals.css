@@ -280,6 +280,36 @@ input[type="range"].hd2-slider:focus-visible {
   display: none;
 }
 
+/* Smooth intrinsic-size group accordion (modern-web-guidance `accordion` + `animate-to-intrinsic-sizes`) */
+.hd2-group-section {
+  contain: style;
+}
+
+.hd2-collapsible {
+  interpolate-size: allow-keywords;
+  display: block;
+  overflow: clip;
+  block-size: auto;
+  opacity: 1;
+  content-visibility: visible;
+}
+
+.hd2-collapsible[data-open="false"] {
+  block-size: 0;
+  opacity: 0;
+  content-visibility: hidden;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hd2-collapsible {
+    transition:
+      block-size 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 180ms ease,
+      content-visibility 220ms allow-discrete;
+  }
+}
+
 /* Native Frosted-Glass Toast System (matches Obsidian / Alabaster Acrylic UI) */
 [data-sonner-toaster] {
   font-family: var(--font-sans) !important;

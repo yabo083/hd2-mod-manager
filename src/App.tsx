@@ -109,6 +109,19 @@ export function App() {
   activeModIdRef.current = activeModId;
   // Debounce timer for `onCacheUpdated` so cover hydration batches never storm get_snapshot.
   const cacheUpdatedTimerRef = useRef<number | null>(null);
+  // Debounce timer for external disk watcher events so burst edits coalesce cleanly.
+  const diskWatchTimerRef = useRef<number | null>(null);
+  // Defer external disk refreshes that arrive while a deploy/import is busy.
+  const pendingDiskRefreshRef = useRef(false);
+  // Throttle timestamp for window-focus refresh checks.
+  const lastFocusRefreshRef = useRef(0);
+  // Latest external disk refresh handler (keeps mount-only listeners free of stale closures).
+  const latestDiskRefreshRef = useRef<() => void>(() => {});
+  // In-flight optimistic collapse overlays, per-group serialized IPC queues, and server states.
+  const pendingCollapseRef = useRef<Map<string, { collapsed: boolean; reqId: number }>>(new Map());
+  const serverCollapsedRef = useRef<Map<string, boolean>>(new Map());
+  const collapseChainsRef = useRef<Map<string, Promise<void>>>(new Map());
+  const collapseReqSeqRef = useRef(0);
   // Always points at the newest `drainPendingNxm` so the mount-only event listeners never
   // close over a stale snapshot. Assigned at the end of each render.
   const latestDrainNxmRef = useRef<() => void>(() => {});
@@ -142,28 +155,43 @@ export function App() {
   const applyMonotonicSnapshot = useCallback((next: LibrarySnapshot): boolean => {
     if (next.snapshot_seq < lastSnapSeqRef.current) return false;
     lastSnapSeqRef.current = next.snapshot_seq;
+    // Record server-confirmed collapse states and overlay any still-in-flight optimistic toggles.
+    const nextServerCollapsed = new Map<string, boolean>();
+    for (const g of next.groups) {
+      nextServerCollapsed.set(g.id, g.collapsed);
+    }
+    serverCollapsedRef.current = nextServerCollapsed;
+    const mergedGroups =
+      pendingCollapseRef.current.size > 0
+        ? next.groups.map((g) => {
+            const pend = pendingCollapseRef.current.get(g.id);
+            return pend ? { ...g, collapsed: pend.collapsed } : g;
+          })
+        : next.groups;
+
     setSnap((prev) => {
+      const mergedNext = mergedGroups === next.groups ? next : { ...next, groups: mergedGroups };
       // Preserve in-flight debounced opacity / accent drags until their writes land.
       if (
         prev &&
         (opacitySaveTimerRef.current !== null || accentSaveTimerRef.current !== null)
       ) {
         return {
-          ...next,
+          ...mergedNext,
           settings: {
-            ...next.settings,
+            ...mergedNext.settings,
             surface_opacity:
               opacitySaveTimerRef.current !== null
                 ? prev.settings.surface_opacity
-                : next.settings.surface_opacity,
+                : mergedNext.settings.surface_opacity,
             accent_color:
               accentSaveTimerRef.current !== null
                 ? prev.settings.accent_color
-                : next.settings.accent_color,
+                : mergedNext.settings.accent_color,
           },
         };
       }
-      return next;
+      return mergedNext;
     });
     return true;
   }, []);
@@ -205,7 +233,11 @@ export function App() {
       s.settings.accent_color,
       s.os_dark
     );
-  }, [applyMonotonicSnapshot, applyVisualSettings]);
+    const currentModId = activeModIdRef.current;
+    if (currentModId && s.mods.some((m) => m.id === currentModId)) {
+      void refreshActiveGroups(currentModId);
+    }
+  }, [applyMonotonicSnapshot, applyVisualSettings, refreshActiveGroups]);
 
   const markTaskFailed = useCallback((taskId: string, message: string) => {
     setTasks((prev) =>
@@ -306,6 +338,10 @@ export function App() {
         window.clearTimeout(accentSaveTimerRef.current);
         accentSaveTimerRef.current = null;
       }
+      if (diskWatchTimerRef.current !== null) {
+        window.clearTimeout(diskWatchTimerRef.current);
+        diskWatchTimerRef.current = null;
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -364,6 +400,23 @@ export function App() {
       void latestDrainNxmRef.current();
     });
 
+    const unlistenDiskChanged = listen("workspace-disk-changed", () => {
+      if (diskWatchTimerRef.current !== null) {
+        window.clearTimeout(diskWatchTimerRef.current);
+      }
+      diskWatchTimerRef.current = window.setTimeout(() => {
+        diskWatchTimerRef.current = null;
+        latestDiskRefreshRef.current();
+      }, 120);
+    });
+
+    const unlistenFocusCheck = listen("workspace-focus-check", () => {
+      const now = Date.now();
+      if (now - lastFocusRefreshRef.current < 1500) return;
+      lastFocusRefreshRef.current = now;
+      latestDiskRefreshRef.current();
+    });
+
     const unlistenEnter = listen("tauri://drag-enter", () => setDragHovering(true));
     const unlistenLeave = listen("tauri://drag-leave", () => setDragHovering(false));
     const unlistenDrop = listen<{ paths: string[] }>("tauri://drag-drop", (ev) => {
@@ -383,6 +436,8 @@ export function App() {
       void unlistenProgress.then((f) => f());
       void unlistenUpdate.then((f) => f());
       void unlistenNxmPending.then((f) => f());
+      void unlistenDiskChanged.then((f) => f());
+      void unlistenFocusCheck.then((f) => f());
       void unlistenEnter.then((f) => f());
       void unlistenLeave.then((f) => f());
       void unlistenDrop.then((f) => f());
@@ -403,19 +458,33 @@ export function App() {
     setActiveModId(modId);
   }, []);
 
-  const handleSelectMod = async (modId: string) => {
-    selectMod(modId);
-    await refreshActiveGroups(modId);
-  };
-
-  const handleToggleMod = async (modId: string, enabled: boolean) => {
-    try {
-      const next = await api.toggleMods([modId], enabled);
-      applyMonotonicSnapshot(next);
-    } catch (e) {
-      toast.error(`切换失败：${String(e)}`);
+  // Drain any external disk refresh that was deferred while a deploy/import operation was busy.
+  useEffect(() => {
+    if (!busy && pendingDiskRefreshRef.current) {
+      pendingDiskRefreshRef.current = false;
+      void loadSnapshot().catch(() => {});
     }
-  };
+  }, [busy, loadSnapshot]);
+
+  const handleSelectMod = useCallback(
+    async (modId: string) => {
+      selectMod(modId);
+      await refreshActiveGroups(modId);
+    },
+    [selectMod, refreshActiveGroups]
+  );
+
+  const handleToggleMod = useCallback(
+    async (modId: string, enabled: boolean) => {
+      try {
+        const next = await api.toggleMods([modId], enabled);
+        applyMonotonicSnapshot(next);
+      } catch (e) {
+        toast.error(`切换失败：${String(e)}`);
+      }
+    },
+    [applyMonotonicSnapshot]
+  );
 
   const handleBatchToggle = async (modIds: string[], enabled: boolean) => {
     try {
@@ -447,14 +516,17 @@ export function App() {
     }
   };
 
-  const handleReorderMods = async (orderedIds: string[]) => {
-    try {
-      const next = await api.reorderMods(orderedIds);
-      applyMonotonicSnapshot(next);
-    } catch (e) {
-      toast.error(String(e));
-    }
-  };
+  const handleReorderMods = useCallback(
+    async (orderedIds: string[]) => {
+      try {
+        const next = await api.reorderMods(orderedIds);
+        applyMonotonicSnapshot(next);
+      } catch (e) {
+        toast.error(String(e));
+      }
+    },
+    [applyMonotonicSnapshot]
+  );
 
   const handleSaveModMeta = async (payload: {
     id: string;
@@ -566,6 +638,136 @@ export function App() {
     }
   };
 
+  /**
+   * Enqueue a single-group collapse persistence write on that group's sequential promise chain so
+   * rapid double-clicks can never overlap or resolve out of commit order.
+   */
+  const enqueueGroupCollapse = useCallback(
+    (groupId: string, collapsed: boolean, reqId: number): Promise<void> => {
+      const prev = collapseChainsRef.current.get(groupId) ?? Promise.resolve();
+      const next = prev
+        .catch(() => {})
+        .then(async () => {
+          // If a newer toggle for this same group superseded us while queued, skip the stale write.
+          const latest = pendingCollapseRef.current.get(groupId);
+          if (latest && latest.reqId !== reqId) return;
+          const newSeq = await api.setGroupCollapsed(groupId, collapsed);
+          if (newSeq > lastSnapSeqRef.current) {
+            lastSnapSeqRef.current = newSeq;
+          }
+          serverCollapsedRef.current.set(groupId, collapsed);
+          const cur = pendingCollapseRef.current.get(groupId);
+          if (cur?.reqId === reqId) {
+            pendingCollapseRef.current.delete(groupId);
+          }
+        });
+      collapseChainsRef.current.set(groupId, next);
+      return next;
+    },
+    []
+  );
+
+  /** Zero-latency optimistic group collapse/expand persisted via serialized lightweight IPC. */
+  const handleToggleGroupCollapsed = useCallback(
+    (groupId: string, collapsed: boolean) => {
+      const reqId = ++collapseReqSeqRef.current;
+      pendingCollapseRef.current.set(groupId, { collapsed, reqId });
+      setSnap((prev) =>
+        prev
+          ? {
+              ...prev,
+              groups: prev.groups.map((g) => (g.id === groupId ? { ...g, collapsed } : g)),
+            }
+          : prev
+      );
+      void enqueueGroupCollapse(groupId, collapsed, reqId).catch((e) => {
+        const cur = pendingCollapseRef.current.get(groupId);
+        if (cur?.reqId === reqId) {
+          pendingCollapseRef.current.delete(groupId);
+          const confirmed = serverCollapsedRef.current.get(groupId) ?? !collapsed;
+          setSnap((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  groups: prev.groups.map((g) =>
+                    g.id === groupId ? { ...g, collapsed: confirmed } : g
+                  ),
+                }
+              : prev
+          );
+        }
+        toast.error(String(e));
+      });
+    },
+    [enqueueGroupCollapse]
+  );
+
+  const handleToggleAllGroupsCollapsed = useCallback(
+    (collapsed: boolean, groupIds: string[]) => {
+      if (groupIds.length === 0) return;
+      const reqIds = new Map<string, number>();
+      for (const gid of groupIds) {
+        const reqId = ++collapseReqSeqRef.current;
+        reqIds.set(gid, reqId);
+        pendingCollapseRef.current.set(gid, { collapsed, reqId });
+      }
+      const targetSet = new Set(groupIds);
+      setSnap((prev) =>
+        prev
+          ? {
+              ...prev,
+              groups: prev.groups.map((g) =>
+                targetSet.has(g.id) ? { ...g, collapsed } : g
+              ),
+            }
+          : prev
+      );
+      void Promise.allSettled(
+        groupIds.map((gid) => enqueueGroupCollapse(gid, collapsed, reqIds.get(gid)!))
+      ).then((results) => {
+        const failedIds: string[] = [];
+        let firstError: unknown = null;
+        results.forEach((res, idx) => {
+          if (res.status === "rejected") {
+            const gid = groupIds[idx];
+            const expectedReqId = reqIds.get(gid);
+            const cur = pendingCollapseRef.current.get(gid);
+            if (firstError === null) firstError = res.reason;
+            if (cur?.reqId === expectedReqId) {
+              failedIds.push(gid);
+            }
+          }
+        });
+        if (failedIds.length > 0) {
+          // Immediately restore failed groups to their last server-confirmed state before
+          // clearing pending entries and scheduling an authoritative refresh.
+          const failedSet = new Set(failedIds);
+          setSnap((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  groups: prev.groups.map((g) =>
+                    failedSet.has(g.id)
+                      ? { ...g, collapsed: serverCollapsedRef.current.get(g.id) ?? !collapsed }
+                      : g
+                  ),
+                }
+              : prev
+          );
+          for (const gid of failedIds) {
+            const cur = pendingCollapseRef.current.get(gid);
+            if (cur?.reqId === reqIds.get(gid)) {
+              pendingCollapseRef.current.delete(gid);
+            }
+          }
+          toast.error(String(firstError));
+          void loadSnapshot().catch(() => {});
+        }
+      });
+    },
+    [enqueueGroupCollapse, loadSnapshot]
+  );
+
   const handleDeleteGroup = (group: ModGroup) => {
     setConfirmState({
       title: `解散分组「${group.name}」？`,
@@ -635,8 +837,15 @@ export function App() {
    * callers (e.g. launch-game, profile quick-switch) can abort instead of launching a broken game.
    */
   const handleDeploy = async (): Promise<boolean> => {
-    if (!snap?.status.install_dir) {
-      toast.warning("请先在「账号与设置」中配置 Helldivers 2 的 data 目录");
+    if (!snap?.status.install_dir || snap.status.diff?.state === "unconfigured") {
+      const missingDir =
+        Boolean(snap?.status.install_dir) &&
+        snap?.status.diff?.reasons?.includes("install_dir_missing");
+      toast.warning(
+        missingDir
+          ? t("library.syncTooltipMissingDir")
+          : "请先在「账号与设置」中配置 Helldivers 2 的 data 目录"
+      );
       setPage("settings");
       return false;
     }
@@ -1178,9 +1387,16 @@ export function App() {
     snap?.settings.theme === "dark" ||
     ((snap?.settings.theme ?? "system") === "system" && systemDark);
 
-  // Keep the mount-only `nxm-link-pending` listener pointed at the newest drain closure.
+  // Keep the mount-only `nxm-link-pending` and FS-watcher listeners pointed at the newest closures.
   latestDrainNxmRef.current = () => {
     void drainPendingNxm();
+  };
+  latestDiskRefreshRef.current = () => {
+    if (busy) {
+      pendingDiskRefreshRef.current = true;
+      return;
+    }
+    void loadSnapshot().catch(() => {});
   };
 
   /**
@@ -1471,19 +1687,21 @@ export function App() {
                 activeGroups={activeGroups}
                 busy={busy}
                 onViewModeChange={(v) => void handleLibraryViewChange(v)}
-                onSelectMod={(id) => void handleSelectMod(id)}
+                onSelectMod={handleSelectMod}
                 onCloseDetail={() => selectMod(null)}
-                onToggleMod={(id, en) => void handleToggleMod(id, en)}
+                onToggleMod={handleToggleMod}
                 onBatchToggle={(ids, en) => void handleBatchToggle(ids, en)}
                 onLockMods={(ids) => void handleLockMods(ids)}
                 onUnlockMods={(ids) => void handleUnlockMods(ids)}
-                onReorderMods={(ids) => void handleReorderMods(ids)}
+                onReorderMods={handleReorderMods}
                 onSaveModMeta={handleSaveModMeta}
                 onSaveModOptions={handleSaveModOptions}
                 onDeleteMod={(m) => void handleDeleteMod(m)}
                 onBatchDeleteMods={(targets) => handleBatchDeleteMods(targets)}
                 onCreateGroup={handleCreateGroup}
                 onUpdateGroup={handleUpdateGroup}
+                onToggleGroupCollapsed={handleToggleGroupCollapsed}
+                onToggleAllGroupsCollapsed={handleToggleAllGroupsCollapsed}
                 onDeleteGroup={handleDeleteGroup}
                 onReorderGroups={(ids) => void handleReorderGroups(ids)}
                 onAssignModsToGroup={(ids, gid) => void handleAssignModsToGroup(ids, gid)}

@@ -574,11 +574,18 @@ fn call_tool(paths: &AppPaths, name: &str, args: &Value) -> Result<Value, String
             let install_dir = config::load_install_dir(paths);
             let mods = repository::list_mods(paths);
             let plan = deploy::build_plan(paths, Some(&mods));
+            let diff = deploy::compute_diff(
+                paths,
+                install_dir.as_deref(),
+                &settings.deploy_mode,
+                &plan,
+            );
             Ok(json!({
                 "base_dir": paths.base_dir.to_string_lossy(),
                 "install_dir": install_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
                 "can_hardlink": deploy::can_hardlink(paths, install_dir.as_deref()),
-                "is_dirty": deploy::is_dirty(paths, install_dir.as_deref(), &settings.deploy_mode, &plan),
+                "is_dirty": diff.state == "dirty",
+                "diff": diff,
                 "enabled_mod_count": plan.enabled_mod_count,
                 "total_mod_count": mods.len(),
                 "total_patch_files": plan.files.len(),
