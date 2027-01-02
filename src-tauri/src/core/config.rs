@@ -97,6 +97,13 @@ pub fn load_settings(paths: &AppPaths) -> AppSettings {
     ) {
         settings.duplicate_import_policy = parsed.duplicate_import_policy;
     }
+    if let Some(mirror) = crate::core::updater::normalize_mirror_setting(&parsed.github_mirror) {
+        settings.github_mirror = mirror;
+    } else if !parsed.github_mirror.trim().is_empty() {
+        // Fail closed to official GitHub Direct if a hand-edited/corrupted settings.yml contains
+        // an invalid mirror value (missing key still defaults to "auto" via serde default).
+        settings.github_mirror = "direct".to_string();
+    }
     if matches!(
         parsed.star_prompt_status.as_str(),
         "pending" | "snoozed" | "dismissed" | "starred"

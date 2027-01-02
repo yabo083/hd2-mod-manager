@@ -95,6 +95,7 @@ export interface AppSettings {
   accent_color: string;
   language: "system" | "zh-CN" | "en-US";
   duplicate_import_policy: "ask" | "overwrite" | "keep_both";
+  github_mirror: string;
   star_prompt_status: StarPromptStatus;
   star_prompt_snooze_until: number;
   window_width: number;
@@ -437,6 +438,7 @@ export const api = {
     accentColor?: string;
     language?: string;
     duplicateImportPolicy?: "ask" | "overwrite" | "keep_both";
+    githubMirror?: string;
     starPromptStatus?: StarPromptStatus;
     starPromptSnoozeUntil?: number;
   }) =>
@@ -449,6 +451,7 @@ export const api = {
       accentColor: params.accentColor,
       language: params.language,
       duplicateImportPolicy: params.duplicateImportPolicy,
+      githubMirror: params.githubMirror,
       starPromptStatus: params.starPromptStatus,
       starPromptSnoozeUntil: params.starPromptSnoozeUntil,
     }),

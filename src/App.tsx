@@ -47,7 +47,7 @@ import { formatBytes, toAssetUrl } from "@/lib/format";
 import { useTranslation } from "react-i18next";
 import { setAppLanguage, type LanguageSetting } from "@/lib/i18n";
 import { applyAccentTokens, DEFAULT_ACCENT_HEX, normalizeHexColor } from "@/lib/theme";
-import { Button, Modal } from "@/components/ui/primitives";
+import { Button, Modal, Select } from "@/components/ui/primitives";
 import { ContextMenuProvider, type ContextMenuItem } from "@/components/ContextMenu";
 import { GlobalTooltipLayer } from "@/components/GlobalTooltip";
 import { MarkdownView } from "@/components/MarkdownView";
@@ -1382,6 +1382,18 @@ export function App() {
     }
   };
 
+  const handleGithubMirrorChange = async (githubMirror: string): Promise<boolean> => {
+    try {
+      const next = await api.updateSettings({ githubMirror });
+      applyMonotonicSnapshot(next);
+      toast.success(t("settings.mirrorSavedToast"));
+      return true;
+    } catch (e) {
+      toast.error(String(e));
+      return false;
+    }
+  };
+
   const handleToggleFavorite = async (mod: RemoteMod) => {
     try {
       const [added, list] = await api.toggleFavorite(mod);
@@ -2032,6 +2044,7 @@ export function App() {
                 onOpacityChange={(o) => void handleOpacityChange(o)}
                 onDeployModeChange={(m) => void handleDeployModeChange(m)}
                 onDuplicatePolicyChange={(p) => void handleDuplicatePolicyChange(p)}
+                onGithubMirrorChange={handleGithubMirrorChange}
                 onSelectGameDir={() => void handleSelectGameDir()}
                 onOpenDataDir={() =>
                   void api.openLocalDir(snap.status.base_dir).catch((e) => toast.error(String(e)))
@@ -2226,9 +2239,47 @@ export function App() {
                 </div>
               </div>
             ) : (
-              <div className="flex items-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-card)] px-3.5 py-2.5 text-[11.5px] text-[var(--text-secondary)]">
-                <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-500" />
-                <span>{t("update.integrityHint")}</span>
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-card)] px-3.5 py-2">
+                  <span className="text-xs font-medium text-[var(--text-secondary)]">
+                    {t("update.mirrorLabel")}
+                  </span>
+                  {(() => {
+                    const currentMirror = snap?.settings.github_mirror || "auto";
+                    const builtinValues = [
+                      "auto",
+                      "gh-proxy.com",
+                      "ghfast.top",
+                      "ghproxy.net",
+                      "github.akams.cn",
+                      "direct",
+                    ];
+                    const isCustom = !builtinValues.includes(currentMirror);
+                    const opts = [
+                      { value: "auto", label: t("settings.mirrorAuto") },
+                      { value: "gh-proxy.com", label: t("settings.mirrorGhProxy") },
+                      { value: "ghfast.top", label: t("settings.mirrorGhFast") },
+                      { value: "ghproxy.net", label: t("settings.mirrorGhProxyNet") },
+                      { value: "github.akams.cn", label: t("settings.mirrorAkams") },
+                      { value: "direct", label: t("settings.mirrorDirect") },
+                      ...(isCustom
+                        ? [{ value: currentMirror, label: currentMirror.replace(/^https:\/\//, "") }]
+                        : []),
+                    ];
+                    return (
+                      <Select
+                        value={currentMirror}
+                        onValueChange={(v) => void handleGithubMirrorChange(v)}
+                        options={opts}
+                        className="w-56"
+                      />
+                    );
+                  })()}
+                </div>
+                <div className="flex items-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-card)] px-3.5 py-2.5 text-[11.5px] text-[var(--text-secondary)]">
+                  <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-500" />
+                  <span>{t("update.integrityHint")}</span>
+                </div>
               </div>
             )}
 

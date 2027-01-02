@@ -130,6 +130,8 @@ pub struct AppSettings {
     pub language: String,
     #[serde(default = "default_duplicate_import_policy")]
     pub duplicate_import_policy: String,
+    #[serde(default = "default_github_mirror")]
+    pub github_mirror: String,
     #[serde(default = "default_star_prompt_status")]
     pub star_prompt_status: String,
     #[serde(default)]
@@ -164,6 +166,9 @@ fn default_language() -> String {
 fn default_duplicate_import_policy() -> String {
     "ask".to_string()
 }
+fn default_github_mirror() -> String {
+    "auto".to_string()
+}
 fn default_star_prompt_status() -> String {
     "pending".to_string()
 }
@@ -185,6 +190,7 @@ impl Default for AppSettings {
             accent_color: default_accent_color(),
             language: default_language(),
             duplicate_import_policy: default_duplicate_import_policy(),
+            github_mirror: default_github_mirror(),
             star_prompt_status: default_star_prompt_status(),
             star_prompt_snooze_until: 0,
             window_width: default_width(),
