@@ -33,6 +33,7 @@ use crate::core::safety;
 use crate::core::store;
 use crate::core::updater::{self, UpdateCheckResult};
 use crate::core::war_api;
+use crate::core::watcher::{self, WatcherSuppression, WorkspaceWatcherHandle};
 
 pub struct AppState {
     pub paths: AppPaths,
@@ -49,6 +50,41 @@ pub struct AppState {
     /// Lossless FIFO handoff for `nxm://` URIs. URIs are pushed by the CLI startup scan and by
     /// the single-instance callback, then drained exactly once by the frontend.
     pub pending_nxm: Arc<std::sync::Mutex<VecDeque<String>>>,
+    /// Shared suppression guard so internal GUI write-lock mutations do not echo back as
+    /// external `"workspace-disk-changed"` events.
+    pub watcher_suppression: Arc<WatcherSuppression>,
+    /// Live background filesystem watcher handle (populated during Tauri `.setup()`).
+    pub watcher: Arc<std::sync::Mutex<Option<WorkspaceWatcherHandle>>>,
+}
+
+/// Run a mutating closure while holding BOTH the in-process `op_lock` and the cross-process
+/// HD2MM workspace lock, suppressing only the specified watcher categories while the lock is held.
+async fn with_write_lock_scoped_async<T, F>(
+    state: &State<'_, AppState>,
+    suppress_mask: u8,
+    f: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppPaths) -> Result<T, String> + Send + 'static,
+{
+    let op_lock = Arc::clone(&state.op_lock);
+    let paths = state.paths.clone();
+    let suppression = Arc::clone(&state.watcher_suppression);
+    tokio::task::spawn_blocking(move || {
+        // Acquire the workspace lock FIRST so external writers (--cli / --mcp) holding the lock
+        // ahead of us are never suppressed while we wait.
+        let guard = store::acquire_write_lock(&op_lock, &paths, store::WORKSPACE_LOCK_TIMEOUT)?;
+        let suppress = suppression.begin_scoped(suppress_mask);
+        let out = f(&paths);
+        // Drop suppression before releasing the workspace lock so any waiting CLI/MCP writer
+        // that acquires `hd2mm.lock` immediately after us is NEVER suppressed.
+        drop(suppress);
+        drop(guard);
+        out
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Run a mutating closure while holding BOTH the in-process `op_lock` and the cross-process
@@ -60,16 +96,7 @@ where
     T: Send + 'static,
     F: FnOnce(&AppPaths) -> Result<T, String> + Send + 'static,
 {
-    let op_lock = Arc::clone(&state.op_lock);
-    let paths = state.paths.clone();
-    tokio::task::spawn_blocking(move || {
-        let guard = store::acquire_write_lock(&op_lock, &paths, store::WORKSPACE_LOCK_TIMEOUT)?;
-        let out = f(&paths);
-        drop(guard);
-        out
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    with_write_lock_scoped_async(state, watcher::CAT_ALL, f).await
 }
 
 /// Owned-`AppPaths` convenience flavour of [`with_write_lock_async`] for the heavy
@@ -138,13 +165,15 @@ fn build_library_snapshot_inner(
     }
 
     let can_hl = deploy::can_hardlink(paths, install_dir.as_deref());
-    let dirty = deploy::is_dirty(paths, install_dir.as_deref(), &settings.deploy_mode, &plan);
+    let diff = deploy::compute_diff(paths, install_dir.as_deref(), &settings.deploy_mode, &plan);
+    let dirty = diff.state == "dirty";
 
     let status = DeployStatusSummary {
         install_dir: install_dir.map(|p| p.to_string_lossy().to_string()),
         base_dir: paths.base_dir.to_string_lossy().to_string(),
         can_hardlink: can_hl,
         is_dirty: dirty,
+        diff,
         enabled_mod_count: plan.enabled_mod_count,
         total_mod_count: mods.len(),
         total_patch_files: plan.files.len(),
@@ -402,6 +431,24 @@ async fn update_group(
 }
 
 #[tauri::command]
+async fn set_group_collapsed(
+    state: State<'_, AppState>,
+    group_id: String,
+    collapsed: bool,
+) -> Result<u64, String> {
+    let seq_counter = Arc::clone(&state.snapshot_seq);
+    // Suppress ONLY `CAT_CONFIG` (`mod_groups.json`) so concurrent external `mods/` or `game_data/`
+    // edits are never suppressed, and bump `snapshot_seq` INSIDE the workspace lock so returned
+    // sequence order strictly matches commit order.
+    with_write_lock_scoped_async(&state, watcher::CAT_CONFIG, move |paths| {
+        groups::set_group_collapsed(paths, &group_id, collapsed)?;
+        let seq = seq_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(seq)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn delete_group(
     state: State<'_, AppState>,
     group_id: String,
@@ -576,10 +623,16 @@ async fn set_install_dir(
     .await
     .map_err(|e| e.to_string())??;
 
+    let resolved_for_watch = resolved.clone();
     with_write_lock_async(&state, move |paths| {
         config::save_install_dir(paths, &resolved)
     })
     .await?;
+    if let Ok(guard) = state.watcher.lock() {
+        if let Some(ref handle) = *guard {
+            handle.set_install_dir(Some(resolved_for_watch));
+        }
+    }
     build_snapshot_async(&state).await
 }
 
@@ -1350,6 +1403,13 @@ pub fn run() {
             op_lock: Arc::new(std::sync::Mutex::new(())),
             snapshot_seq: Arc::new(AtomicU64::new(0)),
             pending_nxm,
+            watcher_suppression: Arc::new(WatcherSuppression::new()),
+            watcher: Arc::new(std::sync::Mutex::new(None)),
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Focused(true) = event {
+                let _ = window.emit("workspace-focus-check", ());
+            }
         })
         .setup(move |app| {
             // Safe to sweep `.old`/`.new.*` only after `single_instance` confirms we are the sole instance.
@@ -1360,6 +1420,21 @@ pub fn run() {
             let asset_scope = app.asset_protocol_scope();
             let _ = asset_scope.allow_directory(state.paths.mods_dir(), true);
             let _ = asset_scope.allow_directory(state.paths.cover_cache_dir(), true);
+
+            // Start real-time filesystem watcher for `mods/`, workspace config, and game `data/`.
+            let initial_install_dir = config::load_install_dir(&state.paths);
+            let app_for_watch = app.handle().clone();
+            let watcher_handle = watcher::spawn_workspace_watcher(
+                state.paths.clone(),
+                initial_install_dir,
+                Arc::clone(&state.watcher_suppression),
+                move |ev| {
+                    let _ = app_for_watch.emit("workspace-disk-changed", ev);
+                },
+            );
+            if let Ok(mut guard) = state.watcher.lock() {
+                *guard = Some(watcher_handle);
+            }
 
             let settings = config::load_settings(&state.paths);
             if let Some(win) = app.get_webview_window("main") {
@@ -1386,6 +1461,7 @@ pub fn run() {
             batch_delete_mods,
             create_group,
             update_group,
+            set_group_collapsed,
             delete_group,
             reorder_groups,
             assign_mods_to_group,
@@ -3399,5 +3475,270 @@ mod tests {
         s.duplicate_import_policy = "overwrite".into();
         config::save_settings(&paths, &s).unwrap();
         assert_eq!(config::load_settings(&paths).duplicate_import_policy, "overwrite");
+    }
+
+    #[test]
+    fn test_compute_diff_detects_disk_inode_and_game_dir_drift() {
+        let tmp = tempdir().unwrap();
+        let app_root = tmp.path().join("HD2MM");
+        let game_data = tmp.path().join("Game").join("data");
+        std::fs::create_dir_all(&game_data).unwrap();
+        let paths = AppPaths::new(app_root);
+        paths.ensure_runtime_dirs().unwrap();
+
+        let mdir = paths.mods_dir().join("watch_mod");
+        let pdir = mdir.join("payloads").join("default");
+        std::fs::create_dir_all(&pdir).unwrap();
+        let src_patch = pdir.join("9ba626afa44a3aa3.patch_0");
+        std::fs::write(&src_patch, b"V1_DATA").unwrap();
+
+        let meta = ModMeta {
+            id: "watch_mod".into(),
+            guid: String::new(),
+            name: "Watch Mod".into(),
+            author: String::new(),
+            link: String::new(),
+            order: 0,
+            enabled: true,
+            description: String::new(),
+            category: String::new(),
+            preview: None,
+            mod_dir: mdir.to_string_lossy().to_string(),
+            preview_abs: None,
+            payload_mtime: 0.0,
+            total_bytes: 0,
+            is_locked: false,
+            conflict_count: 0,
+            option_count: 1,
+        };
+        repository::save_meta(&meta).unwrap();
+
+        // 1. Unconfigured install_dir
+        let plan = deploy::build_plan(&paths, None);
+        let d_unconf = deploy::compute_diff(&paths, None, "auto", &plan);
+        assert_eq!(d_unconf.state, "unconfigured");
+
+        // 2. Never deployed -> dirty
+        let d_never = deploy::compute_diff(&paths, Some(&game_data), "auto", &plan);
+        assert_eq!(d_never.state, "dirty");
+        assert_eq!(d_never.added_or_updated, 1);
+        assert!(d_never.reasons.contains(&"never_deployed".to_string()));
+
+        // 3. Deploy -> synced
+        deploy::deploy(&paths, &game_data, "auto").unwrap();
+        let plan2 = deploy::build_plan(&paths, None);
+        let d_synced = deploy::compute_diff(&paths, Some(&game_data), "auto", &plan2);
+        assert_eq!(d_synced.state, "synced");
+        assert_eq!(d_synced.added_or_updated, 0);
+        assert!(d_synced.last_deployed_at.is_some());
+
+        // 4. Modify source patch on disk -> disk_modified
+        std::fs::write(&src_patch, b"V2_EXTENDED_DATA").unwrap();
+        let plan3 = deploy::build_plan(&paths, None);
+        let d_disk = deploy::compute_diff(&paths, Some(&game_data), "auto", &plan3);
+        assert_eq!(d_disk.state, "dirty");
+        assert_eq!(d_disk.disk_modified, 1);
+        assert!(d_disk.reasons.contains(&"disk_modified".to_string()));
+
+        // 5. Re-deploy -> synced again, then delete game data file -> game_dir_drifted
+        deploy::deploy(&paths, &game_data, "auto").unwrap();
+        std::fs::remove_file(game_data.join("9ba626afa44a3aa3.patch_0")).unwrap();
+        let plan4 = deploy::build_plan(&paths, None);
+        let d_drift = deploy::compute_diff(&paths, Some(&game_data), "auto", &plan4);
+        assert_eq!(d_drift.state, "dirty");
+        assert_eq!(d_drift.game_dir_drifted, 1);
+        assert!(d_drift.reasons.contains(&"game_dir_drifted".to_string()));
+
+        // 6. Mode change ("auto" -> "copy") detected cleanly
+        deploy::deploy(&paths, &game_data, "auto").unwrap();
+        let plan5 = deploy::build_plan(&paths, None);
+        let d_mode = deploy::compute_diff(&paths, Some(&game_data), "copy", &plan5);
+        assert_eq!(d_mode.state, "dirty");
+        assert_eq!(d_mode.mode_changed, 1);
+
+        // 7. Copy mode detects game data file corruption/truncation
+        deploy::deploy(&paths, &game_data, "copy").unwrap();
+        std::fs::write(game_data.join("9ba626afa44a3aa3.patch_0"), b"SHORT").unwrap();
+        let plan6 = deploy::build_plan(&paths, None);
+        let d_copy_drift = deploy::compute_diff(&paths, Some(&game_data), "copy", &plan6);
+        assert_eq!(d_copy_drift.state, "dirty");
+        assert_eq!(d_copy_drift.game_dir_drifted, 1);
+
+        // 8. Configured-but-missing install_dir reports `install_dir_missing` while preserving `last_deployed_at`
+        let missing_dir = tmp.path().join("MissingDrive").join("data");
+        let d_missing = deploy::compute_diff(&paths, Some(&missing_dir), "auto", &plan6);
+        assert_eq!(d_missing.state, "unconfigured");
+        assert!(d_missing.reasons.contains(&"install_dir_missing".to_string()));
+        assert!(
+            d_missing.last_deployed_at.is_some(),
+            "missing install_dir must preserve last_deployed_at from deploy_state.json"
+        );
+    }
+
+    #[test]
+    fn test_fast_group_collapse_and_watcher_classifier() {
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        paths.ensure_runtime_dirs().unwrap();
+        let game_data = tmp.path().join("Game").join("data");
+        std::fs::create_dir_all(&game_data).unwrap();
+
+        // Fast collapse initializes on first call and updates cleanly thereafter
+        groups::set_group_collapsed(&paths, "grp_armor", true).unwrap();
+        let list1 = groups::list_groups(&paths, None);
+        assert!(list1.iter().find(|g| g.id == "grp_armor").unwrap().collapsed);
+        groups::set_group_collapsed(&paths, "grp_armor", false).unwrap();
+        let list2 = groups::list_groups(&paths, None);
+        assert!(!list2.iter().find(|g| g.id == "grp_armor").unwrap().collapsed);
+
+        // Uninitialized groups file falls back to `update_group` for normalization & setting initialized=true
+        std::fs::write(
+            paths.groups_file(),
+            r#"{"version":1,"initialized":false,"groups":[{"id":"grp_weapon","name":"武器外观","color":"INVALID","order":5,"collapsed":false,"mod_ids":["nonexistent"]}]}"#,
+        )
+        .unwrap();
+        groups::set_group_collapsed(&paths, "grp_weapon", true).unwrap();
+        let list3 = groups::list_groups(&paths, None);
+        let gw = list3.iter().find(|g| g.id == "grp_weapon").unwrap();
+        assert!(gw.collapsed);
+        assert!(gw.mod_ids.is_empty(), "stale mod_ids must be normalized away");
+        assert!(gw.color.starts_with('#'), "invalid color must be normalized");
+
+        // UNC (including mixed-case `\\?\UnC\`), verbatim, mixed separator, and Unicode case normalization
+        assert_eq!(
+            watcher::normalize_for_cmp(std::path::Path::new(r"\\?\UnC\Server\Share\Mods\")),
+            watcher::normalize_for_cmp(std::path::Path::new(r"//server/share/mods"))
+        );
+        assert_eq!(
+            watcher::normalize_for_cmp(std::path::Path::new(r"\\?\C:\Café\Mods")),
+            watcher::normalize_for_cmp(std::path::Path::new(r"c:/café/mods"))
+        );
+
+        // Deterministic starvation-free DebounceBuffer (max_latency caps continuous bursts + priority + path cap)
+        let mut buf = watcher::DebounceBuffer::default();
+        let t0 = std::time::Instant::now();
+        let debounce = std::time::Duration::from_millis(300);
+        let max_lat = std::time::Duration::from_millis(1000);
+        for i in 0..30 {
+            let p = paths.mods_dir().join(format!("mod_{i}"));
+            buf.record("config", Some(&p), t0 + std::time::Duration::from_millis(i * 10));
+        }
+        buf.record("game_data", None, t0 + std::time::Duration::from_millis(400));
+        buf.record("mods", None, t0 + std::time::Duration::from_millis(800));
+        assert!(buf.take_if_ready(t0 + std::time::Duration::from_millis(900), debounce, max_lat).is_none());
+        // Even though last_event_at was at 800ms (< 300ms quiet), max_latency=1000ms forces flush at 1050ms
+        let ev = buf
+            .take_if_ready(t0 + std::time::Duration::from_millis(1050), debounce, max_lat)
+            .expect("must flush once max_latency elapses");
+        assert_eq!(ev.kind, "mods");
+        assert_eq!(ev.kinds, vec!["config", "game_data", "mods"]);
+        assert!(ev.paths.len() <= 16);
+
+        // Overflow mask records exact affected category (e.g. game_data, never hardcoded "mods")
+        let mut ov_buf = watcher::DebounceBuffer::default();
+        ov_buf.record_mask(watcher::CAT_GAME_DATA, t0);
+        let ov_ev = ov_buf
+            .take_if_ready(t0 + std::time::Duration::from_millis(400), debounce, max_lat)
+            .expect("overflow mask should flush");
+        assert_eq!(ov_ev.kind, "game_data");
+        assert_eq!(ov_ev.kinds, vec!["game_data"]);
+
+        // Category-scoped suppression: CAT_CONFIG does NOT suppress game_data or mods, and
+        // suppression ends immediately on guard drop (zero blind post-lock grace window).
+        let sup = Arc::new(WatcherSuppression::new());
+        assert!(!sup.is_suppressed());
+        {
+            let _g = sup.begin_scoped(watcher::CAT_CONFIG);
+            assert!(sup.is_category_suppressed(watcher::CAT_CONFIG));
+            assert!(!sup.is_category_suppressed(watcher::CAT_MODS));
+            assert!(!sup.is_category_suppressed(watcher::CAT_GAME_DATA));
+        }
+        assert!(!sup.is_suppressed());
+
+        // Watcher path classification
+        let base = &paths.base_dir;
+        let mods = paths.mods_dir();
+        assert_eq!(
+            watcher::classify_relevant_path(&base.join(".hd2mm-abc.tmp"), base, &mods, Some(&game_data)),
+            None
+        );
+        assert_eq!(
+            watcher::classify_relevant_path(&base.join("hd2mm.lock"), base, &mods, Some(&game_data)),
+            None
+        );
+        assert_eq!(
+            watcher::classify_relevant_path(&base.join("deploy_state.json"), base, &mods, Some(&game_data)),
+            Some("config")
+        );
+        assert_eq!(
+            watcher::classify_relevant_path(&mods.join("IAS_2.3.1"), base, &mods, Some(&game_data)),
+            Some("mods")
+        );
+        assert_eq!(
+            watcher::classify_relevant_path(
+                &mods.join("m1").join("payloads").join("default").join("9ba626afa44a3aa3.patch_0"),
+                base,
+                &mods,
+                Some(&game_data)
+            ),
+            Some("mods")
+        );
+        assert_eq!(
+            watcher::classify_relevant_path(
+                &mods.join("m1").join("payloads.bak.123").join("9ba626afa44a3aa3.patch_0"),
+                base,
+                &mods,
+                Some(&game_data)
+            ),
+            None
+        );
+        assert_eq!(
+            watcher::classify_relevant_path(
+                &game_data.join("9ba626afa44a3aa3.patch_0"),
+                base,
+                &mods,
+                Some(&game_data)
+            ),
+            Some("game_data")
+        );
+        // Vanilla game archives in data/ must be ignored
+        assert_eq!(
+            watcher::classify_relevant_path(
+                &game_data.join("9ba626afa44a3aa3"),
+                base,
+                &mods,
+                Some(&game_data)
+            ),
+            None
+        );
+
+        // Live watcher integration test using deterministic ready signal (no arbitrary sleep)
+        // + verifying external game_data write arrives even while CAT_CONFIG is suppressed!
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let live_sup = Arc::new(WatcherSuppression::new());
+        let handle = watcher::spawn_workspace_watcher_with_ready(
+            paths.clone(),
+            Some(game_data.clone()),
+            Arc::clone(&live_sup),
+            Some(ready_tx),
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        );
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("watcher should signal ready");
+        {
+            // Simulate concurrent `set_group_collapsed` (suppresses only CAT_CONFIG)
+            let _cfg_guard = live_sup.begin_scoped(watcher::CAT_CONFIG);
+            std::fs::write(game_data.join("9ba626afa44a3aa3.patch_0"), b"EXTERNAL").unwrap();
+        }
+        let received = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("watcher should deliver external game_data patch event");
+        assert_eq!(received.kind, "game_data");
+        // Drop cleanly joins the background watcher thread with bounded wait
+        drop(handle);
     }
 }

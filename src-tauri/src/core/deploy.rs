@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::core::models::{
-    ArchiveConflict, ArchiveConflictEntry, DeployResult, ModMeta, PurgeResult,
+    ArchiveConflict, ArchiveConflictEntry, DeployDiffSummary, DeployResult, ModMeta, PurgeResult,
 };
 use crate::core::options;
 use crate::core::paths::AppPaths;
@@ -71,17 +71,19 @@ struct DeployStateEntry {
     mode: String,
 }
 
-pub fn is_same_volume(path_a: &Path, path_b: &Path) -> bool {
-    let a = std::fs::canonicalize(path_a).unwrap_or_else(|_| path_a.to_path_buf());
-    let b = std::fs::canonicalize(path_b).unwrap_or_else(|_| path_b.to_path_buf());
-    let prefix_a = a.components().next();
-    let prefix_b = b.components().next();
+fn same_volume_prefix(prefix_a: Option<Component<'_>>, prefix_b: Option<Component<'_>>) -> bool {
     match (prefix_a, prefix_b) {
         (Some(Component::Prefix(pa)), Some(Component::Prefix(pb))) => {
             pa.as_os_str().eq_ignore_ascii_case(pb.as_os_str())
         }
         _ => true,
     }
+}
+
+pub fn is_same_volume(path_a: &Path, path_b: &Path) -> bool {
+    let a = std::fs::canonicalize(path_a).unwrap_or_else(|_| path_a.to_path_buf());
+    let b = std::fs::canonicalize(path_b).unwrap_or_else(|_| path_b.to_path_buf());
+    same_volume_prefix(a.components().next(), b.components().next())
 }
 
 fn file_mtime_ns(path: &Path) -> (u64, i128) {
@@ -269,76 +271,233 @@ pub fn can_hardlink(paths: &AppPaths, install_dir: Option<&Path>) -> bool {
     probe.exists() && is_same_volume(&probe, dir)
 }
 
+fn push_unique_reason(reasons: &mut Vec<String>, reason: &str) {
+    if !reasons.iter().any(|r| r == reason) {
+        reasons.push(reason.to_string());
+    }
+}
+
+/// Compute a detailed diff between the desired `DeployPlan` and what is actually deployed on disk
+/// in `install_dir` + recorded in `deploy_state.json`.
+///
+/// Detects config changes, on-disk source edits (mtime/size), hardlink inode breaks
+/// (`same_file::is_same_file`), missing game files, copy-mode destination existence & size drift
+/// (O(1) metadata check without hashing multi-GB archives), mode switches, and install-dir changes.
+pub fn compute_diff(
+    paths: &AppPaths,
+    install_dir: Option<&Path>,
+    deploy_mode: &str,
+    plan: &DeployPlan,
+) -> DeployDiffSummary {
+    let loaded_state = load_deploy_state(paths);
+    let last_deployed_at = loaded_state
+        .as_ref()
+        .and_then(|s| (s.updated_at > 0.0).then_some(s.updated_at));
+
+    let Some(dir) = install_dir else {
+        return DeployDiffSummary {
+            state: "unconfigured".to_string(),
+            reasons: vec!["unconfigured".to_string()],
+            last_deployed_at,
+            ..Default::default()
+        };
+    };
+    if !dir.is_dir() {
+        return DeployDiffSummary {
+            state: "unconfigured".to_string(),
+            reasons: vec!["install_dir_missing".to_string()],
+            last_deployed_at,
+            ..Default::default()
+        };
+    }
+
+    let desired_names: HashSet<&str> = plan.files.iter().map(|f| f.target_name.as_str()).collect();
+    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let dir_prefix = canon_dir.components().next();
+
+    let Some(prev_state) = loaded_state else {
+        let legacy = collect_legacy_managed_targets(paths);
+        let removed = legacy
+            .iter()
+            .filter(|name| {
+                safety::is_safe_patch_filename(name)
+                    && !desired_names.contains(name.as_str())
+                    && (dir.join(name).exists() || dir.join(name).is_symlink())
+            })
+            .count();
+        let added_or_updated = plan.files.len();
+        let mut reasons = Vec::new();
+        if added_or_updated > 0 || !legacy.is_empty() {
+            push_unique_reason(&mut reasons, "never_deployed");
+        }
+        if removed > 0 {
+            push_unique_reason(&mut reasons, "files_added_or_removed");
+        }
+        let is_dirty = added_or_updated > 0 || !legacy.is_empty();
+        return DeployDiffSummary {
+            state: if is_dirty { "dirty" } else { "synced" }.to_string(),
+            added_or_updated,
+            removed,
+            disk_modified: 0,
+            mode_changed: 0,
+            game_dir_drifted: 0,
+            reasons,
+            last_deployed_at: None,
+        };
+    };
+
+    let prev_canon = std::fs::canonicalize(&prev_state.install_dir)
+        .unwrap_or_else(|_| PathBuf::from(&prev_state.install_dir));
+    if prev_state.install_dir.is_empty() || canon_dir != prev_canon {
+        return DeployDiffSummary {
+            state: "dirty".to_string(),
+            added_or_updated: plan.files.len(),
+            removed: 0,
+            disk_modified: 0,
+            mode_changed: 0,
+            game_dir_drifted: 0,
+            reasons: vec!["install_dir_changed".to_string()],
+            last_deployed_at,
+        };
+    }
+
+    let mut added_or_updated = 0usize;
+    let mut disk_modified = 0usize;
+    let mut mode_changed = 0usize;
+    let mut game_dir_drifted = 0usize;
+    let mut reasons = Vec::new();
+
+    // Align managed stale-target counting with `deploy()`: count `removed` strictly as existing
+    // safe target files in `install_dir` that `deploy()` will unlink, while still marking dirty
+    // if `deploy_state.json` contains extra stale keys that need reconciliation.
+    let mut stale_state_keys = 0usize;
+    let mut removable_files: HashSet<String> = HashSet::new();
+    for name in prev_state.files.keys() {
+        if !desired_names.contains(name.as_str()) {
+            stale_state_keys += 1;
+            if safety::is_safe_patch_filename(name) {
+                let target = dir.join(name);
+                if target.exists() || target.is_symlink() {
+                    removable_files.insert(name.clone());
+                }
+            }
+        }
+    }
+    for leg in collect_legacy_managed_targets(paths) {
+        if safety::is_safe_patch_filename(&leg) && !desired_names.contains(leg.as_str()) {
+            let target = dir.join(&leg);
+            if target.exists() || target.is_symlink() {
+                removable_files.insert(leg);
+            }
+        }
+    }
+    let removed = removable_files.len();
+    if removed > 0 || stale_state_keys > 0 {
+        push_unique_reason(&mut reasons, "files_added_or_removed");
+    }
+
+    let prefer_hardlink = matches!(deploy_mode, "auto" | "hardlink");
+
+    for pf in &plan.files {
+        let dst = dir.join(&pf.target_name);
+        // `pf.source_path` is already canonicalized by `build_plan`, so avoid redundant `canonicalize`.
+        let same_vol = same_volume_prefix(pf.source_path.components().next(), dir_prefix);
+        let expected_mode = if prefer_hardlink && same_vol {
+            "hardlink"
+        } else {
+            "copy"
+        };
+
+        let Some(prev) = prev_state.files.get(&pf.target_name) else {
+            added_or_updated += 1;
+            push_unique_reason(&mut reasons, "files_added_or_removed");
+            continue;
+        };
+
+        let prev_matches_src = prev.source == pf.source_path.to_string_lossy()
+            || std::fs::canonicalize(&prev.source)
+                .map(|c| c == pf.source_path)
+                .unwrap_or(false);
+        if !prev_matches_src {
+            added_or_updated += 1;
+            push_unique_reason(&mut reasons, "files_added_or_removed");
+            continue;
+        }
+
+        if prev.size != pf.size || prev.mtime_ns != pf.mtime_ns {
+            disk_modified += 1;
+            added_or_updated += 1;
+            push_unique_reason(&mut reasons, "disk_modified");
+            continue;
+        }
+
+        if !dst.is_file() {
+            game_dir_drifted += 1;
+            added_or_updated += 1;
+            push_unique_reason(&mut reasons, "game_dir_drifted");
+            continue;
+        }
+
+        // Must match the mode `deploy()` would actually produce for THIS file, so that
+        // switching `auto`/`hardlink` -> `copy` (or vice versa, or crossing a volume)
+        // is always reported as dirty and therefore re-synced.
+        if prev.mode != expected_mode {
+            mode_changed += 1;
+            added_or_updated += 1;
+            push_unique_reason(&mut reasons, "mode_changed");
+            continue;
+        }
+
+        let linked_same = same_file::is_same_file(&pf.source_path, &dst).unwrap_or(false);
+        if expected_mode == "hardlink" {
+            // Source was atomically replaced with a new inode (same size/mtime) or game file
+            // was overwritten with an independent copy.
+            if !linked_same {
+                disk_modified += 1;
+                added_or_updated += 1;
+                push_unique_reason(&mut reasons, "disk_modified");
+            }
+        } else if linked_same {
+            // Copy mode requested, but dst is still hardlinked to source.
+            mode_changed += 1;
+            added_or_updated += 1;
+            push_unique_reason(&mut reasons, "mode_changed");
+        } else {
+            let (dst_size, _) = file_mtime_ns(&dst);
+            if dst_size != pf.size {
+                game_dir_drifted += 1;
+                added_or_updated += 1;
+                push_unique_reason(&mut reasons, "game_dir_drifted");
+            }
+        }
+    }
+
+    let is_dirty = added_or_updated > 0
+        || removed > 0
+        || stale_state_keys > 0
+        || disk_modified > 0
+        || mode_changed > 0
+        || game_dir_drifted > 0;
+
+    DeployDiffSummary {
+        state: if is_dirty { "dirty" } else { "synced" }.to_string(),
+        added_or_updated,
+        removed,
+        disk_modified,
+        mode_changed,
+        game_dir_drifted,
+        reasons,
+        last_deployed_at,
+    }
+}
+
 pub fn is_dirty(
     paths: &AppPaths,
     install_dir: Option<&Path>,
     deploy_mode: &str,
     plan: &DeployPlan,
 ) -> bool {
-    let Some(dir) = install_dir else {
-        return false;
-    };
-    if !dir.is_dir() {
-        return false;
-    }
-
-    let Some(prev_state) = load_deploy_state(paths) else {
-        if !collect_legacy_managed_targets(paths).is_empty() {
-            return true;
-        }
-        return !plan.files.is_empty();
-    };
-
-    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let prev_canon = std::fs::canonicalize(&prev_state.install_dir)
-        .unwrap_or_else(|_| PathBuf::from(&prev_state.install_dir));
-    if canon_dir != prev_canon {
-        return true;
-    }
-
-    if prev_state.files.len() != plan.files.len() {
-        return true;
-    }
-
-    for pf in &plan.files {
-        let dst = dir.join(&pf.target_name);
-        if !dst.is_file() {
-            return true;
-        }
-        let Some(prev) = prev_state.files.get(&pf.target_name) else {
-            return true;
-        };
-        let src_canon = std::fs::canonicalize(&pf.source_path).unwrap_or(pf.source_path.clone());
-        let prev_src = std::fs::canonicalize(&prev.source).unwrap_or(PathBuf::from(&prev.source));
-        if src_canon != prev_src {
-            return true;
-        }
-        if prev.size != pf.size || prev.mtime_ns != pf.mtime_ns {
-            return true;
-        }
-        // Must match the mode `deploy()` would actually produce for THIS file, so that
-        // switching `auto`/`hardlink` -> `copy` (or vice versa, or crossing a volume)
-        // is always reported as dirty and therefore re-synced.
-        let expected_mode = expected_mode_for(pf, dir, deploy_mode);
-        if prev.mode != expected_mode {
-            return true;
-        }
-    }
-
-    false
-}
-
-/// The deploy mode `deploy()` must produce for one planned file.
-///
-/// `hardlink` requires both an explicit hardlink request (`auto`/`hardlink`) *and* the
-/// payload living on the same volume as the game `data` directory; everything else is a copy.
-fn expected_mode_for(pf: &PlannedFile, install_dir: &Path, deploy_mode: &str) -> &'static str {
-    let same_vol = is_same_volume(&pf.source_path, install_dir);
-    if matches!(deploy_mode, "auto" | "hardlink") && same_vol {
-        "hardlink"
-    } else {
-        "copy"
-    }
+    compute_diff(paths, install_dir, deploy_mode, plan).state == "dirty"
 }
 
 pub fn deploy(
@@ -410,9 +569,18 @@ pub fn deploy(
         }
     }
 
+    let install_prefix = canon_install.components().next();
+    let prefer_hardlink = matches!(deploy_mode, "auto" | "hardlink");
+
     for pf in &plan.files {
         let dst = install_dir.join(&pf.target_name);
-        let expected_mode = expected_mode_for(pf, install_dir, deploy_mode);
+        let expected_mode = if prefer_hardlink
+            && same_volume_prefix(pf.source_path.components().next(), install_prefix)
+        {
+            "hardlink"
+        } else {
+            "copy"
+        };
         // Drop any seeded (previous-deploy) entry for this target: it is rewritten below only
         // once the file is actually in place, so a mid-loop failure leaves an exact manifest.
         new_state_files.remove(&pf.target_name);
@@ -456,10 +624,14 @@ pub fn deploy(
                     .get(&pf.target_name)
                     .map(|p| {
                         let (dst_size, _) = file_mtime_ns(&dst);
+                        let src_matches = p.source == pf.source_path.to_string_lossy()
+                            || std::fs::canonicalize(&p.source)
+                                .map(|c| c == pf.source_path)
+                                .unwrap_or(false);
                         p.size == pf.size
                             && p.mtime_ns == pf.mtime_ns
                             && dst_size == pf.size
-                            && p.source == pf.source_path.to_string_lossy()
+                            && src_matches
                             && p.mode == "copy"
                     })
                     .unwrap_or(false)

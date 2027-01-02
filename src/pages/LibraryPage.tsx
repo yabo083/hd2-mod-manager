@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowDownToLine,
@@ -7,9 +7,11 @@ import {
   ArrowUpToLine,
   Bookmark,
   Bug,
+  Check,
   CheckSquare,
   ChevronDown,
-  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Copy,
   ExternalLink,
   FolderInput,
@@ -45,7 +47,7 @@ import type {
   OptionGroup,
 } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { formatBytes, formatDateShort, toAssetUrl } from "@/lib/format";
+import { formatBytes, formatDateShort, formatTimeShort, toAssetUrl } from "@/lib/format";
 import { useTranslation } from "react-i18next";
 import { EmptyState, PageShell } from "@/components/layout/PageShell";
 import { useContextMenu, type ContextMenuItem } from "@/components/ContextMenu";
@@ -70,8 +72,9 @@ type FilterMode = "all" | "enabled" | "conflict";
 type LayoutMode = "grouped" | "flat";
 
 const DEFAULT_GROUP_ID = "__default__";
+const DEFAULT_GROUP_COLLAPSED_STORAGE_KEY = "hd2mm_default_group_collapsed";
 
-function ModListRow({
+const ModListRow = memo(function ModListRow({
   mod,
   batchMode,
   canDragReorder,
@@ -93,10 +96,10 @@ function ModListRow({
   isActive: boolean;
   isChecked: boolean;
   groupColor?: string;
-  onSelect: (e: React.MouseEvent) => void;
-  onContextMenu: (e: React.MouseEvent) => void;
-  onToggleEnabled: (enabled: boolean) => void;
-  onToggleChecked: (checked: boolean, shiftKey: boolean) => void;
+  onSelect: (e: React.MouseEvent, mod: ModMeta) => void;
+  onContextMenu: (mod: ModMeta) => void;
+  onToggleEnabled: (modId: string, enabled: boolean) => void;
+  onToggleChecked: (modId: string, checked: boolean, shiftKey: boolean) => void;
   onDragEndPersist: () => void;
   onPointerGroupDragStart?: (e: React.PointerEvent, mod: ModMeta) => void;
 }) {
@@ -107,8 +110,8 @@ function ModListRow({
   const inner = (
     <div
       data-mod-row={mod.id}
-      onClick={onSelect}
-      onContextMenu={onContextMenu}
+      onClick={(e) => onSelect(e, mod)}
+      onContextMenu={() => onContextMenu(mod)}
       className={cn(
         "group relative flex items-center gap-3 rounded-xl px-3 py-2.5 transition-colors duration-150 cursor-pointer",
         batchMode && isChecked
@@ -162,7 +165,7 @@ function ModListRow({
             if (e.shiftKey) {
               e.preventDefault();
               e.stopPropagation();
-              onToggleChecked(!isChecked, true);
+              onToggleChecked(mod.id, !isChecked, true);
             }
           }}
           onClick={(e) => e.stopPropagation()}
@@ -171,7 +174,7 @@ function ModListRow({
           <Checkbox
             aria-label={mod.name}
             checked={isChecked}
-            onCheckedChange={(v) => onToggleChecked(v === true, false)}
+            onCheckedChange={(v) => onToggleChecked(mod.id, v === true, false)}
           />
         </label>
       )}
@@ -180,7 +183,7 @@ function ModListRow({
         onClick={(e) => e.stopPropagation()}
         className="-my-1.5 flex h-9 shrink-0 items-center px-0.5"
       >
-        <Switch checked={mod.enabled} onCheckedChange={onToggleEnabled} />
+        <Switch checked={mod.enabled} onCheckedChange={(v) => onToggleEnabled(mod.id, v)} />
       </div>
 
       {thumb ? (
@@ -269,9 +272,9 @@ function ModListRow({
       {inner}
     </Reorder.Item>
   );
-}
+});
 
-function ModGridCard({
+const ModGridCard = memo(function ModGridCard({
   mod,
   batchMode,
   isActive,
@@ -288,10 +291,10 @@ function ModGridCard({
   isActive: boolean;
   isChecked: boolean;
   canPointerDragToGroup: boolean;
-  onSelect: (e: React.MouseEvent) => void;
-  onContextMenu: (e: React.MouseEvent) => void;
-  onToggleEnabled: (enabled: boolean) => void;
-  onToggleChecked: (checked: boolean, shiftKey: boolean) => void;
+  onSelect: (e: React.MouseEvent, mod: ModMeta) => void;
+  onContextMenu: (mod: ModMeta) => void;
+  onToggleEnabled: (modId: string, enabled: boolean) => void;
+  onToggleChecked: (modId: string, checked: boolean, shiftKey: boolean) => void;
   onPointerGroupDragStart?: (e: React.PointerEvent, mod: ModMeta) => void;
 }) {
   const { t } = useTranslation();
@@ -300,8 +303,8 @@ function ModGridCard({
   return (
     <div
       data-mod-row={mod.id}
-      onClick={onSelect}
-      onContextMenu={onContextMenu}
+      onClick={(e) => onSelect(e, mod)}
+      onContextMenu={() => onContextMenu(mod)}
       className={cn(
         "group flex flex-col overflow-hidden rounded-xl border transition-all duration-150 cursor-pointer",
         isActive
@@ -350,7 +353,7 @@ function ModGridCard({
                 if (e.shiftKey) {
                   e.preventDefault();
                   e.stopPropagation();
-                  onToggleChecked(!isChecked, true);
+                  onToggleChecked(mod.id, !isChecked, true);
                 }
               }}
               className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/15 bg-black/45 backdrop-blur-md cursor-pointer"
@@ -358,7 +361,7 @@ function ModGridCard({
               <Checkbox
                 aria-label={mod.name}
                 checked={isChecked}
-                onCheckedChange={(v) => onToggleChecked(v === true, false)}
+                onCheckedChange={(v) => onToggleChecked(mod.id, v === true, false)}
               />
             </label>
           )}
@@ -402,7 +405,7 @@ function ModGridCard({
             onClick={(e) => e.stopPropagation()}
             className="-m-1.5 flex shrink-0 items-center p-1.5"
           >
-            <Switch checked={mod.enabled} onCheckedChange={onToggleEnabled} />
+            <Switch checked={mod.enabled} onCheckedChange={(v) => onToggleEnabled(mod.id, v)} />
           </div>
         </div>
         <div className="mt-0.5 truncate text-[11.5px] text-[var(--text-muted)]">
@@ -415,7 +418,7 @@ function ModGridCard({
       </div>
     </div>
   );
-}
+});
 
 export function LibraryPage({
   mods,
@@ -439,6 +442,8 @@ export function LibraryPage({
   onBatchDeleteMods,
   onCreateGroup,
   onUpdateGroup,
+  onToggleGroupCollapsed,
+  onToggleAllGroupsCollapsed,
   onDeleteGroup,
   onReorderGroups,
   onAssignModsToGroup,
@@ -487,6 +492,8 @@ export function LibraryPage({
     color?: string;
     collapsed?: boolean;
   }) => Promise<void>;
+  onToggleGroupCollapsed: (groupId: string, collapsed: boolean) => void;
+  onToggleAllGroupsCollapsed: (collapsed: boolean, groupIds: string[]) => void;
   onDeleteGroup: (group: ModGroup) => void;
   onReorderGroups: (orderedIds: string[]) => void;
   onAssignModsToGroup: (modIds: string[], groupId: string | null) => void;
@@ -509,7 +516,38 @@ export function LibraryPage({
   const [batchMode, setBatchMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [importMenuOpen, setImportMenuOpen] = useState(false);
-  const [defaultCollapsed, setDefaultCollapsed] = useState(false);
+  const [defaultCollapsed, setDefaultCollapsed] = useState(() => {
+    try {
+      return window.localStorage.getItem(DEFAULT_GROUP_COLLAPSED_STORAGE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+  // Ephemeral collapse overrides used ONLY while text/status filters are active so filtering
+  // auto-expands matches without silently mutating persisted group collapse states on disk.
+  const [filterCollapsedIds, setFilterCollapsedIds] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        DEFAULT_GROUP_COLLAPSED_STORAGE_KEY,
+        defaultCollapsed ? "1" : "0"
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }, [defaultCollapsed]);
+
+  const hasActiveTextOrStatusFilter = Boolean(search.trim()) || filterMode !== "all";
+  useEffect(() => {
+    if (!hasActiveTextOrStatusFilter) {
+      setFilterCollapsedIds((prev) => (prev.size > 0 ? new Set() : prev));
+    }
+  }, [hasActiveTextOrStatusFilter]);
+
+  const toggleDefaultCollapsed = useCallback((next?: boolean) => {
+    setDefaultCollapsed((prev) => (typeof next === "boolean" ? next : !prev));
+  }, []);
 
   // Group edit modal state
   const [groupModalOpen, setGroupModalOpen] = useState(false);
@@ -670,7 +708,6 @@ export function LibraryPage({
       else visUngrouped.push(m);
     }
 
-    const hasActiveTextOrStatusFilter = Boolean(search.trim()) || filterMode !== "all";
     const sections: Array<{
       id: string;
       group: ModGroup | null;
@@ -690,7 +727,7 @@ export function LibraryPage({
         group: g,
         name: g.name,
         color: g.color,
-        collapsed: hasActiveTextOrStatusFilter ? false : g.collapsed,
+        collapsed: hasActiveTextOrStatusFilter ? filterCollapsedIds.has(g.id) : g.collapsed,
         allMods: allByGroupId.get(g.id) ?? [],
         mods: visList,
       });
@@ -709,7 +746,9 @@ export function LibraryPage({
         group: null,
         name: t("groups.defaultName"),
         color: "#7e7e8a",
-        collapsed: hasActiveTextOrStatusFilter ? false : defaultCollapsed,
+        collapsed: hasActiveTextOrStatusFilter
+          ? filterCollapsedIds.has(DEFAULT_GROUP_ID)
+          : defaultCollapsed,
         allMods: allUngrouped,
         mods: visUngrouped,
       });
@@ -722,8 +761,8 @@ export function LibraryPage({
     filteredMods,
     modToGroup,
     groupFilter,
-    search,
-    filterMode,
+    hasActiveTextOrStatusFilter,
+    filterCollapsedIds,
     isModDragging,
     defaultCollapsed,
     t,
@@ -793,44 +832,55 @@ export function LibraryPage({
     });
   };
 
-  const toggleSelectOne = (id: string, checked: boolean, shiftKey: boolean) => {
-    const anchor = lastCheckedIdRef.current;
-    lastCheckedIdRef.current = id;
-    if (checked && !batchMode) setBatchMode(true);
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (shiftKey && anchor) {
-        const startIdx = allMatchingIds.indexOf(anchor);
-        const endIdx = allMatchingIds.indexOf(id);
-        if (startIdx !== -1 && endIdx !== -1) {
-          const [lo, hi] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
-          for (let i = lo; i <= hi; i++) {
-            if (checked) next.add(allMatchingIds[i]);
-            else next.delete(allMatchingIds[i]);
+  const toggleSelectOne = useCallback(
+    (id: string, checked: boolean, shiftKey: boolean) => {
+      const anchor = lastCheckedIdRef.current;
+      lastCheckedIdRef.current = id;
+      if (checked) setBatchMode(true);
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (shiftKey && anchor) {
+          const startIdx = allMatchingIds.indexOf(anchor);
+          const endIdx = allMatchingIds.indexOf(id);
+          if (startIdx !== -1 && endIdx !== -1) {
+            const [lo, hi] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+            for (let i = lo; i <= hi; i++) {
+              if (checked) next.add(allMatchingIds[i]);
+              else next.delete(allMatchingIds[i]);
+            }
+            return next;
           }
-          return next;
         }
-      }
-      if (checked) next.add(id);
-      else next.delete(id);
-      return next;
-    });
-  };
+        if (checked) next.add(id);
+        else next.delete(id);
+        return next;
+      });
+    },
+    [allMatchingIds]
+  );
 
-  const handleRowClick = (e: React.MouseEvent, mod: ModMeta) => {
-    if (batchMode) {
-      toggleSelectOne(mod.id, !selectedIds.has(mod.id), e.shiftKey);
-      return;
-    }
-    // Industry-standard shortcut: Ctrl/Cmd+Click or Shift+Click enters Batch Mode smoothly
-    if (e.ctrlKey || e.metaKey || e.shiftKey) {
-      e.preventDefault();
-      setBatchMode(true);
-      toggleSelectOne(mod.id, true, e.shiftKey);
-      return;
-    }
-    onSelectMod(mod.id);
-  };
+  const batchModeRef = useRef(batchMode);
+  batchModeRef.current = batchMode;
+  const selectedIdsRef = useRef(selectedIds);
+  selectedIdsRef.current = selectedIds;
+
+  const handleRowClick = useCallback(
+    (e: React.MouseEvent, mod: ModMeta) => {
+      if (batchModeRef.current) {
+        toggleSelectOne(mod.id, !selectedIdsRef.current.has(mod.id), e.shiftKey);
+        return;
+      }
+      // Industry-standard shortcut: Ctrl/Cmd+Click or Shift+Click enters Batch Mode smoothly
+      if (e.ctrlKey || e.metaKey || e.shiftKey) {
+        e.preventDefault();
+        setBatchMode(true);
+        toggleSelectOne(mod.id, true, e.shiftKey);
+        return;
+      }
+      onSelectMod(mod.id);
+    },
+    [toggleSelectOne, onSelectMod]
+  );
 
   const handleReorderLive = (nextOrder: ModMeta[]) => {
     latestOrderRef.current = nextOrder;
@@ -838,11 +888,11 @@ export function LibraryPage({
     dirtyOrderRef.current = true;
   };
 
-  const handleDragEndPersist = () => {
+  const handleDragEndPersist = useCallback(() => {
     if (!dirtyOrderRef.current) return;
     dirtyOrderRef.current = false;
     onReorderMods(latestOrderRef.current.map((m) => m.id));
-  };
+  }, [onReorderMods]);
 
   const handleMoveEdge = (modId: string, edge: "top" | "bottom") => {
     const ids = orderedMods.map((m) => m.id).filter((id) => id !== modId);
@@ -1304,6 +1354,23 @@ export function LibraryPage({
     });
   };
 
+  const handleToggleModStable = useCallback(
+    (modId: string, enabled: boolean) => {
+      onToggleMod(modId, enabled);
+    },
+    [onToggleMod]
+  );
+
+  const openModContextMenuRef = useRef<(mod: ModMeta) => void>(() => {});
+  const handleModContextMenuStable = useCallback((mod: ModMeta) => {
+    openModContextMenuRef.current(mod);
+  }, []);
+
+  const pointerGroupDragRef = useRef<(e: React.PointerEvent, mod: ModMeta) => void>(() => {});
+  const handlePointerGroupDragStable = useCallback((e: React.PointerEvent, mod: ModMeta) => {
+    pointerGroupDragRef.current(e, mod);
+  }, []);
+
   const handleJumpToMod = (modId: string) => {
     onSelectMod(modId);
     window.requestAnimationFrame(() => {
@@ -1311,6 +1378,73 @@ export function LibraryPage({
         .querySelector(`[data-mod-row="${CSS.escape(modId)}"]`)
         ?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
+  };
+
+  openModContextMenuRef.current = openModContextMenu;
+  pointerGroupDragRef.current = handlePointerGroupDragStart;
+
+  const syncState: "unconfigured" | "synced" | "dirty" =
+    status.diff?.state ?? (status.install_dir ? (status.is_dirty ? "dirty" : "synced") : "unconfigured");
+  const isMissingConfiguredDir =
+    syncState === "unconfigured" &&
+    Boolean(status.install_dir) &&
+    (status.diff?.reasons?.includes("install_dir_missing") ?? false);
+  const pendingDiffCount =
+    (status.diff?.added_or_updated ?? 0) + (status.diff?.removed ?? 0);
+  const syncTooltip = (() => {
+    if (syncState === "unconfigured") {
+      return isMissingConfiguredDir
+        ? t("library.syncTooltipMissingDir")
+        : t("library.syncTooltipUnconfigured");
+    }
+    if (syncState === "dirty") {
+      const changed = status.diff?.added_or_updated ?? 0;
+      const removed = status.diff?.removed ?? 0;
+      if ((status.diff?.disk_modified ?? 0) > 0) {
+        return t("library.syncTooltipDirtyDisk", { changed, removed });
+      }
+      if ((status.diff?.game_dir_drifted ?? 0) > 0) {
+        return t("library.syncTooltipDirtyGame", { changed, removed });
+      }
+      return t("library.syncTooltipDirtyConfig", { changed, removed });
+    }
+    if (status.diff?.last_deployed_at) {
+      return t("library.syncTooltipSyncedAt", {
+        files: status.total_patch_files,
+        time: formatTimeShort(status.diff.last_deployed_at),
+      });
+    }
+    return t("library.syncTooltipSynced", { files: status.total_patch_files });
+  })();
+
+  const dirtyBannerText =
+    (status.diff?.disk_modified ?? 0) > 0
+      ? t("library.dirtyBannerDisk")
+      : (status.diff?.game_dir_drifted ?? 0) > 0
+        ? t("library.dirtyBannerGame")
+        : t("library.dirtyBanner");
+
+  const hasVisibleCollapsedToggle = layoutMode === "grouped" && groupedSections.length >= 2;
+  const allSectionsExpanded =
+    hasVisibleCollapsedToggle && groupedSections.every((s) => !s.collapsed);
+
+  const handleToggleAllSections = () => {
+    const nextCollapsed = allSectionsExpanded;
+    if (hasActiveTextOrStatusFilter) {
+      setFilterCollapsedIds(
+        nextCollapsed ? new Set(groupedSections.map((s) => s.id)) : new Set()
+      );
+      return;
+    }
+    const realGroupIds = groupedSections
+      .filter((s) => s.group !== null)
+      .map((s) => s.id);
+    if (realGroupIds.length > 0) {
+      onToggleAllGroupsCollapsed(nextCollapsed, realGroupIds);
+    }
+    if (groupedSections.some((s) => s.group === null)) {
+      toggleDefaultCollapsed(nextCollapsed);
+    }
   };
 
   return (
@@ -1459,15 +1593,67 @@ export function LibraryPage({
             {t("library.purge")}
           </Button>
 
-          <Button
-            variant={status.is_dirty ? "accent" : "primary"}
+          {/* Live Disk-Aware Sync Status Indicator Button */}
+          <span role="status" aria-live="polite" className="sr-only">
+            {syncTooltip}
+          </span>
+          <button
+            type="button"
             disabled={busy}
             onClick={onDeploy}
-            className="min-w-[116px]"
+            title={syncTooltip}
+            className={cn(
+              "inline-flex h-8 min-w-[118px] items-center justify-center gap-2 whitespace-nowrap rounded-lg border px-3 text-[12.5px] transition-all duration-200 active:scale-[0.975] cursor-pointer disabled:pointer-events-none disabled:opacity-65 select-none",
+              busy
+                ? "border-[var(--border-strong)] bg-[var(--surface-subtle)] text-[var(--text-primary)] font-medium"
+                : syncState === "dirty"
+                  ? "border-transparent bg-[var(--accent-solid)] hover:bg-[var(--accent-hover)] accent-contrast-fg font-semibold shadow-[0_2px_12px_rgb(var(--accent-rgb)/0.34)]"
+                  : syncState === "unconfigured"
+                    ? "border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300 hover:bg-rose-500/18 font-medium"
+                    : "border-emerald-500/35 bg-emerald-500/12 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/18 font-medium"
+            )}
           >
-            <RefreshCw className={cn("h-3.5 w-3.5", busy && "animate-spin")} />
-            {status.is_dirty ? t("library.applyDirty") : t("library.applyClean")}
-          </Button>
+            {busy ? (
+              <>
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                <span>{t("library.applyBusy")}</span>
+              </>
+            ) : syncState === "dirty" ? (
+              <>
+                <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-current opacity-60 motion-reduce:animate-none" />
+                  <span className="relative inline-flex h-2 w-2 rounded-full bg-current" />
+                </span>
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span className="tabular-nums">
+                  {pendingDiffCount > 0
+                    ? t("library.applyDirtyCount", { count: pendingDiffCount })
+                    : t("library.applyDirty")}
+                </span>
+              </>
+            ) : syncState === "unconfigured" ? (
+              <>
+                <span
+                  aria-hidden="true"
+                  className="h-2 w-2 shrink-0 rounded-full bg-rose-600 dark:bg-rose-400"
+                />
+                <span>
+                  {isMissingConfiguredDir
+                    ? t("library.applyMissingDir")
+                    : t("library.applyUnconfigured")}
+                </span>
+              </>
+            ) : (
+              <>
+                <span
+                  aria-hidden="true"
+                  className="h-2 w-2 shrink-0 rounded-full bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.65)]"
+                />
+                <Check className="h-3.5 w-3.5" />
+                <span>{t("library.applySynced")}</span>
+              </>
+            )}
+          </button>
         </>
       }
       subbar={
@@ -1748,6 +1934,23 @@ export function LibraryPage({
                   <Plus className="h-3 w-3" />
                   {t("groups.newGroup")}
                 </Button>
+                {hasVisibleCollapsedToggle && (
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    aria-expanded={allSectionsExpanded}
+                    title={allSectionsExpanded ? t("groups.collapseAll") : t("groups.expandAll")}
+                    aria-label={allSectionsExpanded ? t("groups.collapseAll") : t("groups.expandAll")}
+                    onClick={handleToggleAllSections}
+                    className="h-6 w-6"
+                  >
+                    {allSectionsExpanded ? (
+                      <ChevronsDownUp className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronsUpDown className="h-3.5 w-3.5" />
+                    )}
+                  </Button>
+                )}
               </div>
             </div>
           )}
@@ -1792,7 +1995,7 @@ export function LibraryPage({
                       data-drop-group={section.id}
                       data-reorder-group-id={grp ? grp.id : undefined}
                       className={cn(
-                        "relative overflow-hidden rounded-2xl border transition-all duration-150",
+                        "hd2-group-section relative overflow-hidden rounded-2xl border transition-[border-color,background-color,box-shadow,opacity,transform] duration-150",
                         isBeingReordered && "opacity-45 scale-[0.99]",
                         isDropTarget
                           ? "border-[var(--accent)] bg-[var(--accent-soft)]/30 ring-2 ring-[var(--accent)]/40"
@@ -1809,7 +2012,10 @@ export function LibraryPage({
                       {/* Clean, serene Group Header */}
                       <div
                         onContextMenu={() => openGroupContextMenu(section)}
-                        className="group/hdr flex items-center justify-between gap-3 px-3 py-2 bg-[var(--surface-rail)]/45 border-b border-[var(--border-hairline)]/70"
+                        className={cn(
+                          "group/hdr flex items-center justify-between gap-3 px-3 py-2 bg-[var(--surface-rail)]/45 transition-colors",
+                          !section.collapsed && "border-b border-[var(--border-hairline)]/70"
+                        )}
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-2">
                           {/* Direct Pointer Drag Handle to Reorder Groups */}
@@ -1840,20 +2046,29 @@ export function LibraryPage({
 
                           <button
                             type="button"
+                            aria-expanded={!section.collapsed}
                             onClick={() => {
-                              if (grp) {
-                                void onUpdateGroup({ groupId: grp.id, collapsed: !grp.collapsed });
+                              if (hasActiveTextOrStatusFilter) {
+                                setFilterCollapsedIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(section.id)) next.delete(section.id);
+                                  else next.add(section.id);
+                                  return next;
+                                });
+                              } else if (grp) {
+                                onToggleGroupCollapsed(grp.id, !section.collapsed);
                               } else {
-                                setDefaultCollapsed((v) => !v);
+                                toggleDefaultCollapsed();
                               }
                             }}
                             className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
                           >
-                            {section.collapsed ? (
-                              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                            ) : (
-                              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                            )}
+                            <ChevronDown
+                              className={cn(
+                                "h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+                                section.collapsed && "-rotate-90"
+                              )}
+                            />
                             <span
                               className="h-2.5 w-2.5 shrink-0 rounded-full"
                               style={{ backgroundColor: section.color }}
@@ -2016,8 +2231,13 @@ export function LibraryPage({
                         </div>
                       </div>
 
-                      {/* Group Body */}
-                      {!section.collapsed && (
+                      {/* Smooth Intrinsic-Size Collapsible Group Body */}
+                      <div
+                        className="hd2-collapsible"
+                        data-open={section.collapsed ? "false" : "true"}
+                        aria-hidden={section.collapsed || undefined}
+                        inert={section.collapsed}
+                      >
                         <div className="p-1.5">
                           {section.mods.length === 0 ? (
                             <div className="py-5 text-center text-[11.5px] text-[var(--text-muted)]">
@@ -2033,11 +2253,11 @@ export function LibraryPage({
                                   isActive={mod.id === activeModId}
                                   isChecked={selectedIds.has(mod.id)}
                                   canPointerDragToGroup={true}
-                                  onSelect={(e) => handleRowClick(e, mod)}
-                                  onContextMenu={() => openModContextMenu(mod)}
-                                  onToggleEnabled={(v) => onToggleMod(mod.id, v)}
-                                  onToggleChecked={(v, shift) => toggleSelectOne(mod.id, v, shift)}
-                                  onPointerGroupDragStart={handlePointerGroupDragStart}
+                                  onSelect={handleRowClick}
+                                  onContextMenu={handleModContextMenuStable}
+                                  onToggleEnabled={handleToggleModStable}
+                                  onToggleChecked={toggleSelectOne}
+                                  onPointerGroupDragStart={handlePointerGroupDragStable}
                                 />
                               ))}
                             </div>
@@ -2053,18 +2273,18 @@ export function LibraryPage({
                                   isActive={mod.id === activeModId}
                                   isChecked={selectedIds.has(mod.id)}
                                   groupColor={section.color}
-                                  onSelect={(e) => handleRowClick(e, mod)}
-                                  onContextMenu={() => openModContextMenu(mod)}
-                                  onToggleEnabled={(v) => onToggleMod(mod.id, v)}
-                                  onToggleChecked={(v, shift) => toggleSelectOne(mod.id, v, shift)}
+                                  onSelect={handleRowClick}
+                                  onContextMenu={handleModContextMenuStable}
+                                  onToggleEnabled={handleToggleModStable}
+                                  onToggleChecked={toggleSelectOne}
                                   onDragEndPersist={handleDragEndPersist}
-                                  onPointerGroupDragStart={handlePointerGroupDragStart}
+                                  onPointerGroupDragStart={handlePointerGroupDragStable}
                                 />
                               ))}
                             </div>
                           )}
                         </div>
-                      )}
+                      </div>
                     </section>
                   );
                 })}
@@ -2079,10 +2299,10 @@ export function LibraryPage({
                     isActive={mod.id === activeModId}
                     isChecked={selectedIds.has(mod.id)}
                     canPointerDragToGroup={false}
-                    onSelect={(e) => handleRowClick(e, mod)}
-                    onContextMenu={() => openModContextMenu(mod)}
-                    onToggleEnabled={(v) => onToggleMod(mod.id, v)}
-                    onToggleChecked={(v, shift) => toggleSelectOne(mod.id, v, shift)}
+                    onSelect={handleRowClick}
+                    onContextMenu={handleModContextMenuStable}
+                    onToggleEnabled={handleToggleModStable}
+                    onToggleChecked={toggleSelectOne}
                   />
                 ))}
               </div>
@@ -2103,10 +2323,10 @@ export function LibraryPage({
                     isActive={mod.id === activeModId}
                     isChecked={selectedIds.has(mod.id)}
                     groupColor={modToGroup.get(mod.id)?.color}
-                    onSelect={(e) => handleRowClick(e, mod)}
-                    onContextMenu={() => openModContextMenu(mod)}
-                    onToggleEnabled={(v) => onToggleMod(mod.id, v)}
-                    onToggleChecked={(v, shift) => toggleSelectOne(mod.id, v, shift)}
+                    onSelect={handleRowClick}
+                    onContextMenu={handleModContextMenuStable}
+                    onToggleEnabled={handleToggleModStable}
+                    onToggleChecked={toggleSelectOne}
                     onDragEndPersist={handleDragEndPersist}
                   />
                 ))}
@@ -2123,10 +2343,10 @@ export function LibraryPage({
                     isActive={mod.id === activeModId}
                     isChecked={selectedIds.has(mod.id)}
                     groupColor={modToGroup.get(mod.id)?.color}
-                    onSelect={(e) => handleRowClick(e, mod)}
-                    onContextMenu={() => openModContextMenu(mod)}
-                    onToggleEnabled={(v) => onToggleMod(mod.id, v)}
-                    onToggleChecked={(v, shift) => toggleSelectOne(mod.id, v, shift)}
+                    onSelect={handleRowClick}
+                    onContextMenu={handleModContextMenuStable}
+                    onToggleEnabled={handleToggleModStable}
+                    onToggleChecked={toggleSelectOne}
                     onDragEndPersist={handleDragEndPersist}
                   />
                 ))}
@@ -2146,7 +2366,7 @@ export function LibraryPage({
               >
                 <span className="flex items-center gap-2 text-xs font-medium text-[var(--text-primary)]">
                   <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  {t("library.dirtyBanner")}
+                  {dirtyBannerText}
                 </span>
                 <Button
                   variant="accent"

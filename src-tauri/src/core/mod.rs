@@ -19,3 +19,4 @@ pub mod safety;
 pub mod store;
 pub mod updater;
 pub mod war_api;
+pub mod watcher;

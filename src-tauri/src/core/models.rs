@@ -149,12 +149,26 @@ pub struct ArchiveConflict {
     pub entries: Vec<ArchiveConflictEntry>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DeployDiffSummary {
+    /// `"unconfigured"` | `"synced"` | `"dirty"`
+    pub state: String,
+    pub added_or_updated: usize,
+    pub removed: usize,
+    pub disk_modified: usize,
+    pub mode_changed: usize,
+    pub game_dir_drifted: usize,
+    pub reasons: Vec<String>,
+    pub last_deployed_at: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeployStatusSummary {
     pub install_dir: Option<String>,
     pub base_dir: String,
     pub can_hardlink: bool,
     pub is_dirty: bool,
+    pub diff: DeployDiffSummary,
     pub enabled_mod_count: usize,
     pub total_mod_count: usize,
     pub total_patch_files: usize,
