@@ -34,6 +34,51 @@ pub struct OptionGroup {
     pub choices: Vec<OptionChoice>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LocalSourceConfig {
+    /// Absolute path to a local archive (`.zip`/`.7z`/`.rar`), unpacked Mod directory, or
+    /// export directory watched with `pattern`.
+    pub path: String,
+    /// Optional case-insensitive filename glob when `path` is a directory containing versioned
+    /// exports (e.g. `"IAS * 引导包.zip"`). When `None`, `path` itself is treated as the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    /// When `true`, the background watcher automatically runs transactional in-place replace
+    /// after the updated file settles on disk.
+    #[serde(default)]
+    pub auto_sync: bool,
+    /// Last synced resolved filename (or folder name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_file: Option<String>,
+    /// Last synced source fingerprint (nanosecond mtime of archive or max patch mtime of folder).
+    #[serde(default)]
+    pub last_synced_mtime_ns: i128,
+    /// Last synced byte size (archive size or total patch bytes of folder).
+    #[serde(default)]
+    pub last_synced_size: u64,
+    /// Unix epoch seconds of the most recent local-source sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LocalSourceStatus {
+    /// `"up_to_date"` | `"update_available"` | `"missing"`
+    pub state: String,
+    pub resolved_path: Option<String>,
+    pub resolved_name: Option<String>,
+    pub candidate_size: u64,
+    pub candidate_mtime: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalSourceSyncResult {
+    pub mod_id: String,
+    pub mod_name: String,
+    pub source_file: String,
+    pub option_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModMeta {
     pub id: String,
@@ -61,6 +106,10 @@ pub struct ModMeta {
     pub is_locked: bool,
     pub conflict_count: usize,
     pub option_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_source: Option<LocalSourceConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_source_status: Option<LocalSourceStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

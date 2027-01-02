@@ -19,6 +19,49 @@ export interface OptionGroup {
   choices: OptionChoice[];
 }
 
+export interface LocalSourceConfig {
+  path: string;
+  pattern?: string | null;
+  auto_sync: boolean;
+  last_synced_file?: string | null;
+  last_synced_mtime_ns: number;
+  last_synced_size: number;
+  last_synced_at?: number | null;
+}
+
+export interface LocalSourceStatus {
+  state: "up_to_date" | "update_available" | "missing";
+  resolved_path: string | null;
+  resolved_name: string | null;
+  candidate_size: number;
+  candidate_mtime: number;
+}
+
+export interface LocalSourceSyncResult {
+  mod_id: string;
+  mod_name: string;
+  source_file: string;
+  option_count: number;
+}
+
+export interface LocalSourcePreview {
+  suggested_pattern: string | null;
+  parent_dir: string | null;
+  status: LocalSourceStatus;
+  is_dir: boolean;
+}
+
+export interface LocalSourceErrorEvent {
+  mod_id: string;
+  mod_name: string;
+  error: string;
+}
+
+export interface BatchLocalSourceSyncResult {
+  synced: LocalSourceSyncResult[];
+  failed: LocalSourceErrorEvent[];
+}
+
 export interface ModMeta {
   id: string;
   guid: string;
@@ -37,6 +80,8 @@ export interface ModMeta {
   is_locked: boolean;
   conflict_count: number;
   option_count: number;
+  local_source?: LocalSourceConfig | null;
+  local_source_status?: LocalSourceStatus | null;
 }
 
 export interface AppSettings {
@@ -109,8 +154,8 @@ export interface DeployStatusSummary {
 }
 
 export interface WorkspaceDiskChangedEvent {
-  kind: "mods" | "game_data" | "config";
-  kinds: Array<"mods" | "game_data" | "config">;
+  kind: "mods" | "game_data" | "config" | "local_source";
+  kinds: Array<"mods" | "game_data" | "config" | "local_source">;
   paths: string[];
 }
 
@@ -345,6 +390,33 @@ export const api = {
       conflictActions: opts?.conflictActions ?? null,
       defaultAction: opts?.defaultAction ?? null,
     }),
+  replaceModFromPath: (modId: string, sourcePath: string) =>
+    invoke<[ImportResult, LibrarySnapshot]>("replace_mod_from_path", { modId, sourcePath }),
+  previewLocalSource: (path: string, pattern?: string | null) =>
+    invoke<LocalSourcePreview>("preview_local_source", {
+      path,
+      pattern: pattern ?? null,
+    }),
+  setModLocalSource: (params: {
+    modId: string;
+    path: string;
+    pattern?: string | null;
+    autoSync: boolean;
+    syncNow: boolean;
+  }) =>
+    invoke<[LocalSourceSyncResult | null, LibrarySnapshot]>("set_mod_local_source", {
+      modId: params.modId,
+      path: params.path,
+      pattern: params.pattern ?? null,
+      autoSync: params.autoSync,
+      syncNow: params.syncNow,
+    }),
+  clearModLocalSource: (modId: string) =>
+    invoke<LibrarySnapshot>("clear_mod_local_source", { modId }),
+  syncModLocalSource: (modId: string) =>
+    invoke<[LocalSourceSyncResult, LibrarySnapshot]>("sync_mod_local_source", { modId }),
+  syncAllLocalSources: () =>
+    invoke<[BatchLocalSourceSyncResult, LibrarySnapshot]>("sync_all_local_sources"),
   exportMods: (params: {
     modIds: string[];
     destPath: string;

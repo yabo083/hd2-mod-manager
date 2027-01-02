@@ -7,6 +7,7 @@ pub mod favorites;
 pub mod groups;
 pub mod image_cache;
 pub mod importer;
+pub mod local_source;
 pub mod locks;
 pub mod marketplace;
 pub mod models;

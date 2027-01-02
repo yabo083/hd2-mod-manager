@@ -14,10 +14,12 @@ import {
   ChevronsUpDown,
   Copy,
   ExternalLink,
+  FileArchive,
   FolderInput,
   FolderKanban,
   FolderOpen,
   FolderPlus,
+  FolderSync,
   GripVertical,
   HardDrive,
   Layers,
@@ -88,6 +90,7 @@ const ModListRow = memo(function ModListRow({
   onToggleChecked,
   onDragEndPersist,
   onPointerGroupDragStart,
+  onSyncLocalSource,
 }: {
   mod: ModMeta;
   batchMode: boolean;
@@ -102,6 +105,7 @@ const ModListRow = memo(function ModListRow({
   onToggleChecked: (modId: string, checked: boolean, shiftKey: boolean) => void;
   onDragEndPersist: () => void;
   onPointerGroupDragStart?: (e: React.PointerEvent, mod: ModMeta) => void;
+  onSyncLocalSource: (mod: ModMeta) => void;
 }) {
   const { t } = useTranslation();
   const dragControls = useDragControls();
@@ -234,6 +238,22 @@ const ModListRow = memo(function ModListRow({
               {t("library.conflictBadge", { count: mod.conflict_count })}
             </Badge>
           )}
+          {mod.local_source_status?.state === "update_available" && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSyncLocalSource(mod);
+              }}
+              title={t("localSource.badgeUpdateTitle", {
+                file: mod.local_source_status.resolved_name ?? "",
+              })}
+              className="inline-flex h-5 shrink-0 items-center gap-1 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 text-[11px] font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--accent-solid)] hover:text-[var(--accent-fg)] cursor-pointer"
+            >
+              <RefreshCw className="h-2.5 w-2.5" />
+              {t("localSource.badgeUpdate")}
+            </button>
+          )}
         </div>
         {mod.description.trim() && (
           <div className="mt-0.5 truncate text-xs text-[var(--text-muted)]">
@@ -285,6 +305,7 @@ const ModGridCard = memo(function ModGridCard({
   onToggleEnabled,
   onToggleChecked,
   onPointerGroupDragStart,
+  onSyncLocalSource,
 }: {
   mod: ModMeta;
   batchMode: boolean;
@@ -296,6 +317,7 @@ const ModGridCard = memo(function ModGridCard({
   onToggleEnabled: (modId: string, enabled: boolean) => void;
   onToggleChecked: (modId: string, checked: boolean, shiftKey: boolean) => void;
   onPointerGroupDragStart?: (e: React.PointerEvent, mod: ModMeta) => void;
+  onSyncLocalSource: (mod: ModMeta) => void;
 }) {
   const { t } = useTranslation();
   const thumb = toAssetUrl(mod.preview_abs);
@@ -367,8 +389,26 @@ const ModGridCard = memo(function ModGridCard({
           )}
         </div>
 
-        {(mod.conflict_count > 0 || mod.is_locked) && (
+        {(mod.conflict_count > 0 ||
+          mod.is_locked ||
+          mod.local_source_status?.state === "update_available") && (
           <div className="absolute left-2.5 top-2.5 flex items-center gap-1.5">
+            {mod.local_source_status?.state === "update_available" && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSyncLocalSource(mod);
+                }}
+                title={t("localSource.badgeUpdateTitle", {
+                  file: mod.local_source_status.resolved_name ?? "",
+                })}
+                className="inline-flex h-5 items-center gap-1 rounded-full border border-[var(--accent-border)] bg-[var(--accent-solid)] px-2 text-[10.5px] font-semibold accent-contrast-fg shadow-xs cursor-pointer"
+              >
+                <RefreshCw className="h-2.5 w-2.5" />
+                {t("localSource.badgeUpdate")}
+              </button>
+            )}
             {mod.is_locked && (
               <Badge
                 tone="ok"
@@ -458,6 +498,12 @@ export function LibraryPage({
   onOpenLink,
   onOpenProfiles,
   onOpenBisect,
+  onReplaceModFromFile,
+  onReplaceModFromFolder,
+  onOpenLocalSource,
+  onSyncLocalSource,
+  onClearLocalSource,
+  onSyncAllLocalSources,
 }: {
   mods: ModMeta[];
   groups: ModGroup[];
@@ -508,6 +554,12 @@ export function LibraryPage({
   onOpenLink: (url: string) => void;
   onOpenProfiles: () => void;
   onOpenBisect: () => void;
+  onReplaceModFromFile: (mod: ModMeta) => void;
+  onReplaceModFromFolder: (mod: ModMeta) => void;
+  onOpenLocalSource: (mod: ModMeta) => void;
+  onSyncLocalSource: (mod: ModMeta) => void;
+  onClearLocalSource: (mod: ModMeta) => void;
+  onSyncAllLocalSources: () => void;
 }) {
   const [search, setSearch] = useState("");
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
@@ -1201,6 +1253,33 @@ export function LibraryPage({
         onSelect: () => onExportMods([mod]),
       },
       {
+        id: "mod:replace-file",
+        slot: "secondary",
+        label: t("ctx.modReplaceFile"),
+        icon: <FileArchive className="h-3.5 w-3.5" />,
+        disabled: busy,
+        onSelect: () => onReplaceModFromFile(mod),
+      },
+      ...(mod.local_source
+        ? [
+            {
+              id: "mod:sync-source",
+              slot: "secondary" as const,
+              label: t("ctx.modSyncSource"),
+              icon: <RefreshCw className="h-3.5 w-3.5" />,
+              disabled: busy || mod.local_source_status?.state === "missing",
+              onSelect: () => onSyncLocalSource(mod),
+            },
+          ]
+        : []),
+      {
+        id: "mod:local-source",
+        slot: "secondary",
+        label: t("ctx.modLocalSource"),
+        icon: <FolderSync className="h-3.5 w-3.5" />,
+        onSelect: () => onOpenLocalSource(mod),
+      },
+      {
         id: "mod:open-dir",
         slot: "navigation",
         label: t("ctx.modOpenDir"),
@@ -1370,6 +1449,18 @@ export function LibraryPage({
   const handlePointerGroupDragStable = useCallback((e: React.PointerEvent, mod: ModMeta) => {
     pointerGroupDragRef.current(e, mod);
   }, []);
+
+  const syncLocalSourceRef = useRef<(mod: ModMeta) => void>(onSyncLocalSource);
+  syncLocalSourceRef.current = onSyncLocalSource;
+  const handleSyncLocalSourceStable = useCallback((mod: ModMeta) => {
+    syncLocalSourceRef.current(mod);
+  }, []);
+
+  const localUpdateCount = useMemo(
+    () =>
+      orderedMods.filter((m) => m.local_source_status?.state === "update_available").length,
+    [orderedMods]
+  );
 
   const handleJumpToMod = (modId: string) => {
     onSelectMod(modId);
@@ -1898,6 +1989,19 @@ export function LibraryPage({
               </div>
 
               <div className="flex shrink-0 items-center gap-1">
+                {localUpdateCount > 0 && (
+                  <Button
+                    size="sm"
+                    variant="accent"
+                    disabled={busy}
+                    title={t("localSource.syncAllTitle")}
+                    onClick={onSyncAllLocalSources}
+                    className="h-6 px-2 text-[11px]"
+                  >
+                    <FolderSync className="h-3 w-3" />
+                    {t("localSource.syncAllBtn", { count: localUpdateCount })}
+                  </Button>
+                )}
                 {ungroupedTotalCount > 0 && groups.length > 0 && (
                   <Button
                     size="sm"
@@ -2258,6 +2362,7 @@ export function LibraryPage({
                                   onToggleEnabled={handleToggleModStable}
                                   onToggleChecked={toggleSelectOne}
                                   onPointerGroupDragStart={handlePointerGroupDragStable}
+                                  onSyncLocalSource={handleSyncLocalSourceStable}
                                 />
                               ))}
                             </div>
@@ -2279,6 +2384,7 @@ export function LibraryPage({
                                   onToggleChecked={toggleSelectOne}
                                   onDragEndPersist={handleDragEndPersist}
                                   onPointerGroupDragStart={handlePointerGroupDragStable}
+                                  onSyncLocalSource={handleSyncLocalSourceStable}
                                 />
                               ))}
                             </div>
@@ -2303,6 +2409,7 @@ export function LibraryPage({
                     onContextMenu={handleModContextMenuStable}
                     onToggleEnabled={handleToggleModStable}
                     onToggleChecked={toggleSelectOne}
+                    onSyncLocalSource={handleSyncLocalSourceStable}
                   />
                 ))}
               </div>
@@ -2328,6 +2435,7 @@ export function LibraryPage({
                     onToggleEnabled={handleToggleModStable}
                     onToggleChecked={toggleSelectOne}
                     onDragEndPersist={handleDragEndPersist}
+                    onSyncLocalSource={handleSyncLocalSourceStable}
                   />
                 ))}
               </Reorder.Group>
@@ -2348,6 +2456,7 @@ export function LibraryPage({
                     onToggleEnabled={handleToggleModStable}
                     onToggleChecked={toggleSelectOne}
                     onDragEndPersist={handleDragEndPersist}
+                    onSyncLocalSource={handleSyncLocalSourceStable}
                   />
                 ))}
               </div>
@@ -2388,6 +2497,7 @@ export function LibraryPage({
           groups={activeGroups}
           categories={categories}
           conflicts={activeConflicts}
+          busy={busy}
           onClose={onCloseDetail}
           onToggleEnabled={onToggleMod}
           onSaveMeta={onSaveModMeta}
@@ -2398,6 +2508,11 @@ export function LibraryPage({
           onOpenLink={onOpenLink}
           onJumpToMod={handleJumpToMod}
           onMoveEdge={handleMoveEdge}
+          onReplaceFromFile={onReplaceModFromFile}
+          onReplaceFromFolder={onReplaceModFromFolder}
+          onOpenLocalSource={onOpenLocalSource}
+          onSyncLocalSource={onSyncLocalSource}
+          onClearLocalSource={onClearLocalSource}
         />
 
         <GroupEditModal
