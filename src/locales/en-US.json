@@ -233,7 +233,10 @@
     "updaterCurrent": "Current v{{current}} · Direct GitHub Releases, zero telemetry",
     "viewUpdate": "View v{{version}}",
     "checking": "Checking...",
-    "checkUpdate": "Check Updates"
+    "checkUpdate": "Check Updates",
+    "starTitle": "Support Open Source (GitHub Star)",
+    "starDesc": "If you find HD2MM helpful, starring our GitHub repository helps more players discover it",
+    "starBtn": "Star on GitHub"
   },
   "downloads": {
     "title": "Downloads & Auto-Import",
@@ -391,5 +394,16 @@
     "toastAutoSyncError": "Auto-sync failed for \"{{name}}\": {{error}}",
     "toastBatchSynced": "Synced {{count}} mod(s) from local sources",
     "toastBatchPartial": "Synced {{synced}}, failed {{failed}} ({{detail}})"
+  },
+  "starPrompt": {
+    "title": "Support HD2MM",
+    "subtitle": "Free & Open Source · Zero Telemetry",
+    "message": "If you find HD2MM helpful, please click the link below to give us a Star on GitHub — thank you so much!",
+    "repoLabel": "GitHub Repository",
+    "starCta": "Star on GitHub",
+    "later": "Later",
+    "dontShowAgain": "Don't show again",
+    "triggerTitle": "Support HD2MM with a GitHub Star",
+    "thankYouToast": "Thank you for starring HD2MM! For Super Earth!"
   }
 }

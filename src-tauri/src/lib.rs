@@ -1029,6 +1029,8 @@ async fn update_settings(
     accent_color: Option<String>,
     language: Option<String>,
     duplicate_import_policy: Option<String>,
+    star_prompt_status: Option<String>,
+    star_prompt_snooze_until: Option<u64>,
 ) -> Result<LibrarySnapshot, String> {
     let valid_theme = theme.filter(|t| matches!(t.as_str(), "system" | "dark" | "light"));
     let valid_deploy_mode =
@@ -1043,6 +1045,8 @@ async fn update_settings(
     let valid_language = language.filter(|l| matches!(l.as_str(), "system" | "zh-CN" | "en-US"));
     let valid_dup_policy = duplicate_import_policy
         .filter(|p| matches!(p.as_str(), "ask" | "overwrite" | "keep_both"));
+    let valid_star_status = star_prompt_status
+        .filter(|s| matches!(s.as_str(), "pending" | "snoozed" | "dismissed" | "starred"));
 
     // Clone the sanitised payload into the blocking task so the YAML write stays off the
     // async runtime thread; the window material/theme apply happens back on the async side.
@@ -1054,6 +1058,7 @@ async fn update_settings(
         let valid_accent = valid_accent.clone();
         let valid_language = valid_language.clone();
         let valid_dup_policy = valid_dup_policy.clone();
+        let valid_star_status = valid_star_status.clone();
         with_write_lock_async(&state, move |paths| {
             // Apply ONLY the requested partial fields onto fresh disk state so concurrent
             // partial updates (e.g. debounced opacity + theme toggle) never clobber each other.
@@ -1081,6 +1086,23 @@ async fn update_settings(
             }
             if let Some(ref dp) = valid_dup_policy {
                 fresh.duplicate_import_policy = dp.clone();
+            }
+            if let Some(ref sp) = valid_star_status {
+                fresh.star_prompt_status = sp.clone();
+                if sp != "snoozed" {
+                    fresh.star_prompt_snooze_until = 0;
+                } else if star_prompt_snooze_until.is_none() {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    fresh.star_prompt_snooze_until = now.saturating_add(7 * 86_400);
+                }
+            }
+            if let Some(until) = star_prompt_snooze_until {
+                if fresh.star_prompt_status == "snoozed" {
+                    fresh.star_prompt_snooze_until = config::clamp_star_snooze_until(until);
+                }
             }
             config::save_settings(paths, &fresh)?;
             Ok(fresh)
@@ -4545,5 +4567,49 @@ mod tests {
 
         let out_ver = core::cli::execute_cli_args(&paths, &["--version".into()]);
         assert_eq!(out_ver.exit_code, core::agent::EXIT_OK);
+    }
+
+    #[test]
+    fn test_star_prompt_settings_persistence_and_validation() {
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        paths.ensure_runtime_dirs().unwrap();
+
+        // Raw legacy settings.yml without `star_prompt_*` keys loads cleanly with defaults
+        std::fs::write(
+            paths.settings_file(),
+            "theme: dark\ndeploy_mode: hardlink\nwindow_material: mica\nsurface_opacity: 85\n",
+        )
+        .unwrap();
+        let legacy = config::load_settings(&paths);
+        assert_eq!(legacy.theme, "dark");
+        assert_eq!(legacy.deploy_mode, "hardlink");
+        assert_eq!(legacy.star_prompt_status, "pending");
+        assert_eq!(legacy.star_prompt_snooze_until, 0);
+
+        // Snoozed clamps extreme future timestamps (prevents permanent snooze via u64::MAX)
+        let mut s = legacy;
+        s.star_prompt_status = "snoozed".to_string();
+        s.star_prompt_snooze_until = u64::MAX;
+        config::save_settings(&paths, &s).unwrap();
+        let loaded = config::load_settings(&paths);
+        assert_eq!(loaded.star_prompt_status, "snoozed");
+        assert!(loaded.star_prompt_snooze_until < u64::MAX);
+        assert!(loaded.star_prompt_snooze_until > 0);
+
+        // Non-snoozed statuses reset snooze_until cleanly
+        s.star_prompt_status = "starred".to_string();
+        config::save_settings(&paths, &s).unwrap();
+        let starred = config::load_settings(&paths);
+        assert_eq!(starred.star_prompt_status, "starred");
+        assert_eq!(starred.star_prompt_snooze_until, 0);
+
+        // Invalid status falls back to "pending" safely
+        s.star_prompt_status = "bogus_status".to_string();
+        s.star_prompt_snooze_until = 12345;
+        config::save_settings(&paths, &s).unwrap();
+        let fallback = config::load_settings(&paths);
+        assert_eq!(fallback.star_prompt_status, "pending");
+        assert_eq!(fallback.star_prompt_snooze_until, 0);
     }
 }
