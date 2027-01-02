@@ -498,6 +498,8 @@ enum ConfigAction {
         #[arg(long)]
         duplicate_policy: Option<String>,
         #[arg(long)]
+        github_mirror: Option<String>,
+        #[arg(long)]
         language: Option<String>,
     },
 }
@@ -1213,16 +1215,18 @@ fn execute_command(paths: &AppPaths, command: Commands) -> (&'static str, Result
                 install_dir,
                 deploy_mode,
                 duplicate_policy,
+                github_mirror,
                 language,
             } => {
                 let res = (|| {
                     if install_dir.is_none()
                         && deploy_mode.is_none()
                         && duplicate_policy.is_none()
+                        && github_mirror.is_none()
                         && language.is_none()
                     {
                         return Err(AgentError::invalid_args(
-                            "请至少指定一个配置项（--install-dir / --deploy-mode / --duplicate-policy / --language）",
+                            "请至少指定一个配置项（--install-dir / --deploy-mode / --duplicate-policy / --github-mirror / --language）",
                         ));
                     }
                     let validated_dir = if let Some(ref raw_dir) = install_dir {
@@ -1264,6 +1268,16 @@ fn execute_command(paths: &AppPaths, command: Commands) -> (&'static str, Result
                             )));
                         }
                     }
+                    let valid_mirror = if let Some(ref gm) = github_mirror {
+                        let norm = crate::core::updater::normalize_mirror_setting(gm).ok_or_else(|| {
+                            AgentError::invalid_args(format!(
+                                "无效的 github_mirror：{gm}（可选 auto / direct / gh-proxy.com / ghfast.top / ghproxy.net / github.akams.cn 或公网 https:// 镜像前缀）"
+                            ))
+                        })?;
+                        Some(norm)
+                    } else {
+                        None
+                    };
                     if let Some(ref lang) = language {
                         if !matches!(lang.as_str(), "system" | "zh-CN" | "en-US") {
                             return Err(AgentError::invalid_args(format!(
@@ -1282,6 +1296,9 @@ fn execute_command(paths: &AppPaths, command: Commands) -> (&'static str, Result
                         }
                         if let Some(ref dp) = duplicate_policy {
                             s.duplicate_import_policy = dp.clone();
+                        }
+                        if let Some(ref gm) = valid_mirror {
+                            s.github_mirror = gm.clone();
                         }
                         if let Some(ref lang) = language {
                             s.language = lang.clone();

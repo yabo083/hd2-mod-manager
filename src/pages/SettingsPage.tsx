@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ArrowUpCircle,
   Bot,
@@ -6,6 +6,7 @@ import {
   Copy,
   ExternalLink,
   FolderOpen,
+  Globe,
   HardDrive,
   Image as ImageIcon,
   Languages,
@@ -29,7 +30,16 @@ import { useTranslation } from "react-i18next";
 import type { LanguageSetting } from "@/lib/i18n";
 import { ACCENT_PRESETS, DEFAULT_ACCENT_HEX, normalizeHexColor } from "@/lib/theme";
 import { PageHeaderTitle, PageShell, SectionGroup } from "@/components/layout/PageShell";
-import { Badge, Button, SegmentedControl, Select, Slider } from "@/components/ui/primitives";
+import { Badge, Button, Input, SegmentedControl, Select, Slider } from "@/components/ui/primitives";
+
+const BUILTIN_MIRROR_IDS = [
+  "auto",
+  "gh-proxy.com",
+  "ghfast.top",
+  "ghproxy.net",
+  "github.akams.cn",
+  "direct",
+] as const;
 
 function SettingRow({
   icon,
@@ -81,6 +91,7 @@ export function SettingsPage({
   onOpacityChange,
   onDeployModeChange,
   onDuplicatePolicyChange,
+  onGithubMirrorChange,
   onSelectGameDir,
   onOpenDataDir,
   onClearCache,
@@ -109,6 +120,7 @@ export function SettingsPage({
   onOpacityChange: (opacity: number) => void;
   onDeployModeChange: (mode: "auto" | "hardlink" | "copy") => void;
   onDuplicatePolicyChange: (policy: "ask" | "overwrite" | "keep_both") => void;
+  onGithubMirrorChange: (mirror: string) => Promise<boolean>;
   onSelectGameDir: () => void;
   onOpenDataDir: () => void;
   onClearCache: () => void;
@@ -126,6 +138,37 @@ export function SettingsPage({
   const activeAccent = normalizeHexColor(settings.accent_color) ?? DEFAULT_ACCENT_HEX;
   const activePreset = ACCENT_PRESETS.find((p) => p.hex === activeAccent);
   const [hexDraft, setHexDraft] = useState<string | null>(null);
+  const savedMirror = settings.github_mirror || "auto";
+  const isSavedCustomMirror = !BUILTIN_MIRROR_IDS.includes(
+    savedMirror as (typeof BUILTIN_MIRROR_IDS)[number]
+  );
+  const [customMirrorOpen, setCustomMirrorOpen] = useState(false);
+  const [customMirrorDraft, setCustomMirrorDraft] = useState(
+    isSavedCustomMirror ? savedMirror : ""
+  );
+  const [savingMirror, setSavingMirror] = useState(false);
+
+  useEffect(() => {
+    if (isSavedCustomMirror) {
+      setCustomMirrorDraft(savedMirror);
+    }
+  }, [isSavedCustomMirror, savedMirror]);
+  const mirrorSelectValue =
+    customMirrorOpen || isSavedCustomMirror ? "custom" : savedMirror;
+
+  const commitCustomMirror = async () => {
+    const trimmed = customMirrorDraft.trim();
+    if (!trimmed || savingMirror) return;
+    setSavingMirror(true);
+    try {
+      const ok = await onGithubMirrorChange(trimmed);
+      if (ok) {
+        setCustomMirrorOpen(false);
+      }
+    } finally {
+      setSavingMirror(false);
+    }
+  };
 
   const commitHexDraft = (raw: string) => {
     const normalized = normalizeHexColor(raw.startsWith("#") ? raw : `#${raw}`);
@@ -516,6 +559,70 @@ export function SettingsPage({
                 </>
               }
             />
+            <div className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-card)] px-4 py-3.5">
+              <div className="flex items-center justify-between gap-4">
+                <div className="flex min-w-0 items-center gap-3.5">
+                  <div className="flex h-8.5 w-8.5 shrink-0 items-center justify-center rounded-lg bg-[var(--surface-subtle)] text-[var(--text-secondary)]">
+                    <Globe className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                      {t("settings.mirrorTitle")}
+                    </div>
+                    <div
+                      title={t("settings.mirrorDesc")}
+                      className="mt-0.5 truncate text-xs text-[var(--text-secondary)]"
+                    >
+                      {t("settings.mirrorDesc")}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <Select
+                    value={mirrorSelectValue}
+                    onValueChange={(v) => {
+                      if (v === "custom") {
+                        setCustomMirrorOpen(true);
+                        if (isSavedCustomMirror) setCustomMirrorDraft(savedMirror);
+                      } else {
+                        setCustomMirrorOpen(false);
+                        void onGithubMirrorChange(v);
+                      }
+                    }}
+                    options={[
+                      { value: "auto", label: t("settings.mirrorAuto") },
+                      { value: "gh-proxy.com", label: t("settings.mirrorGhProxy") },
+                      { value: "ghfast.top", label: t("settings.mirrorGhFast") },
+                      { value: "ghproxy.net", label: t("settings.mirrorGhProxyNet") },
+                      { value: "github.akams.cn", label: t("settings.mirrorAkams") },
+                      { value: "direct", label: t("settings.mirrorDirect") },
+                      { value: "custom", label: t("settings.mirrorCustom") },
+                    ]}
+                    className="w-60"
+                  />
+                </div>
+              </div>
+              {(customMirrorOpen || isSavedCustomMirror) && (
+                <div className="flex items-center gap-2 pl-12">
+                  <Input
+                    value={customMirrorDraft}
+                    onChange={(e) => setCustomMirrorDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void commitCustomMirror();
+                    }}
+                    placeholder={t("settings.mirrorCustomPlaceholder")}
+                    className="font-mono-code text-xs"
+                  />
+                  <Button
+                    variant="primary"
+                    disabled={savingMirror || !customMirrorDraft.trim()}
+                    onClick={() => void commitCustomMirror()}
+                  >
+                    {t("settings.mirrorCustomSave")}
+                  </Button>
+                </div>
+              )}
+            </div>
             <SettingRow
               icon={<Star className="h-4 w-4 text-[var(--accent)]" />}
               title={t("settings.starTitle")}

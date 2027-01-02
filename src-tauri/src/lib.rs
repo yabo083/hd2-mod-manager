@@ -1029,6 +1029,7 @@ async fn update_settings(
     accent_color: Option<String>,
     language: Option<String>,
     duplicate_import_policy: Option<String>,
+    github_mirror: Option<String>,
     star_prompt_status: Option<String>,
     star_prompt_snooze_until: Option<u64>,
 ) -> Result<LibrarySnapshot, String> {
@@ -1045,6 +1046,13 @@ async fn update_settings(
     let valid_language = language.filter(|l| matches!(l.as_str(), "system" | "zh-CN" | "en-US"));
     let valid_dup_policy = duplicate_import_policy
         .filter(|p| matches!(p.as_str(), "ask" | "overwrite" | "keep_both"));
+    let valid_github_mirror = match github_mirror {
+        Some(raw) => Some(updater::normalize_mirror_setting(&raw).ok_or_else(|| {
+            "镜像地址无效：仅支持内置加速节点或公网 https:// 镜像前缀（禁止内网/本地地址及查询参数）"
+                .to_string()
+        })?),
+        None => None,
+    };
     let valid_star_status = star_prompt_status
         .filter(|s| matches!(s.as_str(), "pending" | "snoozed" | "dismissed" | "starred"));
 
@@ -1058,6 +1066,7 @@ async fn update_settings(
         let valid_accent = valid_accent.clone();
         let valid_language = valid_language.clone();
         let valid_dup_policy = valid_dup_policy.clone();
+        let valid_github_mirror = valid_github_mirror.clone();
         let valid_star_status = valid_star_status.clone();
         with_write_lock_async(&state, move |paths| {
             // Apply ONLY the requested partial fields onto fresh disk state so concurrent
@@ -1086,6 +1095,9 @@ async fn update_settings(
             }
             if let Some(ref dp) = valid_dup_policy {
                 fresh.duplicate_import_policy = dp.clone();
+            }
+            if let Some(ref gm) = valid_github_mirror {
+                fresh.github_mirror = gm.clone();
             }
             if let Some(ref sp) = valid_star_status {
                 fresh.star_prompt_status = sp.clone();
@@ -1288,8 +1300,9 @@ fn get_mcp_config_snippet(state: State<'_, AppState>) -> String {
 }
 
 #[tauri::command]
-async fn check_for_updates() -> Result<UpdateCheckResult, String> {
-    updater::check_github_release().await
+async fn check_for_updates(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
+    let mirror = config::load_settings(&state.paths).github_mirror;
+    updater::check_github_release_with_mirror(&mirror).await
 }
 
 #[tauri::command]
@@ -1300,12 +1313,14 @@ async fn install_update_and_relaunch(
     sha256_url: Option<String>,
 ) -> Result<(), String> {
     let current_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+    let mirror = config::load_settings(&state.paths).github_mirror;
 
     let app_prog = app.clone();
-    let staged_new = updater::download_and_stage_update(
+    let staged_new = updater::download_and_stage_update_with_mirror(
         &current_exe,
         &download_url,
         sha256_url.as_deref(),
+        &mirror,
         move |ev| {
             let _ = app_prog.emit("update-progress", ev);
         },
@@ -4611,5 +4626,117 @@ mod tests {
         let fallback = config::load_settings(&paths);
         assert_eq!(fallback.star_prompt_status, "pending");
         assert_eq!(fallback.star_prompt_snooze_until, 0);
+    }
+
+    #[test]
+    fn test_github_mirror_validation_routing_and_tag_extraction() {
+        // 1. Preset normalization & custom HTTPS mirror validation
+        assert_eq!(updater::normalize_mirror_setting("auto").as_deref(), Some("auto"));
+        assert_eq!(updater::normalize_mirror_setting("DIRECT").as_deref(), Some("direct"));
+        assert_eq!(
+            updater::normalize_mirror_setting("https://gh-proxy.com").as_deref(),
+            Some("gh-proxy.com")
+        );
+        assert_eq!(
+            updater::normalize_mirror_setting("https://mirror.example.org/gh").as_deref(),
+            Some("https://mirror.example.org/gh/")
+        );
+
+        // Reject unsafe mirrors (http, localhost, bare IP, embedded credentials, query/fragment)
+        assert!(updater::normalize_mirror_setting("http://gh-proxy.com/").is_none());
+        assert!(updater::normalize_mirror_setting("https://localhost/").is_none());
+        assert!(updater::normalize_mirror_setting("https://127.0.0.1/").is_none());
+        assert!(updater::normalize_mirror_setting("https://user:pass@mirror.example.org/").is_none());
+        assert!(updater::normalize_mirror_setting("https://mirror.example.org/?x=1").is_none());
+        assert!(updater::normalize_mirror_setting("not-a-mirror").is_none());
+
+        // 2. Route plans
+        let direct_plan = updater::resolve_route_plan("direct");
+        assert_eq!(direct_plan.len(), 1);
+        assert!(direct_plan[0].mirror_base.is_none());
+
+        let auto_plan = updater::resolve_route_plan("auto");
+        assert_eq!(auto_plan.len(), 5);
+        assert!(auto_plan[0].mirror_base.is_none());
+        assert_eq!(auto_plan[1].label, "gh-proxy.com");
+
+        let fast_plan = updater::resolve_route_plan("ghfast.top");
+        assert_eq!(fast_plan.len(), 5);
+        assert_eq!(fast_plan[0].label, "ghfast.top");
+        assert!(fast_plan.last().unwrap().mirror_base.is_none());
+
+        // Custom HTTPS mirror fails over ONLY to GitHub Direct (respects user isolation)
+        let custom_plan = updater::resolve_route_plan("https://mirror.example.org/");
+        assert_eq!(custom_plan.len(), 2);
+        assert_eq!(custom_plan[0].label, "mirror.example.org");
+        assert!(custom_plan[1].mirror_base.is_none());
+
+        // Independent hash verification NEVER trusts the binary's own mirror
+        let hash_routes = updater::independent_hash_routes(&fast_plan[0], &fast_plan);
+        assert!(hash_routes[0].mirror_base.is_none(), "direct GitHub must be tried first");
+        assert!(
+            hash_routes.iter().all(|r| r.mirror_base != fast_plan[0].mirror_base),
+            "binary mirror must never vouch for its own SHA-256"
+        );
+        assert!(hash_routes.len() >= 2);
+
+        // 3. Mirror URL wrapping rejects non-GitHub target URLs
+        let wrapped = updater::build_mirror_url(
+            "https://gh-proxy.com/",
+            "https://github.com/yabo083/hd2-mod-manager/releases/download/v2.6.0/hd2mm-windows-x64.exe",
+        )
+        .unwrap();
+        assert_eq!(
+            wrapped,
+            "https://gh-proxy.com/https://github.com/yabo083/hd2-mod-manager/releases/download/v2.6.0/hd2mm-windows-x64.exe"
+        );
+        assert!(
+            updater::build_mirror_url("https://gh-proxy.com/", "https://evil.example.com/a.exe")
+                .is_err()
+        );
+
+        // 4. Tag extraction selects the HIGHEST SemVer tag across multiple links
+        assert_eq!(
+            updater::extract_release_tag_from_text(
+                "https://gh-proxy.com/https://github.com/yabo083/hd2-mod-manager/releases/tag/v2.6.0"
+            )
+            .as_deref(),
+            Some("2.6.0")
+        );
+        assert_eq!(
+            updater::extract_release_tag_from_text(
+                r#"<a href="/yabo083/hd2-mod-manager/releases/tag/v2.1.0">Old</a><a href="/yabo083/hd2-mod-manager/releases/tag/v2.7.1-beta.1">New</a>"#
+            )
+            .as_deref(),
+            Some("2.7.1-beta.1")
+        );
+
+        // 5. Persistence: legacy missing key defaults to "auto", tampered value fails closed to "direct"
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        paths.ensure_runtime_dirs().unwrap();
+        std::fs::write(paths.settings_file(), "theme: dark\n").unwrap();
+        let mut s = config::load_settings(&paths);
+        assert_eq!(s.github_mirror, "auto");
+        s.github_mirror = "ghfast.top".to_string();
+        config::save_settings(&paths, &s).unwrap();
+        assert_eq!(config::load_settings(&paths).github_mirror, "ghfast.top");
+
+        s.github_mirror = "http://evil.local/".to_string();
+        config::save_settings(&paths, &s).unwrap();
+        assert_eq!(config::load_settings(&paths).github_mirror, "direct");
+
+        // 6. CLI `config set --github-mirror` accepts valid presets & rejects unsafe URLs (exit 2)
+        let (ok_code, _) = core::cli::dispatch_cli_for_test(
+            &paths,
+            &["config".into(), "set".into(), "--github-mirror".into(), "gh-proxy.com".into()],
+        );
+        assert_eq!(ok_code, core::agent::EXIT_OK);
+        assert_eq!(config::load_settings(&paths).github_mirror, "gh-proxy.com");
+        let (bad_code, _) = core::cli::dispatch_cli_for_test(
+            &paths,
+            &["config".into(), "set".into(), "--github-mirror".into(), "http://127.0.0.1/".into()],
+        );
+        assert_eq!(bad_code, core::agent::EXIT_INVALID_ARGS);
     }
 }
