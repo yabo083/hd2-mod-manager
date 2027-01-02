@@ -233,7 +233,7 @@ pub fn validate_local_source(
     Ok((clean_display, clean_pattern))
 }
 
-fn strip_verbatim_prefix(p: &Path) -> PathBuf {
+pub fn strip_verbatim_prefix(p: &Path) -> PathBuf {
     let raw = p.to_string_lossy();
     if let Some(rest) = raw
         .strip_prefix(r"\\?\UNC\")

@@ -223,7 +223,7 @@
     "mcpDesc": "让 Claude / Gemini / OMP / Cursor 直接查询冲突、开关排序 Mod 并执行硬链接同步",
     "copyMcp": "复制 MCP 配置 JSON",
     "cliTitle": "无头 JSON 命令行（hd2mm --cli）",
-    "cliDesc": "支持 status / list / conflicts / toggle / deploy / purge / profile / loadout 子命令",
+    "cliDesc": "完整控制面：import / replace / remove / inspect / diff / options / move / group / source / deploy（支持 --format json|compact|table 与 schema）",
     "secCacheUpdate": "本地封面缓存与版本更新",
     "cacheTitle": "市场封面缩略图缓存",
     "cacheDesc": "已缓存 {{count}} 张缩略图 · {{used}} / 上限 {{max}} · 自动淘汰 {{days}} 天过期文件",

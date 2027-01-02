@@ -38,8 +38,13 @@ fn main() {
         if first == "--cli" {
             attach_parent_console_if_needed();
             let paths = hd2mm_lib::core::paths::AppPaths::resolve_default();
-            let _ = paths.ensure_runtime_dirs();
-            let code = hd2mm_lib::core::agent::run_cli(&paths, &args[1..]);
+            let code = hd2mm_lib::core::cli::run_cli(&paths, &args[1..]);
+            std::process::exit(code);
+        }
+        if matches!(first, "--help" | "-h" | "--version" | "-V") {
+            attach_parent_console_if_needed();
+            let paths = hd2mm_lib::core::paths::AppPaths::resolve_default();
+            let code = hd2mm_lib::core::cli::run_cli(&paths, &args);
             std::process::exit(code);
         }
     }

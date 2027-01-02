@@ -28,16 +28,23 @@ pub enum DuplicateImportAction {
     Overwrite,
     /// Keep both Mods by creating a new suffixed ID (`Name_2`, etc.).
     KeepBoth,
+    /// Abort with a conflict error (`CONFLICT_DUPLICATE:`) if any existing Mod collides by GUID or name.
+    Fail,
 }
 
 impl DuplicateImportAction {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "overwrite" => Self::Overwrite,
+            "fail" => Self::Fail,
             _ => Self::KeepBoth,
         }
     }
 }
+
+/// Prefix used when `DuplicateImportAction::Fail` rejects an incoming Mod collision so callers
+/// (CLI / MCP) can map it reliably to exit code 4 (`CONFLICT`).
+pub const DUPLICATE_CONFLICT_PREFIX: &str = "CONFLICT_DUPLICATE:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportConflictItem {
@@ -217,6 +224,17 @@ pub fn inspect_import_conflicts(
     paths: &AppPaths,
     source_paths: &[PathBuf],
 ) -> Vec<ImportConflictItem> {
+    inspect_import_conflicts_with_options(paths, source_paths, None, false)
+}
+
+/// Extended conflict inspector supporting explicit `name_hint` override and optional
+/// `include_guid_matches` (used by `--on-duplicate fail` dry-run checks).
+pub fn inspect_import_conflicts_with_options(
+    paths: &AppPaths,
+    source_paths: &[PathBuf],
+    name_hint: Option<&str>,
+    include_guid_matches: bool,
+) -> Vec<ImportConflictItem> {
     let mut conflicts = Vec::new();
     for sp in source_paths {
         if !sp.exists() {
@@ -226,7 +244,7 @@ pub fn inspect_import_conflicts(
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        if fallback_name.trim().is_empty() {
+        if fallback_name.trim().is_empty() && name_hint.is_none() {
             continue;
         }
 
@@ -235,12 +253,26 @@ pub fn inspect_import_conflicts(
             continue;
         }
 
-        let (guid, incoming_name, _, _, _, _) =
+        let (guid, mut incoming_name, _, _, _, _) =
             parse_manifest_meta(manifest_val.as_ref(), &fallback_name);
+        if let Some(hint) = name_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            incoming_name = hint.to_string();
+        }
 
-        // Same-GUID updates are always unambiguous in-place upgrades (no prompt needed).
-        if !guid.is_empty() && repository::find_by_guid(paths, &guid).is_some() {
-            continue;
+        if !guid.is_empty() {
+            if let Some(existing) = repository::find_by_guid(paths, &guid) {
+                if include_guid_matches {
+                    conflicts.push(ImportConflictItem {
+                        source_path: sp.to_string_lossy().to_string(),
+                        incoming_name,
+                        existing_mod_id: existing.id,
+                        existing_mod_name: existing.name,
+                        existing_category: existing.category,
+                        existing_bytes: existing.total_bytes,
+                    });
+                }
+                continue;
+            }
         }
 
         if let Some(existing) = repository::find_by_name(paths, &incoming_name) {
@@ -255,6 +287,11 @@ pub fn inspect_import_conflicts(
         }
     }
     conflicts
+}
+
+/// Fast read-only probe returning `true` if `source` is an HD2MM batch bundle (`hd2mm_bundle.json`).
+pub fn is_bundle_source(source: &Path) -> bool {
+    peek_source_manifest(source).0
 }
 
 /// Peek `manifest.json` (and detect `hd2mm_bundle.json`) from a folder or `.zip` without
@@ -535,6 +572,32 @@ fn import_mod_from_extracted(
 
     let (mut guid, mut raw_name, mut author, mut description, mut link, manifest_icon) =
         parse_manifest_meta(manifest_val.as_ref(), &fallback_name);
+
+    // Explicit `name_hint` overrides both fallback filename and manifest `Name` when provided.
+    if explicit_target_id.is_none() {
+        if let Some(override_name) = name_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            raw_name = override_name.to_string();
+        }
+    }
+
+    // Enforce `DuplicateImportAction::Fail` directly during resolution (covers GUID collisions,
+    // display-name collisions, and every Mod inside a bundle).
+    if explicit_target_id.is_none() && on_duplicate == DuplicateImportAction::Fail {
+        if !guid.is_empty() {
+            if let Some(ex) = repository::find_by_guid(paths, &guid) {
+                return Err(format!(
+                    "{DUPLICATE_CONFLICT_PREFIX} 已存在相同 GUID 的 Mod「{}」({})",
+                    ex.name, ex.id
+                ));
+            }
+        }
+        if let Some(ex) = repository::find_by_name(paths, &raw_name) {
+            return Err(format!(
+                "{DUPLICATE_CONFLICT_PREFIX} 已存在同名 Mod「{}」({})",
+                ex.name, ex.id
+            ));
+        }
+    }
 
     let existing = if let Some(target_id) = explicit_target_id {
         let ex = repository::get_mod(paths, target_id)

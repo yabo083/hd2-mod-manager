@@ -16,6 +16,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 arboard = "3"
 chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 globset = "0.4"
 hex = "0.4"

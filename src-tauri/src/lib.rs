@@ -4307,4 +4307,243 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn test_cli_control_plane_and_mcp_parity() {
+        use std::io::Write;
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        paths.ensure_runtime_dirs().unwrap();
+        let game_data = tmp.path().join("Helldivers2").join("data");
+        std::fs::create_dir_all(&game_data).unwrap();
+        let build_dir = tmp.path().join("ModBuilds");
+        std::fs::create_dir_all(&build_dir).unwrap();
+
+        let run = |args: &[&str]| {
+            let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            core::cli::dispatch_cli_for_test(&paths, &owned)
+        };
+
+        // 1. Help, schema, invalid args (exit 2), not found (exit 3)
+        let (code_help, _) = run(&["--help"]);
+        assert_eq!(code_help, core::agent::EXIT_OK);
+        let (code_schema, schema_res) = run(&["schema"]);
+        assert_eq!(code_schema, core::agent::EXIT_OK);
+        assert!(schema_res.unwrap()["mcp_tools"].as_array().unwrap().len() >= 22);
+        let (code_bad, _) = run(&["--unknown-flag"]);
+        assert_eq!(code_bad, core::agent::EXIT_INVALID_ARGS);
+        let (code_nf, _) = run(&["inspect", "nonexistent_mod"]);
+        assert_eq!(code_nf, core::agent::EXIT_NOT_FOUND);
+
+        // 2. Configure game data dir via CLI
+        let gdir_str = game_data.to_string_lossy().to_string();
+        let (code_cfg, _) = run(&["config", "set", "--install-dir", &gdir_str]);
+        assert_eq!(code_cfg, core::agent::EXIT_OK);
+
+        // Helper to build a two-option mod zip
+        let write_multi_opt_zip = |zip_path: &std::path::Path, a_bytes: &[u8], b_bytes: &[u8]| {
+            let f = std::fs::File::create(zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("OptionA/9ba626afa44a3aa3.patch_0", opts).unwrap();
+            zw.write_all(a_bytes).unwrap();
+            zw.start_file("OptionB/9ba626afa44a3aa3.patch_0", opts).unwrap();
+            zw.write_all(b_bytes).unwrap();
+            zw.finish().unwrap();
+        };
+
+        let v1_zip = build_dir.join("HeroArmor_1.0.zip");
+        write_multi_opt_zip(&v1_zip, b"V1_OPT_A", b"V1_OPT_B");
+        let v1_str = v1_zip.to_string_lossy().to_string();
+
+        // 3. One-shot import + group + enable + deploy
+        let (code_imp, imp_val) = run(&[
+            "import",
+            &v1_str,
+            "--name",
+            "Hero Armor",
+            "--group",
+            "护甲与外观",
+            "--enable",
+            "--deploy",
+        ]);
+        assert_eq!(code_imp, core::agent::EXIT_OK);
+        let mod_id = imp_val.unwrap()["imported"][0]["mod_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            std::fs::read(game_data.join("9ba626afa44a3aa3.patch_0")).unwrap(),
+            b"V1_OPT_A"
+        );
+
+        // 4. Duplicate with `--on-duplicate fail` returns exit 4 (CONFLICT)
+        let (code_dup, _) = run(&[
+            "import",
+            &v1_str,
+            "--name",
+            "Hero Armor",
+            "--on-duplicate",
+            "fail",
+        ]);
+        assert_eq!(code_dup, core::agent::EXIT_CONFLICT);
+
+        // 5. Inspect + options select (radio switch to OptionB + deploy)
+        let (code_insp, insp_val) = run(&["inspect", &mod_id]);
+        assert_eq!(code_insp, core::agent::EXIT_OK);
+        let insp_json = insp_val.unwrap();
+        assert_eq!(insp_json["payload_file_count"].as_u64(), Some(1));
+        let choices = insp_json["options"][0]["choices"].as_array().unwrap();
+        let opt_a_id = choices[0]["id"].as_str().unwrap().to_string();
+        let opt_b_id = choices[1]["id"].as_str().unwrap().to_string();
+
+        // Selecting two choices in a single-select radio group must fail with INVALID_ARGS (2)
+        let (code_radio_err, _) = run(&["options", "select", &mod_id, &opt_a_id, &opt_b_id]);
+        assert_eq!(code_radio_err, core::agent::EXIT_INVALID_ARGS);
+
+        let (code_opt, _) = run(&["options", "select", &mod_id, &opt_b_id, "--deploy"]);
+        assert_eq!(code_opt, core::agent::EXIT_OK);
+        assert_eq!(
+            std::fs::read(game_data.join("9ba626afa44a3aa3.patch_0")).unwrap(),
+            b"V1_OPT_B"
+        );
+
+        // 6. Transactional in-place replace with V2 zip + deploy (preserves OptionB selection!)
+        let v2_zip = build_dir.join("HeroArmor_1.1.zip");
+        write_multi_opt_zip(&v2_zip, b"V2_OPT_A", b"V2_OPT_B_UPDATED");
+        let v2_str = v2_zip.to_string_lossy().to_string();
+        let (code_rep, _) = run(&["replace", &mod_id, &v2_str, "--enable", "--deploy"]);
+        assert_eq!(code_rep, core::agent::EXIT_OK);
+        assert_eq!(
+            std::fs::read(game_data.join("9ba626afa44a3aa3.patch_0")).unwrap(),
+            b"V2_OPT_B_UPDATED"
+        );
+
+        // 7. Meta update + diff check (synced) + source bind/check/sync
+        let (code_meta, _) = run(&["meta", "set", &mod_id, "--author", "AgentDev"]);
+        assert_eq!(code_meta, core::agent::EXIT_OK);
+        let (code_diff, diff_val) = run(&["diff"]);
+        assert_eq!(code_diff, core::agent::EXIT_OK);
+        assert_eq!(diff_val.unwrap()["diff"]["state"].as_str(), Some("synced"));
+
+        let bdir_str = build_dir.to_string_lossy().to_string();
+        let (code_src_set, _) = run(&[
+            "source",
+            "set",
+            &mod_id,
+            &bdir_str,
+            "--pattern",
+            "HeroArmor_*.zip",
+        ]);
+        assert_eq!(code_src_set, core::agent::EXIT_OK);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let v3_zip = build_dir.join("HeroArmor_1.2.zip");
+        write_multi_opt_zip(&v3_zip, b"V3_OPT_A", b"V3_OPT_B_FINAL");
+        let (code_src_chk, chk_val) = run(&["source", "check"]);
+        assert_eq!(code_src_chk, core::agent::EXIT_OK);
+        assert_eq!(chk_val.unwrap()["updates_available"].as_u64(), Some(1));
+        let (code_src_sync, _) = run(&["source", "sync", "--all", "--deploy"]);
+        assert_eq!(code_src_sync, core::agent::EXIT_OK);
+        assert_eq!(
+            std::fs::read(game_data.join("9ba626afa44a3aa3.patch_0")).unwrap(),
+            b"V3_OPT_B_FINAL"
+        );
+
+        // 8. MCP tools/call parity check (`hd2mm_inspect_mod`)
+        let mcp_resp = core::agent::handle_mcp_request(
+            &paths,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": { "name": "hd2mm_inspect_mod", "arguments": { "mod_id": mod_id } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(mcp_resp["result"]["isError"].as_bool(), Some(false));
+        let text = mcp_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("AgentDev"));
+
+        // 9. Remove + deploy cleans game_data
+        let (code_rm, _) = run(&["remove", &mod_id, "--deploy"]);
+        assert_eq!(code_rm, core::agent::EXIT_OK);
+        assert!(!game_data.join("9ba626afa44a3aa3.patch_0").exists());
+
+        // 10. Regression coverage for B1/B2/M1-M6/m1-m5:
+        // - `config set --install-dir` rejects non-`data` directories
+        let non_data_dir = tmp.path().join("NotGameDir");
+        std::fs::create_dir_all(&non_data_dir).unwrap();
+        let (code_bad_dir, _) = run(&[
+            "config",
+            "set",
+            "--install-dir",
+            &non_data_dir.to_string_lossy(),
+        ]);
+        assert_eq!(code_bad_dir, core::agent::EXIT_INVALID_ARGS);
+
+        // - `--on-duplicate keep_both` (snake_case) & `--name` overriding manifest Name & GUID fail
+        let guid_zip = build_dir.join("GuidMod.zip");
+        {
+            let f = std::fs::File::create(&guid_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("manifest.json", opts).unwrap();
+            zw.write_all(br#"{"Guid":"11111111-2222-3333-4444-555555555555","Name":"ManifestOriginal"}"#)
+                .unwrap();
+            zw.start_file("9ba626afa44a3aa3.patch_0", opts).unwrap();
+            zw.write_all(b"GUID_V1").unwrap();
+            zw.finish().unwrap();
+        }
+        let gz_str = guid_zip.to_string_lossy().to_string();
+        let (c_name, v_name) = run(&["import", &gz_str, "--name", "ForcedName", "--on-duplicate", "keep_both"]);
+        assert_eq!(c_name, core::agent::EXIT_OK);
+        assert_eq!(v_name.unwrap()["imported"][0]["mod_name"].as_str(), Some("ForcedName"));
+
+        // Same-GUID import under `--on-duplicate fail` MUST abort with CONFLICT (exit 4), never overwrite!
+        let (c_guid_fail, _) = run(&["import", &gz_str, "--on-duplicate", "fail"]);
+        assert_eq!(c_guid_fail, core::agent::EXIT_CONFLICT);
+
+        // `--on-duplicate overwrite` works cleanly
+        let (c_ov, _) = run(&["import", &gz_str, "--on-duplicate", "overwrite"]);
+        assert_eq!(c_ov, core::agent::EXIT_OK);
+
+        // - `profile delete` unknown ID returns NOT_FOUND (3), `profile save ""` returns INVALID_ARGS (2)
+        let (c_pdel, _) = run(&["profile", "delete", "no_such_profile"]);
+        assert_eq!(c_pdel, core::agent::EXIT_NOT_FOUND);
+        let (c_psave, _) = run(&["profile", "save", "   "]);
+        assert_eq!(c_psave, core::agent::EXIT_INVALID_ARGS);
+
+        // - `loadout import` preserves backward-compatible top-level `matched_count` / `missing_mods`
+        let (c_lexp, lexp_val) = run(&["loadout", "export"]);
+        assert_eq!(c_lexp, core::agent::EXIT_OK);
+        let lo_file = tmp.path().join("loadout.json");
+        std::fs::write(&lo_file, serde_json::to_string(&lexp_val.unwrap()).unwrap()).unwrap();
+        let (c_limp, limp_val) = run(&["loadout", "import", &lo_file.to_string_lossy()]);
+        assert_eq!(c_limp, core::agent::EXIT_OK);
+        let limp_json = limp_val.unwrap();
+        assert!(limp_json.get("matched_count").is_some());
+        assert!(limp_json.get("missing_mods").is_some());
+
+        // - `--format compact`, `--format table`, `--quiet`, `--version` via unified `execute_cli_args`
+        let out_compact = core::cli::execute_cli_args(
+            &paths,
+            &["--format".into(), "compact".into(), "status".into()],
+        );
+        assert_eq!(out_compact.exit_code, core::agent::EXIT_OK);
+        assert!(!out_compact.stdout.as_deref().unwrap().contains('\n'));
+
+        let out_table = core::cli::execute_cli_args(
+            &paths,
+            &["--format".into(), "table".into(), "list".into()],
+        );
+        assert_eq!(out_table.exit_code, core::agent::EXIT_OK);
+        assert!(out_table.stdout.as_deref().unwrap().contains("CATEGORY"));
+
+        let out_quiet = core::cli::execute_cli_args(&paths, &["-q".into(), "status".into()]);
+        assert_eq!(out_quiet.exit_code, core::agent::EXIT_OK);
+        assert!(out_quiet.stdout.is_none());
+
+        let out_ver = core::cli::execute_cli_args(&paths, &["--version".into()]);
+        assert_eq!(out_ver.exit_code, core::agent::EXIT_OK);
+    }
 }
