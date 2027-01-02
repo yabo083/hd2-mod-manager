@@ -21,6 +21,7 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  Star,
   Sun,
 } from "lucide-react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
@@ -57,6 +58,7 @@ import { CrashBisectModal } from "@/components/CrashBisectModal";
 import { ExportModsModal } from "@/components/ExportModsModal";
 import { ImportConflictModal } from "@/components/ImportConflictModal";
 import { LocalSourceModal } from "@/components/LocalSourceModal";
+import { HD2MM_GITHUB_URL, StarPromptModal } from "@/components/StarPromptModal";
 import { LibraryPage } from "@/pages/LibraryPage";
 import {
   MarketplacePage,
@@ -87,6 +89,7 @@ export function App() {
   const [bisectOpen, setBisectOpen] = useState(false);
   const [exportModsTarget, setExportModsTarget] = useState<ModMeta[] | null>(null);
   const [localSourceMod, setLocalSourceMod] = useState<ModMeta | null>(null);
+  const [starModalOpen, setStarModalOpen] = useState(false);
   const [pendingImport, setPendingImport] = useState<{
     paths: string[];
     conflicts: ImportConflictItem[];
@@ -102,6 +105,8 @@ export function App() {
   );
   const opacitySaveTimerRef = useRef<number | null>(null);
   const accentSaveTimerRef = useRef<number | null>(null);
+  const starPromptTimerRef = useRef<number | null>(null);
+  const starAutoShownThisSessionRef = useRef(false);
   const activeOptReqRef = useRef(0);
   const taskActionLockRef = useRef<Set<string>>(new Set());
   // Highest `snapshot_seq` applied so far. Any snapshot minted earlier than this is stale
@@ -345,6 +350,10 @@ export function App() {
       if (diskWatchTimerRef.current !== null) {
         window.clearTimeout(diskWatchTimerRef.current);
         diskWatchTimerRef.current = null;
+      }
+      if (starPromptTimerRef.current !== null) {
+        window.clearTimeout(starPromptTimerRef.current);
+        starPromptTimerRef.current = null;
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -853,11 +862,88 @@ export function App() {
     }
   };
 
+  const scheduleStarPromptIfEligible = useCallback((nextSnap: LibrarySnapshot) => {
+    if (starAutoShownThisSessionRef.current) return;
+    if (nextSnap.status.enabled_mod_count === 0) return;
+    const st = nextSnap.settings.star_prompt_status ?? "pending";
+    const nowSec = Math.floor(Date.now() / 1000);
+    const eligible =
+      st === "pending" ||
+      (st === "snoozed" && nowSec >= (nextSnap.settings.star_prompt_snooze_until ?? 0));
+    if (!eligible) return;
+
+    if (starPromptTimerRef.current !== null) {
+      window.clearTimeout(starPromptTimerRef.current);
+    }
+    starPromptTimerRef.current = window.setTimeout(() => {
+      starPromptTimerRef.current = null;
+      if (starAutoShownThisSessionRef.current) return;
+      // Never pop up if the user switched windows or another dialog/menu is active.
+      if (!document.hasFocus() || document.visibilityState !== "visible") return;
+      if (
+        document.querySelector(
+          '[role="dialog"], [role="alertdialog"], [role="menu"][data-state="open"]'
+        )
+      ) {
+        return;
+      }
+      starAutoShownThisSessionRef.current = true;
+      setStarModalOpen(true);
+    }, 900);
+  }, []);
+
+  const handleStarPromptStar = async () => {
+    try {
+      await api.openExternalUrl(HD2MM_GITHUB_URL);
+      const next = await api.updateSettings({
+        starPromptStatus: "starred",
+        starPromptSnoozeUntil: 0,
+      });
+      applyMonotonicSnapshot(next);
+      starAutoShownThisSessionRef.current = true;
+      setStarModalOpen(false);
+      toast.success(t("starPrompt.thankYouToast"));
+    } catch (e) {
+      toast.error(String(e));
+    }
+  };
+
+  const handleStarPromptSnooze = () => {
+    setStarModalOpen(false);
+    starAutoShownThisSessionRef.current = true;
+    const snoozeUntil = Math.floor(Date.now() / 1000) + 7 * 86400;
+    void api
+      .updateSettings({
+        starPromptStatus: "snoozed",
+        starPromptSnoozeUntil: snoozeUntil,
+      })
+      .then((next) => applyMonotonicSnapshot(next))
+      .catch((e) => {
+        starAutoShownThisSessionRef.current = false;
+        toast.error(String(e));
+      });
+  };
+
+  const handleStarPromptDismiss = () => {
+    setStarModalOpen(false);
+    starAutoShownThisSessionRef.current = true;
+    void api
+      .updateSettings({
+        starPromptStatus: "dismissed",
+        starPromptSnoozeUntil: 0,
+      })
+      .then((next) => applyMonotonicSnapshot(next))
+      .catch((e) => {
+        starAutoShownThisSessionRef.current = false;
+        toast.error(String(e));
+      });
+  };
+
   /**
    * Deploy the current Mod set. Returns `true` only when the sync actually landed on disk, so
    * callers (e.g. launch-game, profile quick-switch) can abort instead of launching a broken game.
    */
-  const handleDeploy = async (): Promise<boolean> => {
+  const handleDeploy = async (opts?: { allowStarPrompt?: boolean }): Promise<boolean> => {
     if (!snap?.status.install_dir || snap.status.diff?.state === "unconfigured") {
       const missingDir =
         Boolean(snap?.status.install_dir) &&
@@ -883,6 +969,9 @@ export function App() {
       toast.success(
         `已同步 ${res.total_files} 个 patch（${modeZh} · 跳过 ${res.kept_count} · 新增 ${res.linked_count + res.copied_count} · 升级 ${res.upgraded_count} · 耗时 ${res.elapsed_ms.toFixed(0)} ms）`
       );
+      if (opts?.allowStarPrompt !== false) {
+        scheduleStarPromptIfEligible(next);
+      }
       return true;
     } catch (e) {
       toast.error(`部署失败：${String(e)}`);
@@ -1423,7 +1512,7 @@ export function App() {
         confirmLabel: "同步并启动游戏",
         variant: "accent",
         onConfirm: async () => {
-          const ok = await handleDeploy();
+          const ok = await handleDeploy({ allowStarPrompt: false });
           if (!ok) return;
           await api.launchGame();
         },
@@ -1712,17 +1801,29 @@ export function App() {
           subtitle={`v${appVersion}`}
           onOpenPalette={() => setPaletteOpen(true)}
           rightSlot={
-            updateInfo?.has_update ? (
+            <div className="mr-1 flex items-center gap-1">
+              {updateInfo?.has_update && (
+                <button
+                  type="button"
+                  onClick={() => setUpdateModalOpen(true)}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  className="inline-flex h-6 items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2.5 text-[11px] font-semibold text-[var(--accent)] ring-1 ring-inset ring-[var(--accent-border)] transition-colors hover:bg-[var(--accent-solid)] hover:text-[var(--accent-fg)] cursor-pointer"
+                >
+                  <ArrowUpCircle className="h-3 w-3" />
+                  {t("update.badge", { version: updateInfo.latest_version })}
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => setUpdateModalOpen(true)}
+                onClick={() => setStarModalOpen(true)}
                 onDoubleClick={(e) => e.stopPropagation()}
-                className="mr-1 inline-flex h-6 items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2.5 text-[11px] font-semibold text-[var(--accent)] ring-1 ring-inset ring-[var(--accent-border)] transition-colors hover:bg-[var(--accent-solid)] hover:text-[var(--accent-fg)] cursor-pointer"
+                title={t("starPrompt.triggerTitle")}
+                aria-label={t("starPrompt.triggerTitle")}
+                className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] cursor-pointer"
               >
-                <ArrowUpCircle className="h-3 w-3" />
-                {t("update.badge", { version: updateInfo.latest_version })}
+                <Star className="h-3.5 w-3.5" />
               </button>
-            ) : undefined
+            </div>
           }
         />
 
@@ -1948,6 +2049,7 @@ export function App() {
                 checkingUpdate={checkingUpdate}
                 onCheckUpdate={() => void handleCheckUpdate(false)}
                 onOpenUpdateModal={() => setUpdateModalOpen(true)}
+                onOpenStarPrompt={() => setStarModalOpen(true)}
               />
             )}
           </main>
@@ -2030,7 +2132,7 @@ export function App() {
           profiles={snap?.profiles ?? []}
           localMods={snap?.mods ?? []}
           onSnapshot={applySnapshotAndRefresh}
-          onDeployAfterSwitch={handleDeploy}
+          onDeployAfterSwitch={() => handleDeploy({ allowStarPrompt: false })}
           onBatchToggle={(ids, en) => void handleBatchToggle(ids, en)}
           onLockMods={(ids) => void handleLockMods(ids)}
           onUnlockMods={(ids) => void handleUnlockMods(ids)}
@@ -2205,6 +2307,18 @@ export function App() {
           busy={busy}
           onClose={() => setLocalSourceMod(null)}
           onSave={handleSaveLocalSource}
+        />
+
+        <StarPromptModal
+          open={starModalOpen}
+          canDismiss={
+            (snap?.settings.star_prompt_status ?? "pending") !== "starred" &&
+            (snap?.settings.star_prompt_status ?? "pending") !== "dismissed"
+          }
+          onClose={() => setStarModalOpen(false)}
+          onStar={() => void handleStarPromptStar()}
+          onSnooze={handleStarPromptSnooze}
+          onDismiss={handleStarPromptDismiss}
         />
 
         <ImportConflictModal

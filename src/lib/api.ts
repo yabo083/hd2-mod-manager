@@ -84,6 +84,8 @@ export interface ModMeta {
   local_source_status?: LocalSourceStatus | null;
 }
 
+export type StarPromptStatus = "pending" | "snoozed" | "dismissed" | "starred";
+
 export interface AppSettings {
   theme: "system" | "dark" | "light";
   deploy_mode: "auto" | "hardlink" | "copy";
@@ -93,6 +95,8 @@ export interface AppSettings {
   accent_color: string;
   language: "system" | "zh-CN" | "en-US";
   duplicate_import_policy: "ask" | "overwrite" | "keep_both";
+  star_prompt_status: StarPromptStatus;
+  star_prompt_snooze_until: number;
   window_width: number;
   window_height: number;
 }
@@ -433,6 +437,8 @@ export const api = {
     accentColor?: string;
     language?: string;
     duplicateImportPolicy?: "ask" | "overwrite" | "keep_both";
+    starPromptStatus?: StarPromptStatus;
+    starPromptSnoozeUntil?: number;
   }) =>
     invoke<LibrarySnapshot>("update_settings", {
       theme: params.theme,
@@ -443,6 +449,8 @@ export const api = {
       accentColor: params.accentColor,
       language: params.language,
       duplicateImportPolicy: params.duplicateImportPolicy,
+      starPromptStatus: params.starPromptStatus,
+      starPromptSnoozeUntil: params.starPromptSnoozeUntil,
     }),
   refreshWarStatus: () => invoke<string>("refresh_war_status"),
   launchGame: () => invoke<void>("launch_game"),

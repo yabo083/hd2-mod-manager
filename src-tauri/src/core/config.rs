@@ -51,6 +51,16 @@ pub fn normalize_hex_color(raw: &str) -> Option<String> {
     Some(format!("#{}", hex.to_ascii_lowercase()))
 }
 
+const MAX_STAR_SNOOZE_SECS: u64 = 365 * 86_400;
+
+pub fn clamp_star_snooze_until(raw: u64) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    raw.min(now.saturating_add(MAX_STAR_SNOOZE_SECS))
+}
+
 pub fn load_settings(paths: &AppPaths) -> AppSettings {
     let mut settings = AppSettings::default();
     let Ok(raw) = std::fs::read_to_string(paths.settings_file()) else {
@@ -87,6 +97,17 @@ pub fn load_settings(paths: &AppPaths) -> AppSettings {
     ) {
         settings.duplicate_import_policy = parsed.duplicate_import_policy;
     }
+    if matches!(
+        parsed.star_prompt_status.as_str(),
+        "pending" | "snoozed" | "dismissed" | "starred"
+    ) {
+        settings.star_prompt_status = parsed.star_prompt_status;
+    }
+    settings.star_prompt_snooze_until = if settings.star_prompt_status == "snoozed" {
+        clamp_star_snooze_until(parsed.star_prompt_snooze_until)
+    } else {
+        0
+    };
     if parsed.window_width >= 800 && parsed.window_height >= 520 {
         settings.window_width = parsed.window_width;
         settings.window_height = parsed.window_height;

@@ -233,7 +233,10 @@
     "updaterCurrent": "当前版本 v{{current}} · 直连官方 GitHub Releases 零遥测",
     "viewUpdate": "查看更新 v{{version}}",
     "checking": "检查中...",
-    "checkUpdate": "检查更新"
+    "checkUpdate": "检查更新",
+    "starTitle": "支持开源项目（GitHub Star）",
+    "starDesc": "如果觉得 HD2MM 好用，欢迎前往 GitHub 点个 Star 支持持续开发",
+    "starBtn": "去点 Star"
   },
   "downloads": {
     "title": "下载与自动入库任务",
@@ -391,5 +394,16 @@
     "toastAutoSyncError": "自动同步「{{name}}」失败：{{error}}",
     "toastBatchSynced": "已成功同步 {{count}} 个本地更新源 Mod",
     "toastBatchPartial": "已同步 {{synced}} 个，{{failed}} 个失败（{{detail}}）"
+  },
+  "starPrompt": {
+    "title": "支持 HD2MM",
+    "subtitle": "开源免费 · 零遥测",
+    "message": "如果觉得好用，请点击下方链接跳转至 GitHub 点个 Star，谢谢谢谢。",
+    "repoLabel": "GitHub 开源仓库",
+    "starCta": "前往 GitHub 点 Star",
+    "later": "下次再说",
+    "dontShowAgain": "不再提示",
+    "triggerTitle": "支持项目：前往 GitHub 点个 Star",
+    "thankYouToast": "感谢你的 Star 支持！愿超级地球荣光永存"
   }
 }

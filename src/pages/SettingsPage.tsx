@@ -17,6 +17,7 @@ import {
   RefreshCw,
   SlidersHorizontal,
   Sparkles,
+  Star,
   Terminal,
   Trash2,
   UserCheck,
@@ -89,6 +90,7 @@ export function SettingsPage({
   checkingUpdate,
   onCheckUpdate,
   onOpenUpdateModal,
+  onOpenStarPrompt,
 }: {
   auth: AuthBundle;
   settings: AppSettings;
@@ -116,6 +118,7 @@ export function SettingsPage({
   checkingUpdate: boolean;
   onCheckUpdate: () => void;
   onOpenUpdateModal: () => void;
+  onOpenStarPrompt: () => void;
 }) {
   const { t } = useTranslation();
   const nexusLogged = auth.nexus.logged_in;
@@ -511,6 +514,17 @@ export function SettingsPage({
                     {checkingUpdate ? t("settings.checking") : t("settings.checkUpdate")}
                   </Button>
                 </>
+              }
+            />
+            <SettingRow
+              icon={<Star className="h-4 w-4 text-[var(--accent)]" />}
+              title={t("settings.starTitle")}
+              description={t("settings.starDesc")}
+              right={
+                <Button variant="secondary" onClick={onOpenStarPrompt}>
+                  <Star className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  {t("settings.starBtn")}
+                </Button>
               }
             />
           </SectionGroup>

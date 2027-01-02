@@ -130,6 +130,10 @@ pub struct AppSettings {
     pub language: String,
     #[serde(default = "default_duplicate_import_policy")]
     pub duplicate_import_policy: String,
+    #[serde(default = "default_star_prompt_status")]
+    pub star_prompt_status: String,
+    #[serde(default)]
+    pub star_prompt_snooze_until: u64,
     #[serde(default = "default_width")]
     pub window_width: u32,
     #[serde(default = "default_height")]
@@ -160,6 +164,9 @@ fn default_language() -> String {
 fn default_duplicate_import_policy() -> String {
     "ask".to_string()
 }
+fn default_star_prompt_status() -> String {
+    "pending".to_string()
+}
 fn default_width() -> u32 {
     1340
 }
@@ -178,6 +185,8 @@ impl Default for AppSettings {
             accent_color: default_accent_color(),
             language: default_language(),
             duplicate_import_policy: default_duplicate_import_policy(),
+            star_prompt_status: default_star_prompt_status(),
+            star_prompt_snooze_until: 0,
             window_width: default_width(),
             window_height: default_height(),
         }
