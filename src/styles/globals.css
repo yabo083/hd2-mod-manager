@@ -310,6 +310,45 @@ input[type="range"].hd2-slider:focus-visible {
   }
 }
 
+/* Global Frosted-Glass Tooltip Surface (Obsidian / Alabaster Acrylic parity) */
+.hd2-tooltip {
+  backdrop-filter: blur(20px) saturate(1.25);
+  -webkit-backdrop-filter: blur(20px) saturate(1.25);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24), 0 1px 0 rgba(255, 255, 255, 0.08) inset;
+}
+
+.dark .hd2-tooltip {
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5), 0 1px 0 rgba(255, 255, 255, 0.08) inset;
+}
+
+html[data-material="solid"] .hd2-tooltip {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .hd2-tooltip {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes hd2-tooltip-in {
+    from {
+      opacity: 0;
+      transform: translateY(3px) scale(0.97);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+  .hd2-tooltip {
+    animation: hd2-tooltip-in 130ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
+
 /* Native Frosted-Glass Toast System (matches Obsidian / Alabaster Acrylic UI) */
 [data-sonner-toaster] {
   font-family: var(--font-sans) !important;

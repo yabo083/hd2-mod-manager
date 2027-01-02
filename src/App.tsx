@@ -49,6 +49,7 @@ import { setAppLanguage, type LanguageSetting } from "@/lib/i18n";
 import { applyAccentTokens, DEFAULT_ACCENT_HEX, normalizeHexColor } from "@/lib/theme";
 import { Button, Modal } from "@/components/ui/primitives";
 import { ContextMenuProvider, type ContextMenuItem } from "@/components/ContextMenu";
+import { GlobalTooltipLayer } from "@/components/GlobalTooltip";
 import { MarkdownView } from "@/components/MarkdownView";
 import { TitleBar } from "@/components/TitleBar";
 import { AuthSheet } from "@/components/AuthSheet";
@@ -99,7 +100,7 @@ export function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
-  const [appVersion, setAppVersion] = useState("2.0.0");
+  const [appVersion, setAppVersion] = useState("");
   const [systemDark, setSystemDark] = useState(() =>
     window.matchMedia("(prefers-color-scheme: dark)").matches
   );
@@ -1747,6 +1748,7 @@ export function App() {
   return (
     <MotionConfig reducedMotion="user">
       <ContextMenuProvider getDefaultItems={buildGlobalContextItems}>
+      <GlobalTooltipLayer />
       <div className="relative flex h-screen w-screen flex-col overflow-hidden">
         {/* Full-Window Atmospheric Ambient Backdrop (spanned seamlessly behind TitleBar, Rail, Canvas & Inspector) */}
         <div
@@ -1798,7 +1800,7 @@ export function App() {
 
         <div className="relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden">
         <TitleBar
-          subtitle={`v${appVersion}`}
+          subtitle={appVersion ? `v${appVersion}` : undefined}
           onOpenPalette={() => setPaletteOpen(true)}
           rightSlot={
             <div className="mr-1 flex items-center gap-1">
