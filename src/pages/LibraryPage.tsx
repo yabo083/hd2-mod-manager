@@ -7,7 +7,6 @@ import {
   ArrowUpToLine,
   Bookmark,
   Bug,
-  Check,
   CheckSquare,
   ChevronDown,
   ChevronsDownUp,
@@ -1715,7 +1714,6 @@ export function LibraryPage({
                   <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-current opacity-60 motion-reduce:animate-none" />
                   <span className="relative inline-flex h-2 w-2 rounded-full bg-current" />
                 </span>
-                <RefreshCw className="h-3.5 w-3.5" />
                 <span className="tabular-nums">
                   {pendingDiffCount > 0
                     ? t("library.applyDirtyCount", { count: pendingDiffCount })
@@ -1740,7 +1738,6 @@ export function LibraryPage({
                   aria-hidden="true"
                   className="h-2 w-2 shrink-0 rounded-full bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.65)]"
                 />
-                <Check className="h-3.5 w-3.5" />
                 <span>{t("library.applySynced")}</span>
               </>
             )}
@@ -2113,12 +2110,16 @@ export function LibraryPage({
                         <div className="pointer-events-none absolute inset-x-3 bottom-0 z-20 h-[2.5px] rounded-full bg-[var(--accent)] shadow-[0_0_8px_var(--accent)]" />
                       )}
 
-                      {/* Clean, serene Group Header */}
+                      {/* Clean, serene Group Header — keep `border-b` always mounted and transition
+                          `border-transparent <-> border-[var(--border-hairline)]` so dark-mode
+                          `currentColor` white never flashes during group expand. */}
                       <div
                         onContextMenu={() => openGroupContextMenu(section)}
                         className={cn(
-                          "group/hdr flex items-center justify-between gap-3 px-3 py-2 bg-[var(--surface-rail)]/45 transition-colors",
-                          !section.collapsed && "border-b border-[var(--border-hairline)]/70"
+                          "group/hdr flex items-center justify-between gap-3 border-b px-3 py-2 bg-[var(--surface-rail)]/45 transition-colors",
+                          section.collapsed
+                            ? "border-transparent"
+                            : "border-[var(--border-hairline)]"
                         )}
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-2">
