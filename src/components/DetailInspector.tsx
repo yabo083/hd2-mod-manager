@@ -3,9 +3,14 @@ import {
   ArrowDownToLine,
   ArrowUpToLine,
   ExternalLink,
+  FileArchive,
   FolderOpen,
+  FolderSync,
+  Link2,
+  RefreshCw,
   Save,
   Trash2,
+  Unlink,
   Upload,
   X,
 } from "lucide-react";
@@ -13,7 +18,7 @@ import { AnimatePresence, motion } from "motion/react";
 import type { ArchiveConflict, ModMeta, OptionGroup } from "@/lib/api";
 import { formatBytes, toAssetUrl } from "@/lib/format";
 import { useTranslation } from "react-i18next";
-import { Button, Input, SegmentedControl, Switch, Textarea } from "@/components/ui/primitives";
+import { Badge, Button, Input, SegmentedControl, Switch, Textarea } from "@/components/ui/primitives";
 import { OptionTree } from "@/components/OptionTree";
 import { ConflictTimeline } from "@/components/ConflictTimeline";
 
@@ -30,6 +35,7 @@ export function DetailInspector({
   groups,
   categories,
   conflicts,
+  busy,
   onClose,
   onToggleEnabled,
   onSaveMeta,
@@ -40,11 +46,17 @@ export function DetailInspector({
   onOpenLink,
   onJumpToMod,
   onMoveEdge,
+  onReplaceFromFile,
+  onReplaceFromFolder,
+  onOpenLocalSource,
+  onSyncLocalSource,
+  onClearLocalSource,
 }: {
   mod: ModMeta | null;
   groups: OptionGroup[];
   categories: string[];
   conflicts: ArchiveConflict[];
+  busy: boolean;
   onClose: () => void;
   onToggleEnabled: (modId: string, enabled: boolean) => void;
   onSaveMeta: (payload: {
@@ -62,6 +74,11 @@ export function DetailInspector({
   onOpenLink: (url: string) => void;
   onJumpToMod: (modId: string) => void;
   onMoveEdge: (modId: string, edge: "top" | "bottom") => void;
+  onReplaceFromFile: (mod: ModMeta) => void;
+  onReplaceFromFolder: (mod: ModMeta) => void;
+  onOpenLocalSource: (mod: ModMeta) => void;
+  onSyncLocalSource: (mod: ModMeta) => void;
+  onClearLocalSource: (mod: ModMeta) => void;
 }) {
   const { t } = useTranslation();
   const [tab, setTab] = useState<InspectorTab>("options");
@@ -205,6 +222,28 @@ export function DetailInspector({
             />
           </div>
 
+          {/* Local Source Update Ready Quick Callout */}
+          {mod.local_source_status?.state === "update_available" && (
+            <div className="mx-4 mb-3 flex items-center justify-between gap-2 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-2">
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                  {t("localSource.inspectorBanner", {
+                    file: mod.local_source_status.resolved_name ?? "",
+                  })}
+                </div>
+              </div>
+              <Button
+                size="sm"
+                variant="accent"
+                disabled={busy}
+                onClick={() => onSyncLocalSource(mod)}
+              >
+                <RefreshCw className={busy ? "h-3 w-3 animate-spin" : "h-3 w-3"} />
+                {t("localSource.syncBtn")}
+              </Button>
+            </div>
+          )}
+
           {/* Scrollable Body (overscroll-contain prevents scroll chaining to list underneath) */}
           <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4">
             {tab === "options" && (
@@ -285,6 +324,134 @@ export function DetailInspector({
                   <Save className="h-3.5 w-3.5" />
                   {saving ? t("inspector.saving") : t("inspector.saveMeta")}
                 </Button>
+
+                {/* Local Update Source & Manual In-Place Replace Card */}
+                <div className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-card)] p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                      <FolderSync className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      <span>{t("localSource.sectionTitle")}</span>
+                    </div>
+                    {mod.local_source && mod.local_source_status && (
+                      <Badge
+                        tone={
+                          mod.local_source_status.state === "update_available"
+                            ? "accent"
+                            : mod.local_source_status.state === "missing"
+                              ? "danger"
+                              : "ok"
+                        }
+                      >
+                        {mod.local_source_status.state === "update_available"
+                          ? t("localSource.statusUpdateReady")
+                          : mod.local_source_status.state === "missing"
+                            ? t("localSource.statusMissing")
+                            : t("localSource.statusUpToDate")}
+                      </Badge>
+                    )}
+                  </div>
+
+                  {mod.local_source ? (
+                    <>
+                      <div className="space-y-1 rounded-lg bg-[var(--surface-subtle)] px-2.5 py-2 text-[11px]">
+                        <div
+                          title={mod.local_source.path}
+                          className="truncate font-mono-code text-[var(--text-primary)] select-text"
+                        >
+                          {mod.local_source.path}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[var(--text-secondary)]">
+                          {mod.local_source.pattern && (
+                            <span className="rounded bg-[var(--surface-elevated)] px-1.5 py-0.5 font-mono-code text-[10.5px]">
+                              {mod.local_source.pattern}
+                            </span>
+                          )}
+                          {mod.local_source.auto_sync && (
+                            <Badge tone="accent">{t("localSource.autoSyncTag")}</Badge>
+                          )}
+                          {mod.local_source_status?.resolved_name && (
+                            <span className="truncate opacity-85">
+                              → {mod.local_source_status.resolved_name}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          size="sm"
+                          variant={
+                            mod.local_source_status?.state === "update_available"
+                              ? "accent"
+                              : "secondary"
+                          }
+                          disabled={busy || mod.local_source_status?.state === "missing"}
+                          onClick={() => onSyncLocalSource(mod)}
+                          className="flex-1"
+                        >
+                          <RefreshCw className={busy ? "h-3 w-3 animate-spin" : "h-3 w-3"} />
+                          {t("localSource.syncBtn")}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={busy}
+                          onClick={() => onOpenLocalSource(mod)}
+                        >
+                          {t("localSource.editBtn")}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={busy}
+                          title={t("localSource.clearBtn")}
+                          aria-label={t("localSource.clearBtn")}
+                          onClick={() => onClearLocalSource(mod)}
+                        >
+                          <Unlink className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                        {t("localSource.unboundHint")}
+                      </p>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={busy}
+                        onClick={() => onOpenLocalSource(mod)}
+                        className="w-full"
+                      >
+                        <Link2 className="h-3.5 w-3.5" />
+                        {t("localSource.bindBtn")}
+                      </Button>
+                    </>
+                  )}
+
+                  <div className="flex items-center gap-1.5 border-t border-[var(--border-hairline)] pt-2">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => onReplaceFromFile(mod)}
+                      className="flex-1"
+                    >
+                      <FileArchive className="h-3 w-3" />
+                      {t("localSource.replaceFileBtn")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => onReplaceFromFolder(mod)}
+                      className="flex-1"
+                    >
+                      <FolderOpen className="h-3 w-3" />
+                      {t("localSource.replaceFolderBtn")}
+                    </Button>
+                  </div>
+                </div>
               </div>
             )}
 

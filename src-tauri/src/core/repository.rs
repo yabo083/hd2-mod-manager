@@ -4,8 +4,9 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
+use crate::core::local_source;
 use crate::core::locks;
-use crate::core::models::ModMeta;
+use crate::core::models::{LocalSourceConfig, ModMeta};
 use crate::core::options;
 use crate::core::paths::AppPaths;
 use crate::core::safety;
@@ -31,6 +32,8 @@ struct ModYml {
     category: String,
     #[serde(default)]
     preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_source: Option<LocalSourceConfig>,
 }
 
 fn default_order() -> i64 {
@@ -121,6 +124,7 @@ pub fn save_meta(mod_meta: &ModMeta) -> Result<(), String> {
         description: mod_meta.description.clone(),
         category: mod_meta.category.clone(),
         preview: mod_meta.preview.clone(),
+        local_source: mod_meta.local_source.clone(),
     };
     let text = serde_yaml::to_string(&yml).map_err(|e| e.to_string())?;
     store::atomic_write_text(&mod_dir.join("mod.yml"), &text)
@@ -192,6 +196,10 @@ fn load_mod_dir(
 
     let (payload_mtime, total_bytes) = payload_stats(mod_dir);
     let groups = options::load_groups(paths, &mod_id);
+    let local_source_status = yml
+        .local_source
+        .as_ref()
+        .map(local_source::inspect_status);
 
     Some(ModMeta {
         id: mod_id.clone(),
@@ -215,6 +223,8 @@ fn load_mod_dir(
         is_locked: lmap.contains_key(&mod_id),
         conflict_count: 0,
         option_count: options::count_choices(&groups),
+        local_source: yml.local_source,
+        local_source_status,
     })
 }
 

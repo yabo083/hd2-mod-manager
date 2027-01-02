@@ -31,6 +31,8 @@ import {
   type DuplicateImportAction,
   type ImportConflictItem,
   type LibrarySnapshot,
+  type LocalSourceErrorEvent,
+  type LocalSourceSyncResult,
   type ModGroup,
   type ModMeta,
   type OptionGroup,
@@ -54,6 +56,7 @@ import { ProfilesModal } from "@/components/ProfilesModal";
 import { CrashBisectModal } from "@/components/CrashBisectModal";
 import { ExportModsModal } from "@/components/ExportModsModal";
 import { ImportConflictModal } from "@/components/ImportConflictModal";
+import { LocalSourceModal } from "@/components/LocalSourceModal";
 import { LibraryPage } from "@/pages/LibraryPage";
 import {
   MarketplacePage,
@@ -83,6 +86,7 @@ export function App() {
   const [profilesOpen, setProfilesOpen] = useState(false);
   const [bisectOpen, setBisectOpen] = useState(false);
   const [exportModsTarget, setExportModsTarget] = useState<ModMeta[] | null>(null);
+  const [localSourceMod, setLocalSourceMod] = useState<ModMeta | null>(null);
   const [pendingImport, setPendingImport] = useState<{
     paths: string[];
     conflicts: ImportConflictItem[];
@@ -417,6 +421,21 @@ export function App() {
       latestDiskRefreshRef.current();
     });
 
+    const unlistenAutoSynced = listen<LocalSourceSyncResult>("local-source-synced", (ev) => {
+      const p = ev.payload;
+      toast.success(
+        t("localSource.toastAutoSynced", { name: p.mod_name, file: p.source_file })
+      );
+      latestDiskRefreshRef.current();
+    });
+
+    const unlistenAutoSyncErr = listen<LocalSourceErrorEvent>("local-source-error", (ev) => {
+      const p = ev.payload;
+      toast.error(
+        t("localSource.toastAutoSyncError", { name: p.mod_name, error: p.error })
+      );
+    });
+
     const unlistenEnter = listen("tauri://drag-enter", () => setDragHovering(true));
     const unlistenLeave = listen("tauri://drag-leave", () => setDragHovering(false));
     const unlistenDrop = listen<{ paths: string[] }>("tauri://drag-drop", (ev) => {
@@ -438,6 +457,8 @@ export function App() {
       void unlistenNxmPending.then((f) => f());
       void unlistenDiskChanged.then((f) => f());
       void unlistenFocusCheck.then((f) => f());
+      void unlistenAutoSynced.then((f) => f());
+      void unlistenAutoSyncErr.then((f) => f());
       void unlistenEnter.then((f) => f());
       void unlistenLeave.then((f) => f());
       void unlistenDrop.then((f) => f());
@@ -986,6 +1007,124 @@ export function App() {
     const selected = await openDialog({ directory: true, multiple: false });
     if (typeof selected === "string" && selected) {
       await handleImportPaths([selected]);
+    }
+  };
+
+  const handleReplaceModFromFile = async (mod: ModMeta) => {
+    if (busy) return;
+    const selected = await openDialog({
+      multiple: false,
+      filters: [{ name: "Mod Archive", extensions: ["zip", "7z", "rar"] }],
+    });
+    if (typeof selected !== "string" || !selected) return;
+    setBusy(true);
+    try {
+      const [imp, next] = await api.replaceModFromPath(mod.id, selected);
+      applySnapshotAndRefresh(next);
+      toast.success(t("localSource.toastReplaced", { name: imp.mod_name }));
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReplaceModFromFolder = async (mod: ModMeta) => {
+    if (busy) return;
+    const selected = await openDialog({ directory: true, multiple: false });
+    if (typeof selected !== "string" || !selected) return;
+    setBusy(true);
+    try {
+      const [imp, next] = await api.replaceModFromPath(mod.id, selected);
+      applySnapshotAndRefresh(next);
+      toast.success(t("localSource.toastReplaced", { name: imp.mod_name }));
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveLocalSource = async (params: {
+    modId: string;
+    path: string;
+    pattern: string | null;
+    autoSync: boolean;
+    syncNow: boolean;
+  }) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const [synced, next] = await api.setModLocalSource(params);
+      applySnapshotAndRefresh(next);
+      const targetName = next.mods.find((m) => m.id === params.modId)?.name ?? params.modId;
+      if (synced) {
+        toast.success(
+          t("localSource.toastSynced", { name: synced.mod_name, file: synced.source_file })
+        );
+      } else {
+        toast.success(t("localSource.toastBound", { name: targetName }));
+      }
+    } catch (e) {
+      toast.error(String(e));
+      throw e;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleClearLocalSource = async (mod: ModMeta) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const next = await api.clearModLocalSource(mod.id);
+      applyMonotonicSnapshot(next);
+      toast.success(t("localSource.toastCleared", { name: mod.name }));
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSyncLocalSource = async (mod: ModMeta) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const [res, next] = await api.syncModLocalSource(mod.id);
+      applySnapshotAndRefresh(next);
+      toast.success(
+        t("localSource.toastSynced", { name: res.mod_name, file: res.source_file })
+      );
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSyncAllLocalSources = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const [batch, next] = await api.syncAllLocalSources();
+      applySnapshotAndRefresh(next);
+      if (batch.failed.length === 0 && batch.synced.length > 0) {
+        toast.success(t("localSource.toastBatchSynced", { count: batch.synced.length }));
+      } else if (batch.failed.length > 0) {
+        const detail = batch.failed.map((f) => `${f.mod_name}: ${f.error}`).join("; ");
+        toast.warning(
+          t("localSource.toastBatchPartial", {
+            synced: batch.synced.length,
+            failed: batch.failed.length,
+            detail,
+          })
+        );
+      }
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -1716,6 +1855,12 @@ export function App() {
                 onOpenLink={(u) => void api.openExternalUrl(u).catch((e) => toast.error(String(e)))}
                 onOpenProfiles={() => setProfilesOpen(true)}
                 onOpenBisect={() => setBisectOpen(true)}
+                onReplaceModFromFile={(m) => void handleReplaceModFromFile(m)}
+                onReplaceModFromFolder={(m) => void handleReplaceModFromFolder(m)}
+                onOpenLocalSource={(m) => setLocalSourceMod(m)}
+                onSyncLocalSource={(m) => void handleSyncLocalSource(m)}
+                onClearLocalSource={(m) => void handleClearLocalSource(m)}
+                onSyncAllLocalSources={() => void handleSyncAllLocalSources()}
               />
             ) : page === "market" ? (
               <MarketplacePage
@@ -2053,6 +2198,13 @@ export function App() {
         <ExportModsModal
           mods={exportModsTarget}
           onClose={() => setExportModsTarget(null)}
+        />
+
+        <LocalSourceModal
+          mod={localSourceMod}
+          busy={busy}
+          onClose={() => setLocalSourceMod(null)}
+          onSave={handleSaveLocalSource}
         />
 
         <ImportConflictModal

@@ -33,12 +33,18 @@ const MAX_PENDING_PATHS: usize = 16;
 pub const CAT_MODS: u8 = 1 << 0;
 pub const CAT_GAME_DATA: u8 = 1 << 1;
 pub const CAT_CONFIG: u8 = 1 << 2;
+pub const CAT_LOCAL_SOURCE: u8 = 1 << 3;
+/// Internal workspace categories (excludes external `CAT_LOCAL_SOURCE`, which is never suppressed
+/// by internal HD2MM workspace writes).
 pub const CAT_ALL: u8 = CAT_MODS | CAT_GAME_DATA | CAT_CONFIG;
+
+pub type WatchSourceDirs = Vec<(PathBuf, bool)>;
+type PendingSourceDirs = Arc<Mutex<Option<WatchSourceDirs>>>;
 
 /// Payload emitted to the frontend as `"workspace-disk-changed"`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct WorkspaceDiskChangedEvent {
-    /// Highest-priority changed category (`"mods"` > `"game_data"` > `"config"`).
+    /// Highest-priority changed category (`"mods"` > `"local_source"` > `"game_data"` > `"config"`).
     pub kind: String,
     /// All distinct relevant categories observed within the coalesced debounce window.
     pub kinds: Vec<String>,
@@ -129,13 +135,16 @@ impl Drop for SuppressionGuard {
 
 enum WatcherCmd {
     SetInstallDir(Option<PathBuf>),
+    SyncSourceDirs,
     Shutdown,
 }
 
 /// Handle stored in Tauri `AppState` to dynamically update watched roots (e.g. when the user
-/// changes the Helldivers 2 `data/` directory) and cleanly shut down the watcher thread on exit.
+/// changes the Helldivers 2 `data/` directory or binds/unbinds local update sources) and cleanly
+/// shut down the watcher thread on exit.
 pub struct WorkspaceWatcherHandle {
     cmd_tx: Mutex<Option<mpsc::SyncSender<WatcherCmd>>>,
+    pending_source_dirs: PendingSourceDirs,
     done_rx: Mutex<Option<mpsc::Receiver<()>>>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
@@ -145,6 +154,19 @@ impl WorkspaceWatcherHandle {
         if let Ok(guard) = self.cmd_tx.lock() {
             if let Some(ref tx) = *guard {
                 let _ = tx.try_send(WatcherCmd::SetInstallDir(dir));
+            }
+        }
+    }
+
+    /// Coalescing latest-wins source-dir update so a busy command channel can never drop the
+    /// newest watched local-source directory set.
+    pub fn set_source_dirs(&self, dirs: Vec<(PathBuf, bool)>) {
+        if let Ok(mut slot) = self.pending_source_dirs.lock() {
+            *slot = Some(dirs);
+        }
+        if let Ok(guard) = self.cmd_tx.lock() {
+            if let Some(ref tx) = *guard {
+                let _ = tx.try_send(WatcherCmd::SyncSourceDirs);
             }
         }
     }
@@ -212,11 +234,12 @@ pub fn category_bit(kind: &str) -> u8 {
         "mods" => CAT_MODS,
         "game_data" => CAT_GAME_DATA,
         "config" => CAT_CONFIG,
+        "local_source" => CAT_LOCAL_SOURCE,
         _ => 0,
     }
 }
 
-/// Classify a filesystem path against our watched roots.
+/// Classify a filesystem path against our watched workspace roots.
 /// Returns `Some("mods" | "game_data" | "config")` when the path matters to sync state, or `None`
 /// for transient temp/lock/cache/unrelated files.
 pub fn classify_relevant_path(
@@ -224,6 +247,17 @@ pub fn classify_relevant_path(
     base_dir: &Path,
     mods_dir: &Path,
     install_dir: Option<&Path>,
+) -> Option<&'static str> {
+    classify_relevant_path_with_sources(path, base_dir, mods_dir, install_dir, &[])
+}
+
+/// Classify a filesystem path against workspace roots PLUS external watched local-source folders.
+pub fn classify_relevant_path_with_sources(
+    path: &Path,
+    base_dir: &Path,
+    mods_dir: &Path,
+    install_dir: Option<&Path>,
+    source_dirs: &[(PathBuf, bool)],
 ) -> Option<&'static str> {
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let lower = fname.to_ascii_lowercase();
@@ -281,8 +315,7 @@ pub fn classify_relevant_path(
         .parent()
         .map(|p| path_eq_ci(p, base_dir))
         .unwrap_or(false)
-    {
-        if matches!(
+        && matches!(
             lower.as_str(),
             "config.yml"
                 | "settings.yml"
@@ -290,8 +323,30 @@ pub fn classify_relevant_path(
                 | "mod_groups.json"
                 | "mod_locks.yml"
                 | "profiles.json"
-        ) {
-            return Some("config");
+        )
+    {
+        return Some("config");
+    }
+
+    // 4. External watched local-source directories (IAS exports / local mod builds).
+    if !source_dirs.is_empty() {
+        if lower.ends_with(".tmp")
+            || lower.ends_with(".crdownload")
+            || lower.ends_with(".part")
+            || lower.ends_with(".partial")
+            || lower.ends_with(".download")
+        {
+            return None;
+        }
+        for (src_dir, recursive) in source_dirs {
+            let matched = if *recursive {
+                path_starts_with_ci(path, src_dir)
+            } else {
+                path.parent().map(|p| path_eq_ci(p, src_dir)).unwrap_or(false)
+            };
+            if matched {
+                return Some("local_source");
+            }
         }
     }
 
@@ -313,7 +368,7 @@ struct ClassifiedItem {
 }
 
 /// Deterministic, starvation-free debouncer for relevant filesystem events.
-/// Priority for the primary `kind` scalar: `"mods"` > `"game_data"` > `"config"`.
+/// Priority for the primary `kind` scalar: `"mods"` > `"local_source"` > `"game_data"` > `"config"`.
 #[derive(Debug, Default)]
 pub struct DebounceBuffer {
     kinds: BTreeSet<&'static str>,
@@ -346,6 +401,9 @@ impl DebounceBuffer {
         if (mask & CAT_CONFIG) != 0 {
             self.record("config", None, now);
         }
+        if (mask & CAT_LOCAL_SOURCE) != 0 {
+            self.record("local_source", None, now);
+        }
     }
 
     pub fn is_pending(&self) -> bool {
@@ -377,6 +435,8 @@ impl DebounceBuffer {
         }
         let primary = if self.kinds.contains("mods") {
             "mods"
+        } else if self.kinds.contains("local_source") {
+            "local_source"
         } else if self.kinds.contains("game_data") {
             "game_data"
         } else {
@@ -427,6 +487,8 @@ where
     let (fs_tx, fs_rx) = mpsc::sync_channel::<ClassifiedItem>(EVENT_CHANNEL_CAPACITY);
     let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
     let overflow_mask = Arc::new(AtomicU8::new(0));
+    let pending_source_dirs: PendingSourceDirs = Arc::new(Mutex::new(None));
+    let thread_pending_sources = Arc::clone(&pending_source_dirs);
 
     let base_dir =
         std::fs::canonicalize(&paths.base_dir).unwrap_or_else(|_| paths.base_dir.clone());
@@ -437,10 +499,12 @@ where
             .filter(|p| p.is_dir())
             .map(|p| std::fs::canonicalize(&p).unwrap_or(p)),
     ));
+    let shared_source_dirs: Arc<RwLock<Vec<(PathBuf, bool)>>> = Arc::new(RwLock::new(Vec::new()));
 
     let cb_base = base_dir.clone();
     let cb_mods = mods_dir.clone();
     let cb_install = Arc::clone(&shared_install_dir);
+    let cb_sources = Arc::clone(&shared_source_dirs);
     let cb_suppression = Arc::clone(&suppression);
     let cb_overflow = Arc::clone(&overflow_mask);
 
@@ -461,10 +525,18 @@ where
                     }
                     let install_guard = cb_install.read().ok();
                     let install_ref = install_guard.as_deref().and_then(|o| o.as_deref());
+                    let sources_guard = cb_sources.read().ok();
+                    let sources_ref: &[(PathBuf, bool)] =
+                        sources_guard.as_deref().map_or(&[], Vec::as_slice);
                     let now = Instant::now();
                     for p in &ev.paths {
-                        let Some(kind) = classify_relevant_path(p, &cb_base, &cb_mods, install_ref)
-                        else {
+                        let Some(kind) = classify_relevant_path_with_sources(
+                            p,
+                            &cb_base,
+                            &cb_mods,
+                            install_ref,
+                            sources_ref,
+                        ) else {
                             continue;
                         };
                         let bit = category_bit(kind);
@@ -544,6 +616,79 @@ where
                 initial_install_dir,
             );
 
+            let mut watched_source_dirs: Vec<(PathBuf, bool)> = Vec::new();
+            let update_watched_source_dirs =
+                |watcher: &mut RecommendedWatcher,
+                 current: &mut Vec<(PathBuf, bool)>,
+                 shared: &Arc<RwLock<Vec<(PathBuf, bool)>>>,
+                 protected_roots: &[&Path],
+                 next: Vec<(PathBuf, bool)>| {
+                    let mut normalized_next: Vec<(PathBuf, bool)> = Vec::new();
+                    let mut seen: HashSet<String> = HashSet::new();
+                    for (dir, rec) in next {
+                        if !dir.is_dir() {
+                            continue;
+                        }
+                        let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
+                        let key = normalize_for_cmp(&canon);
+                        if seen.insert(key) {
+                            normalized_next.push((canon, rec));
+                        }
+                    }
+
+                    // Unwatch removed or mode-changed source directories (skipping protected workspace roots)
+                    let mut already_active: Vec<(PathBuf, bool)> = Vec::new();
+                    for (old_dir, old_rec) in current.drain(..) {
+                        let still_same = normalized_next
+                            .iter()
+                            .any(|(d, r)| path_eq_ci(d, &old_dir) && *r == old_rec);
+                        if still_same {
+                            already_active.push((old_dir, old_rec));
+                        } else {
+                            let is_protected = protected_roots
+                                .iter()
+                                .any(|root| path_starts_with_ci(&old_dir, root));
+                            if !is_protected {
+                                let _ = watcher.unwatch(&old_dir);
+                            }
+                        }
+                    }
+
+                    let mut active: Vec<(PathBuf, bool)> = Vec::new();
+                    for (dir, rec) in normalized_next {
+                        if already_active
+                            .iter()
+                            .any(|(d, r)| path_eq_ci(d, &dir) && *r == rec)
+                        {
+                            active.push((dir, rec));
+                            continue;
+                        }
+                        let is_protected = protected_roots
+                            .iter()
+                            .any(|root| path_starts_with_ci(&dir, root));
+                        if is_protected {
+                            continue;
+                        }
+                        let mode = if rec {
+                            RecursiveMode::Recursive
+                        } else {
+                            RecursiveMode::NonRecursive
+                        };
+                        match watcher.watch(&dir, mode) {
+                            Ok(()) => active.push((dir, rec)),
+                            Err(e) => eprintln!(
+                                "[hd2mm-watcher] failed to watch local_source dir ({}): {e}",
+                                dir.display()
+                            ),
+                        }
+                    }
+
+                    *current = active.clone();
+                    if let Ok(mut w) = shared.write() {
+                        *w = active;
+                    }
+                };
+
             if let Some(tx) = ready_tx {
                 let _ = tx.try_send(());
             }
@@ -563,6 +708,9 @@ where
                                 next,
                             );
                         }
+                        Ok(WatcherCmd::SyncSourceDirs) => {
+                            // Handled via latest-wins `thread_pending_sources` check below.
+                        }
                         Ok(WatcherCmd::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
                             should_exit = true;
                             break;
@@ -572,6 +720,25 @@ where
                 }
                 if should_exit {
                     break;
+                }
+
+                // Apply latest-wins `pending_source_dirs` even if a burst filled `cmd_tx`.
+                if let Some(next_sources) = thread_pending_sources
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take())
+                {
+                    let mut protected: Vec<&Path> = vec![base_dir.as_path(), mods_dir.as_path()];
+                    if let Some(ref g) = watched_install_dir {
+                        protected.push(g.as_path());
+                    }
+                    update_watched_source_dirs(
+                        &mut watcher,
+                        &mut watched_source_dirs,
+                        &shared_source_dirs,
+                        &protected,
+                        next_sources,
+                    );
                 }
 
                 let now = Instant::now();
@@ -608,6 +775,7 @@ where
 
     WorkspaceWatcherHandle {
         cmd_tx: Mutex::new(Some(cmd_tx)),
+        pending_source_dirs,
         done_rx: Mutex::new(Some(done_rx)),
         join: Mutex::new(join),
     }

@@ -437,6 +437,7 @@ pub fn import_mods_or_bundle_with_exclusions(
                 on_duplicate,
                 None,
                 exclude_overwrite_ids,
+                None,
             )?);
         }
         return Ok(results);
@@ -452,7 +453,61 @@ pub fn import_mods_or_bundle_with_exclusions(
         on_duplicate,
         None,
         exclude_overwrite_ids,
+        None,
     )?])
+}
+
+/// Transactionally replace an existing installed Mod (`mod_id`) in place from a local archive
+/// (`.zip`/`.7z`/`.rar`) or unpacked Mod folder, regardless of filename or version-string changes.
+///
+/// Preserves the target Mod's `id`, display `name`, `order`, `enabled`, `category`/group, lock
+/// membership, `local_source`, selected option choices, and fallback metadata/cover images.
+/// Automatically rolls back on extraction/validation/swap failure without damaging the existing Mod.
+pub fn replace_mod_in_place(
+    paths: &AppPaths,
+    mod_id: &str,
+    source_path: &Path,
+) -> Result<ImportResult, String> {
+    let valid_id = safety::validate_mod_id(mod_id)?;
+    if repository::get_mod(paths, valid_id).is_none() {
+        return Err(format!("未找到要替换的目标 Mod：{valid_id}"));
+    }
+    if !source_path.exists() {
+        return Err(format!("替换源不存在：{}", source_path.display()));
+    }
+    if std::fs::symlink_metadata(source_path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("安全拦截：不支持使用符号链接作为替换源".to_string());
+    }
+    paths.ensure_runtime_dirs().map_err(|e| e.to_string())?;
+
+    let (work_raw, _extract_guard) = prepare_source(
+        paths,
+        source_path,
+        MAX_ARCHIVE_ENTRIES,
+        MAX_ARCHIVE_FILE_BYTES,
+        MAX_ARCHIVE_TOTAL_BYTES,
+    )?;
+    let work_root = unwrap_single_folder(&work_raw);
+    if work_root
+        .join(crate::core::exporter::BUNDLE_MANIFEST_FILE)
+        .is_file()
+    {
+        return Err("合集压缩包（hd2mm_bundle.json）无法用于替换单个 Mod，请使用常规导入".to_string());
+    }
+
+    import_mod_from_extracted(
+        paths,
+        source_path,
+        &work_root,
+        "",
+        DuplicateImportAction::Overwrite,
+        None,
+        None,
+        Some(valid_id),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -464,6 +519,7 @@ fn import_mod_from_extracted(
     on_duplicate: DuplicateImportAction,
     name_hint: Option<&str>,
     exclude_overwrite_ids: Option<&std::collections::HashSet<String>>,
+    explicit_target_id: Option<&str>,
 ) -> Result<ImportResult, String> {
     let manifest_val = load_manifest(work_root);
     let fallback_name = name_hint
@@ -477,16 +533,23 @@ fn import_mod_from_extracted(
         })
         .unwrap_or_else(|| "未命名Mod".to_string());
 
-    let (mut guid, raw_name, mut author, mut description, mut link, manifest_icon) =
+    let (mut guid, mut raw_name, mut author, mut description, mut link, manifest_icon) =
         parse_manifest_meta(manifest_val.as_ref(), &fallback_name);
 
-    let existing = if !guid.is_empty() {
+    let existing = if let Some(target_id) = explicit_target_id {
+        let ex = repository::get_mod(paths, target_id)
+            .ok_or_else(|| format!("未找到要替换的目标 Mod：{target_id}"))?;
+        // Explicit in-place replacement preserves the installed Mod's display name so versioned
+        // filenames like `IAS 2.3.2 引导包.zip` do not unexpectedly rename the Mod entry.
+        raw_name = ex.name.clone();
+        Some(ex)
+    } else if !guid.is_empty() {
         repository::find_by_guid(paths, &guid)
     } else {
         None
     }
     .or_else(|| {
-        if on_duplicate == DuplicateImportAction::Overwrite {
+        if explicit_target_id.is_none() && on_duplicate == DuplicateImportAction::Overwrite {
             repository::find_by_name(paths, &raw_name).filter(|m| {
                 // Never let two identically-named files in the SAME batch silently overwrite each other
                 exclude_overwrite_ids
@@ -498,51 +561,71 @@ fn import_mod_from_extracted(
         }
     });
 
-    let (mod_id, mod_dir, old_groups, old_preview, updated_existing, order, enabled, final_category) =
-        if let Some(ex) = existing {
-            let valid_id = safety::validate_mod_id(&ex.id)?.to_string();
-            let dir = safety::resolve_within(&paths.mods_dir(), &valid_id)?;
-            let og = options::load_groups(paths, &valid_id);
-            let cat = if !category.is_empty() {
-                category.to_string()
-            } else {
-                ex.category.clone()
-            };
-            // Preserve existing metadata fields when the replacement archive omits them
-            // (e.g. overwriting a manifest-less `.patch_0` pack preserves user-edited author/link/desc).
-            if guid.is_empty() {
-                guid = ex.guid.clone();
-            }
-            if author.is_empty() {
-                author = ex.author.clone();
-            }
-            if description.is_empty() {
-                description = ex.description.clone();
-            }
-            if link.is_empty() {
-                link = ex.link.clone();
-            }
-            (valid_id, dir, og, ex.preview.clone(), true, ex.order, ex.enabled, cat)
+    let (
+        mod_id,
+        mod_dir,
+        old_groups,
+        old_preview,
+        old_local_source,
+        updated_existing,
+        order,
+        enabled,
+        final_category,
+    ) = if let Some(ex) = existing {
+        let valid_id = safety::validate_mod_id(&ex.id)?.to_string();
+        let dir = safety::resolve_within(&paths.mods_dir(), &valid_id)?;
+        let og = options::load_groups(paths, &valid_id);
+        let cat = if !category.is_empty() {
+            category.to_string()
         } else {
-            let id = unique_mod_id(paths, &sanitize_name(&raw_name));
-            safety::validate_mod_id(&id)?;
-            let dir = paths.mods_dir().join(&id);
-            let max_order = repository::list_mods(paths)
-                .iter()
-                .map(|m| m.order)
-                .max()
-                .unwrap_or(-1);
-            (
-                id,
-                dir,
-                Vec::new(),
-                None,
-                false,
-                max_order + 1,
-                false,
-                category.to_string(),
-            )
+            ex.category.clone()
         };
+        // Preserve existing metadata fields when the replacement archive omits them
+        // (e.g. overwriting a manifest-less `.patch_0` pack preserves user-edited author/link/desc).
+        if guid.is_empty() {
+            guid = ex.guid.clone();
+        }
+        if author.is_empty() {
+            author = ex.author.clone();
+        }
+        if description.is_empty() {
+            description = ex.description.clone();
+        }
+        if link.is_empty() {
+            link = ex.link.clone();
+        }
+        (
+            valid_id,
+            dir,
+            og,
+            ex.preview.clone(),
+            ex.local_source.clone(),
+            true,
+            ex.order,
+            ex.enabled,
+            cat,
+        )
+    } else {
+        let id = unique_mod_id(paths, &sanitize_name(&raw_name));
+        safety::validate_mod_id(&id)?;
+        let dir = paths.mods_dir().join(&id);
+        let max_order = repository::list_mods(paths)
+            .iter()
+            .map(|m| m.order)
+            .max()
+            .unwrap_or(-1);
+        (
+            id,
+            dir,
+            Vec::new(),
+            None,
+            None,
+            false,
+            max_order + 1,
+            false,
+            category.to_string(),
+        )
+    };
 
     let stage_path = paths
         .temp_dir()
@@ -621,6 +704,8 @@ fn import_mod_from_extracted(
         is_locked: false,
         conflict_count: 0,
         option_count: opt_count,
+        local_source: old_local_source,
+        local_source_status: None,
     };
 
     if !updated_existing && !mod_dir.exists() {
@@ -736,6 +821,7 @@ fn import_mod_with_limits_and_options(
         category,
         on_duplicate,
         name_hint,
+        None,
         None,
     )
 }

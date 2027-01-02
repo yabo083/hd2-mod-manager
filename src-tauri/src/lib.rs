@@ -2,7 +2,7 @@ pub mod core;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -18,11 +18,12 @@ use crate::core::favorites;
 use crate::core::groups::{self, ModGroup};
 use crate::core::image_cache::ImageCacheService;
 use crate::core::importer::{self, DuplicateImportAction, ImportConflictItem};
+use crate::core::local_source;
 use crate::core::locks;
 use crate::core::marketplace::{self, NexusSearchQuery, RemoteFile, RemoteMod, SearchPage};
 use crate::core::models::{
-    AppSettings, CacheStats, DeployResult, DeployStatusSummary, ImportResult, ModMeta, OptionGroup,
-    PurgeResult,
+    AppSettings, CacheStats, DeployResult, DeployStatusSummary, ImportResult, LocalSourceConfig,
+    LocalSourceStatus, LocalSourceSyncResult, ModMeta, OptionGroup, PurgeResult,
 };
 use crate::core::nxm;
 use crate::core::options;
@@ -55,6 +56,221 @@ pub struct AppState {
     pub watcher_suppression: Arc<WatcherSuppression>,
     /// Live background filesystem watcher handle (populated during Tauri `.setup()`).
     pub watcher: Arc<std::sync::Mutex<Option<WorkspaceWatcherHandle>>>,
+    /// Single-flight guard for background `local_source` auto-sync worker.
+    pub auto_sync_running: Arc<AtomicBool>,
+    pub auto_sync_pending: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct LocalSourcePreview {
+    suggested_pattern: Option<String>,
+    parent_dir: Option<String>,
+    status: LocalSourceStatus,
+    is_dir: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct LocalSourceErrorEvent {
+    mod_id: String,
+    mod_name: String,
+    error: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct BatchLocalSourceSyncResult {
+    synced: Vec<LocalSourceSyncResult>,
+    failed: Vec<LocalSourceErrorEvent>,
+}
+
+/// Sync the external directories watched by `WorkspaceWatcherHandle` to match all currently
+/// bound `local_source` entries across installed mods.
+fn refresh_watcher_source_dirs_inner(
+    watcher_mutex: &Arc<std::sync::Mutex<Option<WorkspaceWatcherHandle>>>,
+    mods: &[ModMeta],
+) {
+    let dirs = local_source::collect_watch_directories(mods);
+    if let Ok(guard) = watcher_mutex.lock() {
+        if let Some(ref handle) = *guard {
+            handle.set_source_dirs(dirs);
+        }
+    }
+}
+
+/// Panic-safe RAII resetter for `auto_sync_running`.
+struct RunningFlagGuard(Arc<AtomicBool>);
+impl Drop for RunningFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Single-flight background auto-sync worker triggered when an external `local_source` directory
+/// changes on disk. Waits for files to settle outside the workspace lock, then acquires the
+/// workspace lock and executes transactional `sync_mod_from_local_source` for eligible mods.
+///
+/// Transient workspace-lock contention (`LOCK_BUSY_MESSAGE`) is retried with short backoff rather
+/// than dropping the update or spamming error toasts.
+fn schedule_local_source_auto_sync(
+    app: AppHandle,
+    paths: AppPaths,
+    op_lock: Arc<std::sync::Mutex<()>>,
+    suppression: Arc<WatcherSuppression>,
+    running: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
+) {
+    pending.store(true, Ordering::SeqCst);
+    if running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    let running_for_err = Arc::clone(&running);
+    if std::thread::Builder::new()
+        .name("hd2mm-local-source-sync".to_string())
+        .spawn(move || {
+            let mut should_reschedule = false;
+            {
+                let _running_guard = RunningFlagGuard(Arc::clone(&running));
+                const MAX_COALESCED_PASSES: usize = 6;
+                let mut lock_retry_count = 0usize;
+
+                for _ in 0..MAX_COALESCED_PASSES {
+                    if !pending.swap(false, Ordering::SeqCst) {
+                        break;
+                    }
+                    let mods = repository::list_mods(&paths);
+                    let mut any_synced = false;
+                    let mut hit_lock_busy = false;
+
+                    for m in mods {
+                        let Some(ref cfg) = m.local_source else {
+                            continue;
+                        };
+                        if !cfg.auto_sync {
+                            continue;
+                        }
+                        let needs_update = m
+                            .local_source_status
+                            .as_ref()
+                            .map(|s| s.state == "update_available")
+                            .unwrap_or(false);
+                        if !needs_update {
+                            continue;
+                        }
+                        let Ok(Some(cand)) = local_source::resolve_candidate(cfg) else {
+                            continue;
+                        };
+                        if !local_source::is_candidate_settled(
+                            &cand,
+                            std::time::Duration::from_millis(450),
+                        ) {
+                            continue;
+                        }
+
+                        enum LockSyncOutcome {
+                            Skipped,
+                            Result(Result<LocalSourceSyncResult, String>),
+                        }
+
+                        // Re-verify auto_sync & update status under the workspace lock before mutating.
+                        let outcome = {
+                            let guard = match store::acquire_write_lock(
+                                &op_lock,
+                                &paths,
+                                store::WORKSPACE_LOCK_TIMEOUT,
+                            ) {
+                                Ok(g) => g,
+                                Err(ref e) if e == store::LOCK_BUSY_MESSAGE => {
+                                    hit_lock_busy = true;
+                                    break;
+                                }
+                                Err(e) => {
+                                    let _ = app.emit(
+                                        "local-source-error",
+                                        LocalSourceErrorEvent {
+                                            mod_id: m.id.clone(),
+                                            mod_name: m.name.clone(),
+                                            error: e,
+                                        },
+                                    );
+                                    continue;
+                                }
+                            };
+                            let suppress =
+                                suppression.begin_scoped(watcher::CAT_MODS | watcher::CAT_CONFIG);
+                            let res = match repository::get_mod(&paths, &m.id) {
+                                Some(fresh)
+                                    if fresh
+                                        .local_source
+                                        .as_ref()
+                                        .is_some_and(|c| c.auto_sync)
+                                        && fresh
+                                            .local_source_status
+                                            .as_ref()
+                                            .is_some_and(|s| s.state == "update_available") =>
+                                {
+                                    LockSyncOutcome::Result(
+                                        local_source::sync_mod_from_local_source(&paths, &m.id),
+                                    )
+                                }
+                                _ => LockSyncOutcome::Skipped,
+                            };
+                            drop(suppress);
+                            drop(guard);
+                            res
+                        };
+
+                        match outcome {
+                            LockSyncOutcome::Result(Ok(synced)) => {
+                                any_synced = true;
+                                let _ = app.emit("local-source-synced", synced);
+                            }
+                            LockSyncOutcome::Result(Err(err)) => {
+                                let _ = app.emit(
+                                    "local-source-error",
+                                    LocalSourceErrorEvent {
+                                        mod_id: m.id.clone(),
+                                        mod_name: m.name.clone(),
+                                        error: err,
+                                    },
+                                );
+                            }
+                            LockSyncOutcome::Skipped => {}
+                        }
+                    }
+
+                    if any_synced {
+                        let _ = app.emit(
+                            "workspace-disk-changed",
+                            watcher::WorkspaceDiskChangedEvent {
+                                kind: "mods".to_string(),
+                                kinds: vec!["mods".to_string()],
+                                paths: Vec::new(),
+                            },
+                        );
+                    }
+
+                    if hit_lock_busy && lock_retry_count < 3 {
+                        lock_retry_count += 1;
+                        pending.store(true, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(1200));
+                    }
+                }
+            }
+            // Running guard has now dropped (`running == false`); check if a late event arrived.
+            if pending.load(Ordering::SeqCst) {
+                should_reschedule = true;
+            }
+            if should_reschedule {
+                schedule_local_source_auto_sync(app, paths, op_lock, suppression, running, pending);
+            }
+        })
+        .is_err()
+    {
+        running_for_err.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Run a mutating closure while holding BOTH the in-process `op_lock` and the cross-process
@@ -343,7 +559,9 @@ async fn delete_mod(
         Ok(())
     })
     .await?;
-    build_snapshot_async(&state).await
+    let snap = build_snapshot_async(&state).await?;
+    refresh_watcher_source_dirs_inner(&state.watcher, &snap.mods);
+    Ok(snap)
 }
 
 /// Delete multiple mods by ID, pruning `mod_locks.yml` and `mod_groups.json` even if a
@@ -393,7 +611,9 @@ async fn batch_delete_mods(
         delete_mods_batch_inner(&paths, &mod_ids)
     })
     .await?;
-    Ok((deleted, build_snapshot_async(&state).await?))
+    let snap = build_snapshot_async(&state).await?;
+    refresh_watcher_source_dirs_inner(&state.watcher, &snap.mods);
+    Ok((deleted, snap))
 }
 
 #[tauri::command]
@@ -569,6 +789,166 @@ async fn import_local_mods(
     })
     .await?;
     Ok((results, build_snapshot_async(&state).await?))
+}
+
+#[tauri::command]
+async fn replace_mod_from_path(
+    state: State<'_, AppState>,
+    mod_id: String,
+    source_path: String,
+) -> Result<(ImportResult, LibrarySnapshot), String> {
+    let imp = with_write_lock_blocking(&state, move |paths| {
+        importer::replace_mod_in_place(&paths, &mod_id, &PathBuf::from(source_path.trim()))
+    })
+    .await?;
+    Ok((imp, build_snapshot_async(&state).await?))
+}
+
+#[tauri::command]
+async fn preview_local_source(
+    state: State<'_, AppState>,
+    path: String,
+    pattern: Option<String>,
+) -> Result<LocalSourcePreview, String> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        let (validated_path, clean_pattern) =
+            local_source::validate_local_source(&paths, &path, pattern.as_deref())?;
+        let is_dir = validated_path.is_dir();
+        let suggested_pattern = if !is_dir {
+            validated_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(local_source::suggest_version_pattern)
+        } else {
+            None
+        };
+        let parent_dir = if !is_dir {
+            validated_path
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+        } else {
+            Some(validated_path.to_string_lossy().to_string())
+        };
+        let probe_cfg = LocalSourceConfig {
+            path: validated_path.to_string_lossy().to_string(),
+            pattern: clean_pattern,
+            auto_sync: false,
+            last_synced_file: None,
+            last_synced_mtime_ns: 0,
+            last_synced_size: 0,
+            last_synced_at: None,
+        };
+        let status = local_source::inspect_status(&probe_cfg);
+        Ok(LocalSourcePreview {
+            suggested_pattern,
+            parent_dir,
+            status,
+            is_dir,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn set_mod_local_source(
+    state: State<'_, AppState>,
+    mod_id: String,
+    path: String,
+    pattern: Option<String>,
+    auto_sync: bool,
+    sync_now: bool,
+) -> Result<(Option<LocalSourceSyncResult>, LibrarySnapshot), String> {
+    let synced = with_write_lock_blocking(&state, move |paths| {
+        let prev_source = repository::get_mod(&paths, &mod_id).and_then(|m| m.local_source);
+        local_source::bind_local_source(
+            &paths,
+            &mod_id,
+            &path,
+            pattern.as_deref(),
+            auto_sync,
+            !sync_now,
+        )?;
+        if sync_now {
+            match local_source::sync_mod_from_local_source(&paths, &mod_id) {
+                Ok(res) => Ok(Some(res)),
+                Err(err) => {
+                    // Roll back the binding so bind+sync_now is atomic on failure.
+                    if let Some(mut m) = repository::get_mod(&paths, &mod_id) {
+                        m.local_source = prev_source;
+                        let _ = repository::save_meta(&m);
+                    }
+                    Err(err)
+                }
+            }
+        } else {
+            Ok(None)
+        }
+    })
+    .await?;
+    let snap = build_snapshot_async(&state).await?;
+    refresh_watcher_source_dirs_inner(&state.watcher, &snap.mods);
+    Ok((synced, snap))
+}
+
+#[tauri::command]
+async fn clear_mod_local_source(
+    state: State<'_, AppState>,
+    mod_id: String,
+) -> Result<LibrarySnapshot, String> {
+    with_write_lock_async(&state, move |paths| {
+        let _ = local_source::clear_local_source(paths, &mod_id)?;
+        Ok(())
+    })
+    .await?;
+    let snap = build_snapshot_async(&state).await?;
+    refresh_watcher_source_dirs_inner(&state.watcher, &snap.mods);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn sync_mod_local_source(
+    state: State<'_, AppState>,
+    mod_id: String,
+) -> Result<(LocalSourceSyncResult, LibrarySnapshot), String> {
+    let res = with_write_lock_blocking(&state, move |paths| {
+        local_source::sync_mod_from_local_source(&paths, &mod_id)
+    })
+    .await?;
+    Ok((res, build_snapshot_async(&state).await?))
+}
+
+#[tauri::command]
+async fn sync_all_local_sources(
+    state: State<'_, AppState>,
+) -> Result<(BatchLocalSourceSyncResult, LibrarySnapshot), String> {
+    let batch = with_write_lock_blocking(&state, move |paths| {
+        let mods = repository::list_mods(&paths);
+        let mut synced = Vec::new();
+        let mut failed = Vec::new();
+        for m in mods {
+            let needs_update = m
+                .local_source_status
+                .as_ref()
+                .map(|s| s.state == "update_available")
+                .unwrap_or(false);
+            if !needs_update {
+                continue;
+            }
+            match local_source::sync_mod_from_local_source(&paths, &m.id) {
+                Ok(r) => synced.push(r),
+                Err(e) => failed.push(LocalSourceErrorEvent {
+                    mod_id: m.id.clone(),
+                    mod_name: m.name.clone(),
+                    error: e,
+                }),
+            }
+        }
+        Ok(BatchLocalSourceSyncResult { synced, failed })
+    })
+    .await?;
+    Ok((batch, build_snapshot_async(&state).await?))
 }
 
 #[tauri::command]
@@ -1405,6 +1785,8 @@ pub fn run() {
             pending_nxm,
             watcher_suppression: Arc::new(WatcherSuppression::new()),
             watcher: Arc::new(std::sync::Mutex::new(None)),
+            auto_sync_running: Arc::new(AtomicBool::new(false)),
+            auto_sync_pending: Arc::new(AtomicBool::new(false)),
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Focused(true) = event {
@@ -1421,17 +1803,39 @@ pub fn run() {
             let _ = asset_scope.allow_directory(state.paths.mods_dir(), true);
             let _ = asset_scope.allow_directory(state.paths.cover_cache_dir(), true);
 
-            // Start real-time filesystem watcher for `mods/`, workspace config, and game `data/`.
+            // Start real-time filesystem watcher for `mods/`, workspace config, game `data/`,
+            // and any external bound `local_source` directories.
             let initial_install_dir = config::load_install_dir(&state.paths);
+            let initial_mods = repository::list_mods(&state.paths);
+            let initial_source_dirs = local_source::collect_watch_directories(&initial_mods);
             let app_for_watch = app.handle().clone();
+            let paths_for_watch = state.paths.clone();
+            let op_lock_for_watch = Arc::clone(&state.op_lock);
+            let sup_for_watch = Arc::clone(&state.watcher_suppression);
+            let running_for_watch = Arc::clone(&state.auto_sync_running);
+            let pending_for_watch = Arc::clone(&state.auto_sync_pending);
             let watcher_handle = watcher::spawn_workspace_watcher(
                 state.paths.clone(),
                 initial_install_dir,
                 Arc::clone(&state.watcher_suppression),
                 move |ev| {
+                    let has_local_source = ev.kinds.iter().any(|k| k == "local_source");
                     let _ = app_for_watch.emit("workspace-disk-changed", ev);
+                    if has_local_source {
+                        schedule_local_source_auto_sync(
+                            app_for_watch.clone(),
+                            paths_for_watch.clone(),
+                            Arc::clone(&op_lock_for_watch),
+                            Arc::clone(&sup_for_watch),
+                            Arc::clone(&running_for_watch),
+                            Arc::clone(&pending_for_watch),
+                        );
+                    }
                 },
             );
+            if !initial_source_dirs.is_empty() {
+                watcher_handle.set_source_dirs(initial_source_dirs);
+            }
             if let Ok(mut guard) = state.watcher.lock() {
                 *guard = Some(watcher_handle);
             }
@@ -1471,6 +1875,12 @@ pub fn run() {
             purge_mods,
             check_import_conflicts,
             import_local_mods,
+            replace_mod_from_path,
+            preview_local_source,
+            set_mod_local_source,
+            clear_mod_local_source,
+            sync_mod_local_source,
+            sync_all_local_sources,
             export_mods,
             set_install_dir,
             update_settings,
@@ -1546,6 +1956,8 @@ mod tests {
                 is_locked: false,
                 conflict_count: 0,
                 option_count: 1,
+                local_source: None,
+                local_source_status: None,
             };
             repository::save_meta(&meta).unwrap();
             options::save_groups(
@@ -1642,6 +2054,8 @@ mod tests {
                 is_locked: false,
                 conflict_count: 0,
                 option_count: 0,
+                local_source: None,
+                local_source_status: None,
             };
             repository::save_meta(&meta).unwrap();
         }
@@ -1975,6 +2389,8 @@ mod tests {
                 is_locked: false,
                 conflict_count: 0,
                 option_count: 1,
+                local_source: None,
+                local_source_status: None,
             };
             repository::save_meta(&meta).unwrap();
             options::save_groups(
@@ -2070,6 +2486,8 @@ mod tests {
             is_locked: false,
             conflict_count: 0,
             option_count: 1,
+                local_source: None,
+                local_source_status: None,
         };
         repository::save_meta(&meta).unwrap();
         options::save_groups(
@@ -2252,6 +2670,8 @@ mod tests {
             is_locked: false,
             conflict_count: 0,
             option_count: 1,
+                local_source: None,
+                local_source_status: None,
         };
         repository::save_meta(&meta).unwrap();
         options::save_groups(
@@ -2531,6 +2951,8 @@ mod tests {
             is_locked: false,
             conflict_count: 0,
             option_count: 0,
+                local_source: None,
+                local_source_status: None,
         })
         .unwrap();
 
@@ -2703,6 +3125,8 @@ mod tests {
             is_locked: false,
             conflict_count: 0,
             option_count: 2,
+                local_source: None,
+                local_source_status: None,
         })
         .unwrap();
         options::save_groups(
@@ -2763,6 +3187,8 @@ mod tests {
             is_locked: false,
             conflict_count: 0,
             option_count: 1,
+                local_source: None,
+                local_source_status: None,
         })
         .unwrap();
 
@@ -2889,6 +3315,8 @@ mod tests {
             is_locked: false,
             conflict_count: 0,
             option_count: 1,
+                local_source: None,
+                local_source_status: None,
         })
         .unwrap();
         options::save_groups(
@@ -3216,6 +3644,8 @@ mod tests {
                 is_locked: false,
                 conflict_count: 0,
                 option_count: 1,
+                local_source: None,
+                local_source_status: None,
             })
             .unwrap();
         }
@@ -3313,6 +3743,8 @@ mod tests {
             is_locked: false,
             conflict_count: 0,
             option_count: 1,
+                local_source: None,
+                local_source_status: None,
         })
         .unwrap();
         let snap1 = groups::list_groups(&p2, None);
@@ -3510,6 +3942,8 @@ mod tests {
             is_locked: false,
             conflict_count: 0,
             option_count: 1,
+                local_source: None,
+                local_source_status: None,
         };
         repository::save_meta(&meta).unwrap();
 
@@ -3740,5 +4174,137 @@ mod tests {
         assert_eq!(received.kind, "game_data");
         // Drop cleanly joins the background watcher thread with bounded wait
         drop(handle);
+    }
+
+    #[test]
+    fn test_local_source_version_glob_replace_and_watcher() {
+        use std::io::Write;
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("HD2MM"));
+        paths.ensure_runtime_dirs().unwrap();
+        let export_dir = tmp.path().join("IAS_Exports");
+        std::fs::create_dir_all(&export_dir).unwrap();
+
+        // 1. Version wildcard suggestion
+        assert_eq!(
+            local_source::suggest_version_pattern("IAS 2.3.1 引导包.zip").as_deref(),
+            Some("IAS * 引导包.zip")
+        );
+        assert_eq!(
+            local_source::suggest_version_pattern("IAS_v2.3.0_FirstPerson.zip").as_deref(),
+            Some("IAS_*_FirstPerson.zip")
+        );
+        assert_eq!(local_source::suggest_version_pattern("CustomMod.zip"), None);
+
+        // 2. Reject self-referential bindings inside HD2MM mods/temp/cache & path-traversal globs
+        assert!(local_source::validate_local_source(
+            &paths,
+            &paths.mods_dir().to_string_lossy(),
+            None
+        )
+        .is_err());
+        assert!(local_source::validate_local_source(
+            &paths,
+            &export_dir.to_string_lossy(),
+            Some("../evil*.zip")
+        )
+        .is_err());
+
+        // Helper to build a minimal valid HD2 patch zip
+        let write_zip = |zip_path: &std::path::Path, content: &[u8]| {
+            let f = std::fs::File::create(zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("9ba626afa44a3aa3.patch_0", opts).unwrap();
+            zw.write_all(content).unwrap();
+            zw.finish().unwrap();
+        };
+
+        // 3. Initial import of IAS 2.3.0 bootstrap archive
+        let v1 = export_dir.join("IAS 2.3.0 引导包.zip");
+        write_zip(&v1, b"IAS_230_BOOTSTRAP");
+        let imp = importer::import_mod(&paths, &v1, "机制与界面").unwrap();
+        let mut meta = repository::get_mod(&paths, &imp.mod_id).unwrap();
+        meta.name = "IAS 引导包".to_string();
+        meta.enabled = true;
+        meta.order = 3;
+        repository::save_meta(&meta).unwrap();
+
+        // 4. Bind watched folder + glob (`mark_current_synced = true`) -> starts up_to_date
+        let bound = local_source::bind_local_source(
+            &paths,
+            &imp.mod_id,
+            &export_dir.to_string_lossy(),
+            Some("IAS * 引导包.zip"),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            bound.local_source_status.as_ref().map(|s| s.state.as_str()),
+            Some("up_to_date")
+        );
+
+        // 5. Simulate IAS generating v2.3.1 zip in the same export folder (newer mtime/name)
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let v2 = export_dir.join("IAS 2.3.1 引导包.zip");
+        write_zip(&v2, b"IAS_231_BOOTSTRAP_NEW");
+        let checked = repository::get_mod(&paths, &imp.mod_id).unwrap();
+        let st = checked.local_source_status.as_ref().unwrap();
+        assert_eq!(st.state, "update_available");
+        assert_eq!(st.resolved_name.as_deref(), Some("IAS 2.3.1 引导包.zip"));
+
+        // 6. Sync in place -> preserves custom name, enabled, order, category, and local_source
+        let sync_res = local_source::sync_mod_from_local_source(&paths, &imp.mod_id).unwrap();
+        assert_eq!(sync_res.mod_id, imp.mod_id);
+        assert_eq!(sync_res.mod_name, "IAS 引导包");
+        assert_eq!(sync_res.source_file, "IAS 2.3.1 引导包.zip");
+
+        let after = repository::get_mod(&paths, &imp.mod_id).unwrap();
+        assert_eq!(after.name, "IAS 引导包");
+        assert!(after.enabled);
+        assert_eq!(after.order, 3);
+        assert_eq!(after.category, "机制与界面");
+        assert_eq!(
+            after.local_source_status.as_ref().map(|s| s.state.as_str()),
+            Some("up_to_date")
+        );
+        let roots = options::selected_payload_roots(&paths, &imp.mod_id);
+        assert_eq!(
+            std::fs::read(roots[0].join("9ba626afa44a3aa3.patch_0")).unwrap(),
+            b"IAS_231_BOOTSTRAP_NEW"
+        );
+
+        // 7. Failed replace (empty/corrupt zip) preserves v2.3.1 payload intact
+        let bad_zip = export_dir.join("broken.zip");
+        std::fs::write(&bad_zip, b"not a zip").unwrap();
+        assert!(importer::replace_mod_in_place(&paths, &imp.mod_id, &bad_zip).is_err());
+        assert_eq!(
+            std::fs::read(roots[0].join("9ba626afa44a3aa3.patch_0")).unwrap(),
+            b"IAS_231_BOOTSTRAP_NEW"
+        );
+
+        // 8. Watcher classifies external source files as `local_source` while ignoring `.crdownload`/`.part`
+        let sources = vec![(export_dir.clone(), false)];
+        assert_eq!(
+            watcher::classify_relevant_path_with_sources(
+                &export_dir.join("IAS 2.3.2 引导包.zip"),
+                &paths.base_dir,
+                &paths.mods_dir(),
+                None,
+                &sources
+            ),
+            Some("local_source")
+        );
+        assert_eq!(
+            watcher::classify_relevant_path_with_sources(
+                &export_dir.join("IAS 2.3.2 引导包.zip.crdownload"),
+                &paths.base_dir,
+                &paths.mods_dir(),
+                None,
+                &sources
+            ),
+            None
+        );
     }
 }
