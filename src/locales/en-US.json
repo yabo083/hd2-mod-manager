@@ -223,7 +223,7 @@
     "mcpDesc": "Let Claude / Gemini / OMP / Cursor inspect conflicts, toggle, and deploy mods",
     "copyMcp": "Copy MCP Config JSON",
     "cliTitle": "Headless JSON CLI (hd2mm --cli)",
-    "cliDesc": "Supports status / list / conflicts / toggle / deploy / purge / profile / loadout",
+    "cliDesc": "Full control plane: import / replace / remove / inspect / diff / options / move / group / source / deploy (--format json|compact|table & schema)",
     "secCacheUpdate": "Cover Cache & Updates",
     "cacheTitle": "Marketplace Cover Thumbnail Cache",
     "cacheDesc": "{{count}} thumbnails · {{used}} / {{max}} max · {{days}}-day TTL",
